@@ -28,6 +28,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "tally",
         sql: include_str!("../migrations/0002_tally.sql"),
     },
+    Migration {
+        version: 3,
+        name: "sync",
+        sql: include_str!("../migrations/0003_sync.sql"),
+    },
 ];
 
 pub fn latest_version() -> i64 {

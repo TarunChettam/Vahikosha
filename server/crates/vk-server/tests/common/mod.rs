@@ -173,6 +173,69 @@ impl Harness {
         assert_eq!(st, StatusCode::OK, "{v}");
         (token, totp)
     }
+
+    /// Read raw bytes (file content).
+    pub async fn get_bytes(&self, path: &str, token: &str) -> (StatusCode, Vec<u8>) {
+        let req = Request::builder()
+            .uri(format!("/api/v1{path}"))
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = self.app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        (status, resp.into_body().collect().await.unwrap().to_bytes().to_vec())
+    }
+
+    /// Send raw bytes (file pieces) and read a JSON answer.
+    pub async fn put_bytes(&self, path: &str, token: &str, bytes: Vec<u8>) -> (StatusCode, Value) {
+        let req = Request::builder()
+            .method(Method::PUT)
+            .uri(format!("/api/v1{path}"))
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/octet-stream")
+            .body(Body::from(bytes))
+            .unwrap();
+        let resp = self.app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    /// Add a member with a paired, approved phone and return the phone and a full token.
+    pub async fn phone_user(&self, owner: &str, ws: &str, login: &str, name: &str, role: &str) -> (Device, String) {
+        let (st, m) = self
+            .post(&format!("/w/{ws}/members"), Some(owner), json!({
+                "login_id": login, "display_name": name, "temporary_password": "temporary pass 1", "role_code": role
+            }))
+            .await;
+        assert_eq!(st, StatusCode::OK, "{m}");
+        let user = m["user_id"].as_str().unwrap().to_string();
+        let (_, pc) = self.post(&format!("/w/{ws}/devices/pairing-codes"), Some(owner), json!({ "user_id": user })).await;
+        let code = pc["code"].as_str().unwrap().to_string();
+        let mut phone = Device::new();
+        let (st, p) = self
+            .post("/pair", None, json!({
+                "code": code, "device": phone.info(&format!("{name}'s phone"), "android"),
+                "signature": phone.sign(&format!("vahikosha-pair-v1:{}:{}", code, phone.public_key())),
+            }))
+            .await;
+        assert_eq!(st, StatusCode::OK, "{p}");
+        phone.id = Some(p["device_id"].as_str().unwrap().to_string());
+        let att = p["attachment_id"].as_str().unwrap();
+        let (st, v) = self
+            .post(&format!("/w/{ws}/devices/attachments/{att}/approve"), Some(owner), json!({ "version": 1 }))
+            .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let (_, v) = self.login(login, "temporary pass 1", &phone, None).await;
+        let t = v["token"].as_str().unwrap().to_string();
+        let (st, v) = self
+            .post("/auth/password", Some(&t), json!({ "current_password": "temporary pass 1", "new_password": "phone password 1" }))
+            .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let (st, v) = self.login(login, "phone password 1", &phone, None).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        (phone, v["token"].as_str().unwrap().to_string())
+    }
 }
 
 pub fn next_step_code(totp: &totp_rs::TOTP) -> String {

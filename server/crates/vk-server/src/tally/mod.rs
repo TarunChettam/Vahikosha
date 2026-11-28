@@ -272,6 +272,8 @@ pub async fn run_claimed(state: &AppState, link: Link, run_id: &str, full: bool)
                              WHERE workspace_id = ?1",
                             params![ws_, out.master_alter_id, out.voucher_alter_id, now, out.was_full, out.product, out.books_from, out.company_guid],
                         )?;
+                        // Phones see parties and stock items from this sync on their next pull.
+                        crate::sync::publish_tally(tx, &ws_, now)?;
                     }
                     Err(e) => {
                         tx.execute(

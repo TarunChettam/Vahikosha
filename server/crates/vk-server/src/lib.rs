@@ -8,6 +8,7 @@ pub mod keys;
 pub mod net;
 pub mod perms;
 pub mod state;
+pub mod sync;
 pub mod tally;
 pub mod tls;
 pub mod ws;

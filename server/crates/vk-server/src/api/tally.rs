@@ -116,6 +116,8 @@ pub async fn put_settings(
                 }
                 if changes_company {
                     tally::mirror::clear(tx, &ws)?;
+                    // Phones drop the old company's parties and items on their next pull.
+                    crate::sync::publish_tally(tx, &ws, now_ms())?;
                 }
                 let reset = old.is_none() || changes_company;
                 tx.execute(

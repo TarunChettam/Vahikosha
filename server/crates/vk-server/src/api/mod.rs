@@ -5,6 +5,7 @@ pub mod backups;
 mod devices;
 mod members;
 mod setup;
+pub mod sync;
 pub mod tally;
 mod workspaces;
 
@@ -66,6 +67,15 @@ pub fn router(state: AppState) -> Router {
         .route("/tally/vouchers", get(tally::list_vouchers))
         .route("/tally/vouchers/{guid}", get(tally::get_voucher))
         .route("/tally/outstanding", get(tally::list_outstanding))
+        .route("/sync/push", post(sync::push))
+        .route("/sync/pull", get(sync::pull))
+        .route("/sync/conflicts", get(sync::list_conflicts))
+        .route("/sync/conflicts/{id}/resolve", post(sync::resolve_conflict))
+        .route("/sync/files", post(sync::announce_file))
+        .route("/sync/files/{id}", get(sync::file_status).put(sync::put_piece))
+        .route("/sync/files/{id}/content", get(sync::file_content))
+        .route("/sync/devices", get(sync::device_states))
+        .route("/visit-notes", get(sync::list_visit_notes))
         .route(
             "/support-access",
             post(workspaces::grant_support).get(workspaces::list_support),
