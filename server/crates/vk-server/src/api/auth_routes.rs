@@ -49,8 +49,17 @@ fn dummy_hash() -> String {
 
 pub async fn login(
     State(state): State<AppState>,
+    peer: Option<axum::Extension<crate::relay::RelayPeer>>,
     Json(req): Json<LoginRequest>,
 ) -> ApiResult<Json<LoginResponse>> {
+    if let Some(axum::Extension(p)) = &peer
+        && p.device_id != req.device_id
+    {
+        return Err(ApiError::Denied(
+            "wrong_device",
+            "sign in from the phone this connection belongs to".into(),
+        ));
+    }
     if !take_challenge(&state, &req.nonce) {
         return Err(ApiError::Denied(
             "challenge_expired",

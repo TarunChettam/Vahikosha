@@ -6,6 +6,7 @@
 //! Listens on two ports:
 //!   127.0.0.1:8470  plain HTTP, only reachable from this PC (the Windows app on the office PC, first-run setup)
 //!   0.0.0.0:8471    HTTPS with the pinned server certificate, for other office PCs and phones
+//! and, when outside access is switched on, keeps an outgoing connection to the Vahikosha relay.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -87,7 +88,10 @@ async fn serve(
     tracing::info!(data_dir = %cfg.data_dir.display(), cert_sha256 = %cert.fingerprint, "Vahikosha Server starting");
     tokio::spawn(scheduled_backups(state.clone()));
     tokio::spawn(vk_server::tally::scheduler(state.clone()));
-    let app = api::router(state).layer(tower_http::trace::TraceLayer::new_for_http());
+    let app = api::router(state.clone()).layer(tower_http::trace::TraceLayer::new_for_http());
+    // Outside access through the relay (stays idle until an Owner switches it on).
+    let cert = std::sync::Arc::new(cert);
+    vk_server::relay::spawn(state, cert.clone(), app.clone());
 
     let handle = axum_server::Handle::new();
     let tls =

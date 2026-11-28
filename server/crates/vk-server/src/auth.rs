@@ -179,6 +179,13 @@ impl FromRequestParts<AppState> for AuthCtx {
         let ctx = state
             .db(move |s| s.store.read(|c| session_from_token(c, &token)))
             .await?;
+        // From outside the office, a session works only on the device whose certificate
+        // opened the connection: a copied token is useless on another phone.
+        if let Some(peer) = parts.extensions.get::<crate::relay::RelayPeer>()
+            && peer.device_id != ctx.device_id
+        {
+            return Err(ApiError::Unauthorized);
+        }
         // Touch the session; failure to record last-used time must not block the request.
         let sid = ctx.session_id.clone();
         let _ = state

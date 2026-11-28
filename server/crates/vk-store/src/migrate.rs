@@ -33,6 +33,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "sync",
         sql: include_str!("../migrations/0003_sync.sql"),
     },
+    Migration {
+        version: 4,
+        name: "device_certs",
+        sql: include_str!("../migrations/0004_device_certs.sql"),
+    },
 ];
 
 pub fn latest_version() -> i64 {

@@ -42,6 +42,7 @@ impl Device {
 pub struct Harness {
     pub app: Router,
     pub state: AppState,
+    pub cert: std::sync::Arc<vk_server::tls::ServerCert>,
     pub dir: tempfile::TempDir,
 }
 
@@ -52,12 +53,13 @@ impl Harness {
             data_dir: dir.path().to_path_buf(),
             dev: true,
         };
-        let (state, _cert) = vk_server::open_state(&cfg).unwrap();
+        let (state, cert) = vk_server::open_state(&cfg).unwrap();
         let app = vk_server::api::router(state.clone())
             .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 5000))));
         Self {
             app,
             state,
+            cert: std::sync::Arc::new(cert),
             dir,
         }
     }

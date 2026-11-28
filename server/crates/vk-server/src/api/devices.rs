@@ -248,6 +248,16 @@ fn end_sessions_if_unattached(c: &Connection, device_id: &str, user_id: &str) ->
     if still == 0 {
         revoke_device_sessions(c, device_id, Some(user_id))?;
     }
+    // A device approved for nobody any more loses its certificates for reaching the office
+    // from outside. If it is approved again, it gets a new one on the office Wi-Fi.
+    let anyone: i64 = c.query_row(
+        "SELECT count(*) FROM device_attachment WHERE device_id = ?1 AND status = 'active'",
+        [device_id],
+        |r| r.get(0),
+    )?;
+    if anyone == 0 {
+        crate::devca::revoke_all(c, device_id, "device no longer approved")?;
+    }
     Ok(())
 }
 
@@ -299,6 +309,9 @@ pub async fn attachment_action(
                         end_sessions_if_unattached(tx, &att.device_id, &att.user_id)?;
                         if action == "revoke" {
                             tx.execute("UPDATE device SET security_status = 'warning' WHERE id = ?1", [&att.device_id])?;
+                            // Revoking is a security step: the device cannot come in from outside
+                            // again until it is back on the office Wi-Fi and signed in.
+                            crate::devca::revoke_all(tx, &att.device_id, "revoked")?;
                         }
                     }
                     "transfer" => {

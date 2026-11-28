@@ -4,6 +4,7 @@ mod auth_routes;
 pub mod backups;
 mod devices;
 mod members;
+mod outside;
 mod setup;
 pub mod sync;
 pub mod tally;
@@ -90,7 +91,8 @@ pub fn router(state: AppState) -> Router {
             "/devices/attachments/{attachment_id}/{action}",
             post(devices::attachment_action),
         )
-        .route("/devices/{device_id}/history", get(devices::device_history));
+        .route("/devices/{device_id}/history", get(devices::device_history))
+        .route("/relay", get(outside::get_relay).put(outside::put_relay));
 
     let api = Router::new()
         .route("/health", get(health))
@@ -107,6 +109,7 @@ pub fn router(state: AppState) -> Router {
         .route("/me", get(auth_routes::me))
         .route("/workspaces", post(workspaces::create_workspace))
         .route("/pair", post(devices::pair))
+        .route("/devices/me/certificate", post(outside::my_certificate))
         .nest("/w/{ws}", ws);
 
     Router::new()

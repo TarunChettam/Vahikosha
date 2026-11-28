@@ -3,10 +3,12 @@
 pub mod api;
 pub mod auth;
 pub mod backup;
+pub mod devca;
 pub mod error;
 pub mod keys;
 pub mod net;
 pub mod perms;
+pub mod relay;
 pub mod state;
 pub mod sync;
 pub mod tally;

@@ -1,0 +1,20 @@
+[package]
+name = "vk-relay"
+version = "0.1.0"
+edition = "2024"
+description = "Vahikosha relay: lets phones outside the office reach the office server without opening a port. It only forwards encrypted bytes."
+
+[[bin]]
+name = "vahikosha-relay"
+path = "src/main.rs"
+
+[dependencies]
+hex = "0.4.3"
+rand = "0.8"
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+sha2 = "0.11.2"
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
