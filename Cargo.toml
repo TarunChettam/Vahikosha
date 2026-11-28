@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = ["server/crates/vk-store", "server/crates/vk-server"]
+
+[workspace.package]
+edition = "2021"
+license = "UNLICENSED"
+publish = false
