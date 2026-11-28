@@ -46,6 +46,15 @@ data class LoginOutcome(
     val must_change_password: Boolean,
 )
 
+/** This device's certificate for coming in from outside, and the outside address (if switched on). */
+data class DeviceCertificate(
+    val certificatePem: String,
+    val caPem: String,
+    val expiresAt: Long,
+    val renewAfter: Long,
+    val outsideUrl: String?,
+)
+
 /** Blocking client for the Local API. Call it from a background thread or coroutine. */
 class LocalApi(val endpoint: Endpoint) {
     private val json = Json { ignoreUnknownKeys = true }
@@ -129,6 +138,24 @@ class LocalApi(val endpoint: Endpoint) {
         val out: LoginOutcome = json.decodeFromJsonElement(call("POST", "/auth/login", body))
         token = out.token
         return out
+    }
+
+    /** Get (or renew) this device's certificate. Must be signed in; normally done on the office Wi-Fi. */
+    fun deviceCertificate(): DeviceCertificate {
+        val o = call("POST", "/devices/me/certificate").jsonObject
+        return DeviceCertificate(
+            certificatePem = o["certificate_pem"]!!.jsonPrimitive.content,
+            caPem = o["ca_pem"]!!.jsonPrimitive.content,
+            expiresAt = o["expires_at"]!!.jsonPrimitive.content.toLong(),
+            renewAfter = o["renew_after"]!!.jsonPrimitive.content.toLong(),
+            outsideUrl = (o["outside"] as? JsonObject)?.get("url")?.jsonPrimitive?.contentOrNull,
+        )
+    }
+
+    /** The same signed-in session, over another route to the same office. */
+    fun via(other: Endpoint): LocalApi {
+        require(other.certSha256 == endpoint.certSha256) { "a different office" }
+        return LocalApi(other).also { it.token = token }
     }
 
     fun logout() {

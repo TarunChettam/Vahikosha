@@ -51,3 +51,17 @@ the QR code. On the phone tap **Scan the pairing QR code**. The phone checks the
 security number from the QR code before it sends anything, then waits until the Owner
 approves it. If the camera can't be used, enter the PC address, security number and
 pairing code by hand.
+
+## Working from outside the office (Phase 2)
+
+On the office Wi-Fi, after sign-in, the phone asks the office for its device certificate
+(`POST /devices/me/certificate`), made for the phone's own Keystore key. If the Owner has
+switched outside access on, the answer includes the outside address. Each sync tries the office
+Wi-Fi first and, if that does not answer, goes through the relay with the device certificate.
+The office certificate stays pinned on both routes. Revoking the phone stops both at once.
+
+The device key now allows `DIGEST_NONE` as well as SHA-256, which TLS client authentication
+needs on Android. Phones paired with an earlier test build must be paired again.
+
+Live check (JVM): see `LiveRelayTest` for the relay and server commands, then
+`VK_TEST_RELAY=<cert folder> gradle :core:test`.

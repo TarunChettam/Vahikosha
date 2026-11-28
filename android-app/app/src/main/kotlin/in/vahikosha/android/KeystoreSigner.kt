@@ -36,7 +36,9 @@ class KeystoreSigner(context: Context) : DeviceSigner {
     private fun generate(strongBox: Boolean) {
         val spec = KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_SIGN)
             .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
-            .setDigests(KeyProperties.DIGEST_SHA256)
+            // NONE as well: TLS client authentication (coming in from outside through the relay)
+            // signs a digest the TLS library has already computed.
+            .setDigests(KeyProperties.DIGEST_SHA256, KeyProperties.DIGEST_NONE)
             .setIsStrongBoxBacked(strongBox)
             .build()
         KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, "AndroidKeyStore").run {
@@ -47,6 +49,8 @@ class KeystoreSigner(context: Context) : DeviceSigner {
 
     override fun publicKeyB64(): String =
         Base64.getEncoder().encodeToString((ks.getCertificate(ALIAS).publicKey as ECPublicKey).toSec1())
+
+    override fun tlsKey(): PrivateKey = ks.getKey(ALIAS, null) as PrivateKey
 
     override fun sign(message: ByteArray): ByteArray =
         Signature.getInstance("SHA256withECDSA").run {

@@ -242,7 +242,14 @@ fun SyncCard() {
                 },
                 style = MaterialTheme.typography.titleMedium, color = if (status.pending > 0) vk.warning else vk.success,
             )
-            Text("Last sync: ${whenText(status.lastOkAt)}", style = MaterialTheme.typography.bodySmall, color = vk.textMuted)
+            Text(
+                "Last sync: ${whenText(status.lastOkAt)}" + when (status.route) {
+                    "outside" -> ", from outside the office"
+                    "office" -> ", on the office Wi-Fi"
+                    else -> ""
+                },
+                style = MaterialTheme.typography.bodySmall, color = vk.textMuted,
+            )
             status.lastError?.let { Notice(it, Tone.Warning) }
             OutlinedButton(onClick = { scope.launch { PhoneData.syncOnce(ctx) } }, enabled = !status.running) {
                 Icon(Lucide.RefreshCw, contentDescription = null)

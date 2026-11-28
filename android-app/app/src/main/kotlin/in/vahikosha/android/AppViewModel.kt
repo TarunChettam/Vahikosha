@@ -157,6 +157,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val wsId = me.jsonObject["workspaces"]?.jsonArray?.firstOrNull()?.jsonObject?.get("id")?.jsonPrimitive?.content
         if (wsId != null && a.token != null) {
             Session(getApplication()).save(a.token!!, wsId, outcome.expires_at)
+            // The certificate for coming in from outside; sync retries this if it fails now.
+            withContext(Dispatchers.IO) { runCatching { a.deviceCertificate() } }
+                .onSuccess { Session(getApplication()).saveCertificate(it) }
             PhoneData.store(getApplication())
             SyncScheduler.periodic(getApplication())
             SyncScheduler.now(getApplication())
@@ -179,6 +182,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun forget() {
         Session(getApplication()).clear()
+        Session(getApplication()).forgetCertificate()
         SyncScheduler.stop(getApplication())
         links.forget()
         api = null

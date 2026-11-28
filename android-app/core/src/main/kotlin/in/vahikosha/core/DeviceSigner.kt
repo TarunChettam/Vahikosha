@@ -19,6 +19,12 @@ interface DeviceSigner {
     /** ECDSA P-256 with SHA-256, DER encoded. */
     fun sign(message: ByteArray): ByteArray
 
+    /**
+     * The same private key, for proving the device in a TLS handshake when coming in from
+     * outside the office (with the device certificate the office issued). Null if unsupported.
+     */
+    fun tlsKey(): java.security.PrivateKey? = null
+
     fun signB64(message: String): String = Base64.getEncoder().encodeToString(sign(message.toByteArray(Charsets.UTF_8)))
 
     /** Short number people read aloud when the Owner approves the device, e.g. "E96D-3D30". */
@@ -40,6 +46,8 @@ fun ECPublicKey.toSec1(): ByteArray {
 }
 
 class SoftwareSigner(private val pair: KeyPair = generate()) : DeviceSigner {
+    override fun tlsKey(): java.security.PrivateKey = pair.private
+
     override fun publicKeyB64(): String = Base64.getEncoder().encodeToString((pair.public as ECPublicKey).toSec1())
 
     override fun sign(message: ByteArray): ByteArray =

@@ -1,7 +1,16 @@
 package `in`.vahikosha.android.data
 
 import android.content.Context
+import `in`.vahikosha.core.DeviceCertificate
+import `in`.vahikosha.core.DeviceSigner
 import `in`.vahikosha.core.LocalApi
+import `in`.vahikosha.core.Reach
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.put
 import `in`.vahikosha.android.LinkStore
 
 /**
@@ -20,6 +29,32 @@ class Session(context: Context) {
 
     fun clear() {
         box.put("token", null); box.put("workspace", null); box.put("expires", null)
+    }
+
+    /** The device certificate for coming in from outside (kept until the device is unpaired). */
+    fun saveCertificate(c: DeviceCertificate) {
+        box.put("device_cert", buildJsonObject {
+            put("certificate_pem", c.certificatePem); put("ca_pem", c.caPem)
+            put("expires_at", c.expiresAt); put("renew_after", c.renewAfter); put("outside_url", c.outsideUrl)
+        }.toString().toByteArray())
+    }
+
+    fun certificate(): DeviceCertificate? = runCatching {
+        val o = Json.parseToJsonElement(box.get("device_cert")!!.decodeToString()).jsonObject
+        DeviceCertificate(
+            o["certificate_pem"]!!.jsonPrimitive.content, o["ca_pem"]!!.jsonPrimitive.content,
+            o["expires_at"]!!.jsonPrimitive.content.toLong(), o["renew_after"]!!.jsonPrimitive.content.toLong(),
+            o["outside_url"]?.jsonPrimitive?.contentOrNull,
+        )
+    }.getOrNull()
+
+    fun forgetCertificate() = box.put("device_cert", null)
+
+    /** Office Wi-Fi first, the relay when away (if the office gave this phone a certificate). */
+    fun reach(signer: DeviceSigner): Reach? {
+        val lan = api() ?: return null
+        val outside = runCatching { Reach.outsideApi(lan, signer, certificate(), System.currentTimeMillis()) }.getOrNull()
+        return Reach(lan, outside)
     }
 
     val workspaceId: String? get() = box.get("workspace")?.decodeToString()

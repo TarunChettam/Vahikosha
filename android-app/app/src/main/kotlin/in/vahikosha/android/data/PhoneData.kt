@@ -1,6 +1,7 @@
 package `in`.vahikosha.android.data
 
 import android.content.Context
+import `in`.vahikosha.android.KeystoreSigner
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
@@ -31,6 +32,8 @@ data class SyncStatus(
     val lastError: String? = null,
     val pending: Int = 0,
     val needsSignIn: Boolean = false,
+    /** "office" (office Wi-Fi) or "outside" (through the relay), for the last sync that reached the office. */
+    val route: String? = null,
     /** Bumped after each sync so screens re-read the local copy. */
     val version: Int = 0,
 )
@@ -70,14 +73,26 @@ object PhoneData {
     suspend fun syncOnce(context: Context): Result<Unit> = lock.withLock {
         val s = store(context)
         val session = Session(context)
-        val api = session.api()
+        val reach = session.reach(KeystoreSigner(context))
         val ws = session.workspaceId
-        if (api == null || ws == null) {
+        if (reach == null || ws == null) {
             _status.value = _status.value.copy(needsSignIn = true, pending = s.pendingCount())
             return Result.failure(IllegalStateException("sign in needed"))
         }
         _status.value = _status.value.copy(running = true, lastError = null)
-        val out = withContext(Dispatchers.IO) { runCatching { SyncEngine(s, HttpSyncApi(api, ws)).syncOnce() } }
+        val out = withContext(Dispatchers.IO) {
+            runCatching {
+                val api = reach.pick()
+                // On the office Wi-Fi, fetch or renew the certificate for coming in from outside.
+                if (reach.route == "office") {
+                    val c = session.certificate()
+                    if (c == null || System.currentTimeMillis() > c.renewAfter || c.outsideUrl == null) {
+                        runCatching { api.deviceCertificate() }.onSuccess { session.saveCertificate(it) }
+                    }
+                }
+                SyncEngine(s, HttpSyncApi(api, ws)).syncOnce()
+            }
+        }
         val now = System.currentTimeMillis()
         out.onSuccess { s.setMeta("last_ok", now.toString()) }
         val err = out.exceptionOrNull()
@@ -91,6 +106,7 @@ object PhoneData {
                 else -> err.message
             },
             needsSignIn = (err as? VkError.Api)?.status == 401,
+            route = if (out.isSuccess) reach.route else _status.value.route,
             pending = s.pendingCount(),
             version = _status.value.version + 1,
         )
