@@ -37,10 +37,10 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import com.composables.icons.lucide.ClipboardList
 import com.composables.icons.lucide.Ellipsis
-import com.composables.icons.lucide.HandCoins
 import com.composables.icons.lucide.House
 import com.composables.icons.lucide.LogOut
 import com.composables.icons.lucide.Lucide
+import com.composables.icons.lucide.Package
 import com.composables.icons.lucide.Users
 import com.composables.icons.lucide.WifiOff
 import com.google.mlkit.vision.barcode.common.Barcode
@@ -129,8 +129,8 @@ private data class Tab(val label: String, val icon: ImageVector, val phase: Int)
 fun HomeScreen(s: UiState, home: Screen.Home, onSignOut: () -> Unit) {
     val vk = LocalVk.current
     val tabs = listOf(
-        Tab("Home", Lucide.House, 1), Tab("Parties", Lucide.Users, 3), Tab("Orders", Lucide.ClipboardList, 5),
-        Tab("Collections", Lucide.HandCoins, 5), Tab("More", Lucide.Ellipsis, 1),
+        Tab("Home", Lucide.House, 1), Tab("Parties", Lucide.Users, 2), Tab("Visits", Lucide.ClipboardList, 2),
+        Tab("Stock", Lucide.Package, 2), Tab("More", Lucide.Ellipsis, 1),
     )
     var current by rememberSaveable { mutableStateOf(0) }
     Scaffold(
@@ -165,10 +165,15 @@ fun HomeScreen(s: UiState, home: Screen.Home, onSignOut: () -> Unit) {
                 when {
                     current == 0 -> {
                         StatusCard("Office server", if (s.online) "Connected" else "Not reachable", if (s.online) Tone.Success else Tone.Warning)
+                        SyncCard()
+                    }
+                    current == 1 -> PartiesTab()
+                    current == 2 -> VisitsTab()
+                    current == 3 -> StockTab()
+                    current == 4 -> {
+                        StatusCard("Signed in as", home.userName, Tone.Info)
                         StatusCard("This phone", s.deviceShortId, Tone.Info, mono = true)
                     }
-                    current == 4 -> StatusCard("Signed in as", home.userName, Tone.Info)
-                    else -> Notice("This arrives in Phase ${t.phase}. Your role and permissions already apply.", Tone.Info)
                 }
             }
         }

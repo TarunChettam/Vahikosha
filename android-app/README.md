@@ -31,6 +31,19 @@ The live test pairs a phone against a real office server. Start one first
 VK_TEST_SERVER=1 ./gradlew :core:test   (gradlew.bat on Windows)
 ```
 
+## Working offline (Phase 2)
+
+Parties and stock items come from Tally through the office server and are kept on the phone
+in an encrypted database (SQLCipher, key sealed by the Android Keystore). Visit notes and
+photos are saved on the phone first and queued; WorkManager sends them when there is a
+network (every 15 minutes, and soon after each change). The sync rules live in `core`
+(`Sync.kt`) and are tested on the JVM, including against a real server:
+
+```
+cargo run -p vk-server -- run --dev --data-dir <empty folder>
+VK_TEST_SYNC=1 ./gradlew :core:test
+```
+
 ## Pairing a phone
 
 On the office PC the Owner opens **Administration › Devices › Pair a device** and shows

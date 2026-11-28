@@ -47,5 +47,9 @@ dependencies {
     implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
     // Lucide, the one icon family used across Vahikosha (ISC licence).
     implementation("com.composables:icons-lucide:1.1.0")
+    // The phone's copy: SQLite encrypted with SQLCipher (AES-256); background sync with WorkManager.
+    implementation("net.zetetic:sqlcipher-android:4.17.0")
+    implementation("androidx.sqlite:sqlite:2.6.2")
+    implementation("androidx.work:work-runtime-ktx:2.10.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

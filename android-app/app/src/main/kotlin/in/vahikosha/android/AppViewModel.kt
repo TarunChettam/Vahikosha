@@ -6,7 +6,11 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import `in`.vahikosha.core.Endpoint
 import `in`.vahikosha.core.Fingerprint
+import `in`.vahikosha.android.data.PhoneData
+import `in`.vahikosha.android.data.Session
+import `in`.vahikosha.android.data.SyncScheduler
 import `in`.vahikosha.core.LocalApi
+import `in`.vahikosha.core.LoginOutcome
 import `in`.vahikosha.core.PairingQr
 import `in`.vahikosha.core.VkError
 import kotlinx.coroutines.Dispatchers
@@ -16,6 +20,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
@@ -135,8 +140,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun signIn(loginId: String, password: String, appCode: String?) = run {
         val l = _state.value.link ?: return@run
         val a = LocalApi(l.endpoint)
+        val outcome: LoginOutcome
         try {
-            withContext(Dispatchers.IO) { a.login(signer, l.deviceId, loginId, password, appCode) }
+            outcome = withContext(Dispatchers.IO) { a.login(signer, l.deviceId, loginId, password, appCode) }
         } catch (e: VkError.Api) {
             when (e.code) {
                 "device_pending" -> { _state.value = _state.value.copy(screen = Screen.Waiting); return@run }
@@ -147,6 +153,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         api = a
         val me = withContext(Dispatchers.IO) { a.call("GET", "/me") }
         val name = me.jsonObject["user"]?.jsonObject?.get("display_name")?.jsonPrimitive?.content ?: loginId
+        // Keep the session sealed on the phone so sync can run in the background.
+        val wsId = me.jsonObject["workspaces"]?.jsonArray?.firstOrNull()?.jsonObject?.get("id")?.jsonPrimitive?.content
+        if (wsId != null && a.token != null) {
+            Session(getApplication()).save(a.token!!, wsId, outcome.expires_at)
+            PhoneData.store(getApplication())
+            SyncScheduler.periodic(getApplication())
+            SyncScheduler.now(getApplication())
+        }
         val linkNow = l.copy(status = "active", lastLoginId = loginId.trim().lowercase())
         links.save(linkNow)
         _state.value = _state.value.copy(link = linkNow, needAppCode = false, screen = Screen.Home(name, l.workspaceName))
@@ -156,11 +170,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun signOut() = run {
         withContext(Dispatchers.IO) { runCatching { api?.logout() } }
+        // Unsent work stays on the phone and goes at the next sign-in.
+        Session(getApplication()).clear()
+        SyncScheduler.stop(getApplication())
         api = null
         _state.value = _state.value.copy(screen = Screen.SignIn)
     }
 
     fun forget() {
+        Session(getApplication()).clear()
+        SyncScheduler.stop(getApplication())
         links.forget()
         api = null
         _state.value = _state.value.copy(link = null, screen = Screen.Pair, error = null)
