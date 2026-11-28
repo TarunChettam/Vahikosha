@@ -1,0 +1,87 @@
+//! Schema migrations.
+//!
+//! Migrations are SQL files compiled into the server. Each is applied once, in its own
+//! transaction, and recorded with a SHA-256 checksum. On every start the checksums of
+//! applied migrations are compared, so an edited migration is caught instead of silently
+//! producing two different schemas in the field. A database made by a newer version is
+//! refused rather than opened by older code.
+
+use rusqlite::{Connection, OptionalExtension, params};
+use sha2::{Digest, Sha256};
+
+use crate::{Error, Result, clock::now_ms};
+
+pub struct Migration {
+    pub version: i64,
+    pub name: &'static str,
+    pub sql: &'static str,
+}
+
+pub const MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    name: "foundation",
+    sql: include_str!("../migrations/0001_foundation.sql"),
+}];
+
+pub fn latest_version() -> i64 {
+    MIGRATIONS.last().map(|m| m.version).unwrap_or(0)
+}
+
+fn checksum(sql: &str) -> String {
+    hex::encode(Sha256::digest(sql.as_bytes()))
+}
+
+/// Bring the schema up to date. Returns the versions that were applied now.
+pub fn run(conn: &mut Connection) -> Result<Vec<i64>> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_version (
+            version     INTEGER PRIMARY KEY,
+            name        TEXT NOT NULL,
+            checksum    TEXT NOT NULL,
+            applied_at  INTEGER NOT NULL
+        );",
+    )?;
+
+    let found: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_version",
+        [],
+        |r| r.get(0),
+    )?;
+    let known = latest_version();
+    if found > known {
+        return Err(Error::SchemaTooNew { found, known });
+    }
+
+    let mut applied = Vec::new();
+    for m in MIGRATIONS {
+        let sum = checksum(m.sql);
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT checksum FROM schema_version WHERE version = ?1",
+                [m.version],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match existing {
+            Some(s) if s == sum => continue,
+            Some(_) => {
+                return Err(Error::MigrationChanged {
+                    version: m.version,
+                    name: m.name.to_string(),
+                });
+            }
+            None => {
+                let tx =
+                    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                tx.execute_batch(m.sql)?;
+                tx.execute(
+                    "INSERT INTO schema_version (version, name, checksum, applied_at) VALUES (?1, ?2, ?3, ?4)",
+                    params![m.version, m.name, sum, now_ms()],
+                )?;
+                tx.commit()?;
+                applied.push(m.version);
+            }
+        }
+    }
+    Ok(applied)
+}
