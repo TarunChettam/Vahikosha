@@ -457,7 +457,8 @@ pub async fn put_piece(
                     let done = file_path(s, &ctx.workspace_id, &id, true);
                     let tmp = done.with_extension("sealing");
                     std::fs::write(&tmp, &sealed).map_err(io)?;
-                    std::fs::File::open(&tmp).and_then(|f| f.sync_all()).map_err(io)?;
+                    // Opened for writing: Windows refuses to flush a read-only handle.
+                    std::fs::OpenOptions::new().write(true).open(&tmp).and_then(|f| f.sync_all()).map_err(io)?;
                     std::fs::rename(&tmp, &done).map_err(io)?;
                     std::fs::remove_file(&part).ok();
                     tx.execute(

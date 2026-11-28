@@ -371,7 +371,8 @@ pub fn restore(
     let tmp = db_dir.join("office.vkdb.restoring");
     fs::copy(folder.join(DB_FILE), &tmp)?;
     {
-        let f = fs::File::open(&tmp)?;
+        // Opened for writing: Windows refuses to flush a read-only handle.
+        let f = fs::OpenOptions::new().write(true).open(&tmp)?;
         f.sync_all()?;
     }
     fs::rename(&tmp, crate::db_path(data_dir))?;
