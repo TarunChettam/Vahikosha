@@ -185,7 +185,15 @@ impl Harness {
             .unwrap();
         let resp = self.app.clone().oneshot(req).await.unwrap();
         let status = resp.status();
-        (status, resp.into_body().collect().await.unwrap().to_bytes().to_vec())
+        (
+            status,
+            resp.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
     }
 
     /// Send raw bytes (file pieces) and read a JSON answer.
@@ -200,11 +208,21 @@ impl Harness {
         let resp = self.app.clone().oneshot(req).await.unwrap();
         let status = resp.status();
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
     }
 
     /// Add a member with a paired, approved phone and return the phone and a full token.
-    pub async fn phone_user(&self, owner: &str, ws: &str, login: &str, name: &str, role: &str) -> (Device, String) {
+    pub async fn phone_user(
+        &self,
+        owner: &str,
+        ws: &str,
+        login: &str,
+        name: &str,
+        role: &str,
+    ) -> (Device, String) {
         let (st, m) = self
             .post(&format!("/w/{ws}/members"), Some(owner), json!({
                 "login_id": login, "display_name": name, "temporary_password": "temporary pass 1", "role_code": role
@@ -212,7 +230,13 @@ impl Harness {
             .await;
         assert_eq!(st, StatusCode::OK, "{m}");
         let user = m["user_id"].as_str().unwrap().to_string();
-        let (_, pc) = self.post(&format!("/w/{ws}/devices/pairing-codes"), Some(owner), json!({ "user_id": user })).await;
+        let (_, pc) = self
+            .post(
+                &format!("/w/{ws}/devices/pairing-codes"),
+                Some(owner),
+                json!({ "user_id": user }),
+            )
+            .await;
         let code = pc["code"].as_str().unwrap().to_string();
         let mut phone = Device::new();
         let (st, p) = self
@@ -225,7 +249,11 @@ impl Harness {
         phone.id = Some(p["device_id"].as_str().unwrap().to_string());
         let att = p["attachment_id"].as_str().unwrap();
         let (st, v) = self
-            .post(&format!("/w/{ws}/devices/attachments/{att}/approve"), Some(owner), json!({ "version": 1 }))
+            .post(
+                &format!("/w/{ws}/devices/attachments/{att}/approve"),
+                Some(owner),
+                json!({ "version": 1 }),
+            )
             .await;
         assert_eq!(st, StatusCode::OK, "{v}");
         let (_, v) = self.login(login, "temporary pass 1", &phone, None).await;

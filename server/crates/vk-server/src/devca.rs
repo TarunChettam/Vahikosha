@@ -70,8 +70,7 @@ impl DeviceCa {
                 fs::read_to_string(&cert_path)?,
             )
         } else {
-            let key =
-                rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(fmt)?;
+            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(fmt)?;
             let cert = ca_params().self_signed(&key).map_err(fmt)?;
             fs::write(&key_path, seal(&sub, key.serialize_pem().as_bytes()))?;
             fs::write(&cert_path, cert.pem())?;
@@ -105,8 +104,10 @@ impl DeviceCa {
         rand::thread_rng().fill_bytes(&mut serial);
         serial[0] &= 0x7f; // positive
         let mut p = rcgen::CertificateParams::new(Vec::<String>::new()).map_err(bad)?;
-        p.distinguished_name
-            .push(rcgen::DnType::CommonName, format!("Vahikosha device {device_id}"));
+        p.distinguished_name.push(
+            rcgen::DnType::CommonName,
+            format!("Vahikosha device {device_id}"),
+        );
         p.serial_number = Some(rcgen::SerialNumber::from_slice(&serial));
         p.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
         p.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
@@ -145,10 +146,12 @@ impl DeviceCa {
         roots
             .add(CertificateDer::from(self.cert_der.clone()))
             .map_err(|e| bad(&e))?;
-        let verifier =
-            rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-                .build()
-                .map_err(|e| bad(&e))?;
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            provider.clone(),
+        )
+        .build()
+        .map_err(|e| bad(&e))?;
         let certs = CertificateDer::pem_slice_iter(cert.cert_pem.as_bytes())
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| bad(&e))?;

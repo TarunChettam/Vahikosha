@@ -36,9 +36,15 @@ pub struct PushBody {
 
 /// Apply a batch of phone changes, each exactly once and each in its own transaction, in
 /// the order given. One bad change does not hold back the rest.
-pub async fn push(State(state): State<AppState>, ctx: WsCtx, Json(b): Json<PushBody>) -> ApiResult<Json<Value>> {
+pub async fn push(
+    State(state): State<AppState>,
+    ctx: WsCtx,
+    Json(b): Json<PushBody>,
+) -> ApiResult<Json<Value>> {
     if b.ops.len() > MAX_OPS {
-        return Err(ApiError::BadRequest(format!("send at most {MAX_OPS} changes at a time")));
+        return Err(ApiError::BadRequest(format!(
+            "send at most {MAX_OPS} changes at a time"
+        )));
     }
     let can_create = ctx.require("parties", "create").is_ok();
     let edit_any = ctx.require("parties", "edit").ok().map(|s| s != Scope::Own);
@@ -107,7 +113,11 @@ fn visit_filter(ctx: &WsCtx) -> Option<(&'static str, String)> {
 
 /// Everything that changed after `cursor`, oldest first. Keep calling with the returned
 /// cursor until `more` is false.
-pub async fn pull(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<PullQuery>) -> ApiResult<Json<Value>> {
+pub async fn pull(
+    State(state): State<AppState>,
+    ctx: WsCtx,
+    Query(q): Query<PullQuery>,
+) -> ApiResult<Json<Value>> {
     let limit = q.limit.unwrap_or(500).clamp(1, 2000);
     let parties = ctx.require("parties", "view").is_ok();
     let items = ctx.require("inventory", "view").is_ok();
@@ -175,7 +185,11 @@ pub struct ConflictQuery {
     all: bool,
 }
 
-pub async fn list_conflicts(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<ConflictQuery>) -> ApiResult<Json<Value>> {
+pub async fn list_conflicts(
+    State(state): State<AppState>,
+    ctx: WsCtx,
+    Query(q): Query<ConflictQuery>,
+) -> ApiResult<Json<Value>> {
     let scope = ctx.require("parties", "edit")?;
     state
         .db(move |s| {
@@ -287,31 +301,51 @@ fn files_key(s: &crate::state::Inner) -> [u8; 32] {
 }
 
 fn valid_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 fn file_path(s: &crate::state::Inner, ws: &str, id: &str, complete: bool) -> std::path::PathBuf {
-    s.data_dir.join("files").join(ws).join(if complete { id.to_string() } else { format!("{id}.part") })
+    s.data_dir.join("files").join(ws).join(if complete {
+        id.to_string()
+    } else {
+        format!("{id}.part")
+    })
 }
 
 /// Announce a file before sending it. Repeating the same announcement is harmless and
 /// returns how much has arrived, which is where the phone resumes.
-pub async fn announce_file(State(state): State<AppState>, ctx: WsCtx, Json(b): Json<FileBody>) -> ApiResult<Json<Value>> {
+pub async fn announce_file(
+    State(state): State<AppState>,
+    ctx: WsCtx,
+    Json(b): Json<FileBody>,
+) -> ApiResult<Json<Value>> {
     if ctx.require("parties", "create").is_err() {
         ctx.require("parties", "edit")?;
     }
     if !valid_id(&b.id) {
-        return Err(ApiError::BadRequest("file id must be 1 to 64 letters, digits, - or _".into()));
+        return Err(ApiError::BadRequest(
+            "file id must be 1 to 64 letters, digits, - or _".into(),
+        ));
     }
     let sha = b.sha256.to_ascii_lowercase();
     if sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(ApiError::BadRequest("sha256 must be 64 hex characters".into()));
+        return Err(ApiError::BadRequest(
+            "sha256 must be 64 hex characters".into(),
+        ));
     }
     if !(1..=25 * 1024 * 1024).contains(&b.size) {
-        return Err(ApiError::BadRequest("files must be between 1 byte and 25 MB".into()));
+        return Err(ApiError::BadRequest(
+            "files must be between 1 byte and 25 MB".into(),
+        ));
     }
     if !MIMES.contains(&b.mime.as_str()) {
-        return Err(ApiError::BadRequest("only JPEG, PNG, WebP photos and PDF files can be sent".into()));
+        return Err(ApiError::BadRequest(
+            "only JPEG, PNG, WebP photos and PDF files can be sent".into(),
+        ));
     }
     state
         .db(move |s| {
@@ -363,7 +397,10 @@ pub async fn put_piece(
         return Err(ApiError::NotFound);
     }
     if body.is_empty() || body.len() > PIECE_MAX {
-        return Err(ApiError::BadRequest(format!("pieces must be 1 byte to {} KB", PIECE_MAX / 1024)));
+        return Err(ApiError::BadRequest(format!(
+            "pieces must be 1 byte to {} KB",
+            PIECE_MAX / 1024
+        )));
     }
     state
         .db(move |s| {
@@ -439,14 +476,26 @@ pub async fn put_piece(
         .await
 }
 
-pub async fn file_status(State(state): State<AppState>, ctx: WsCtx, Path((_, id)): Path<(String, String)>) -> ApiResult<Json<Value>> {
+pub async fn file_status(
+    State(state): State<AppState>,
+    ctx: WsCtx,
+    Path((_, id)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
     ctx.require("parties", "view")?;
     state
-        .db(move |s| Ok(Json(s.store.read(|c| file_json(c, &ctx.workspace_id, &id))?)))
+        .db(move |s| {
+            Ok(Json(
+                s.store.read(|c| file_json(c, &ctx.workspace_id, &id))?,
+            ))
+        })
         .await
 }
 
-pub async fn file_content(State(state): State<AppState>, ctx: WsCtx, Path((_, id)): Path<(String, String)>) -> ApiResult<Response> {
+pub async fn file_content(
+    State(state): State<AppState>,
+    ctx: WsCtx,
+    Path((_, id)): Path<(String, String)>,
+) -> ApiResult<Response> {
     ctx.require("parties", "view")?;
     state
         .db(move |s| {
@@ -454,11 +503,20 @@ pub async fn file_content(State(state): State<AppState>, ctx: WsCtx, Path((_, id
             if f["status"] != "complete" {
                 return Err(ApiError::NotFound);
             }
-            let sealed = std::fs::read(file_path(s, &ctx.workspace_id, &id, true)).map_err(|e| ApiError::Internal(e.to_string()))?;
-            let bytes = open(&files_key(s), &sealed).ok_or_else(|| ApiError::Internal(format!("stored file {id} cannot be read")))?;
+            let sealed = std::fs::read(file_path(s, &ctx.workspace_id, &id, true))
+                .map_err(|e| ApiError::Internal(e.to_string()))?;
+            let bytes = open(&files_key(s), &sealed)
+                .ok_or_else(|| ApiError::Internal(format!("stored file {id} cannot be read")))?;
             let mut h = HeaderMap::new();
-            h.insert(header::CONTENT_TYPE, HeaderValue::from_str(f["mime"].as_str().unwrap_or("application/octet-stream")).map_err(|e| ApiError::Internal(e.to_string()))?);
-            h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=86400"));
+            h.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_str(f["mime"].as_str().unwrap_or("application/octet-stream"))
+                    .map_err(|e| ApiError::Internal(e.to_string()))?,
+            );
+            h.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=86400"),
+            );
             Ok((h, bytes).into_response())
         })
         .await
@@ -474,7 +532,11 @@ pub struct VisitQuery {
     offset: Option<i64>,
 }
 
-pub async fn list_visit_notes(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<VisitQuery>) -> ApiResult<Json<Value>> {
+pub async fn list_visit_notes(
+    State(state): State<AppState>,
+    ctx: WsCtx,
+    Query(q): Query<VisitQuery>,
+) -> ApiResult<Json<Value>> {
     let (cond, branches) = visit_filter(&ctx).ok_or(ApiError::Forbidden)?;
     let cond = cond.replace("owner_user_id", "v.created_by");
     state

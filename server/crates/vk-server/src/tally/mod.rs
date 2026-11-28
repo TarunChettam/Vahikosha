@@ -96,7 +96,12 @@ pub struct Freshness {
 
 pub fn freshness(link: Option<&Link>, now: i64) -> Freshness {
     let Some(l) = link else {
-        return Freshness { state: "never", last_success_at: None, stale_after_s: 86400, interval_s: 300 };
+        return Freshness {
+            state: "never",
+            last_success_at: None,
+            stale_after_s: 86400,
+            interval_s: 300,
+        };
     };
     let state = match l.last_success_at {
         None => "never",
@@ -104,7 +109,12 @@ pub fn freshness(link: Option<&Link>, now: i64) -> Freshness {
         Some(t) if now - t <= l.stale_after_s * 1000 => "cached",
         Some(_) => "stale",
     };
-    Freshness { state, last_success_at: l.last_success_at, stale_after_s: l.stale_after_s, interval_s: l.interval_s }
+    Freshness {
+        state,
+        last_success_at: l.last_success_at,
+        stale_after_s: l.stale_after_s,
+        interval_s: l.interval_s,
+    }
 }
 
 /// Today's date and hour on the office PC's clock (India Standard Time when unknown).
@@ -121,7 +131,9 @@ pub fn local_now() -> (String, u8) {
 fn add_days(iso: &str, days: i64) -> String {
     let fmt = time::macros::format_description!("[year]-[month]-[day]");
     let d = time::Date::parse(iso, &fmt).unwrap_or(time::Date::MIN);
-    (d + time::Duration::days(days)).format(&fmt).unwrap_or_else(|_| iso.to_string())
+    (d + time::Duration::days(days))
+        .format(&fmt)
+        .unwrap_or_else(|_| iso.to_string())
 }
 
 /// Month-sized pieces of `from..=to`, for first syncs of large companies.
@@ -133,7 +145,11 @@ pub fn month_ranges(from: &str, to: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     while a <= end {
         let next = time::Date::from_calendar_date(
-            if a.month() == time::Month::December { a.year() + 1 } else { a.year() },
+            if a.month() == time::Month::December {
+                a.year() + 1
+            } else {
+                a.year()
+            },
             a.month().next(),
             1,
         )
@@ -157,7 +173,9 @@ pub enum SyncError {
     AlreadyRunning,
     #[error("Tally is not set up for this business yet")]
     NotConfigured,
-    #[error("the company open in Tally is a different company from the one linked to this business (same name, different identity)")]
+    #[error(
+        "the company open in Tally is a different company from the one linked to this business (same name, different identity)"
+    )]
     CompanyChanged,
     #[error(transparent)]
     Tally(#[from] TallyError),
@@ -207,28 +225,56 @@ impl Drop for RunGuard {
 }
 
 pub fn is_running(s: &Inner, ws: &str) -> bool {
-    s.tally_running.lock().map(|g| g.contains(ws)).unwrap_or(false)
+    s.tally_running
+        .lock()
+        .map(|g| g.contains(ws))
+        .unwrap_or(false)
 }
 
 /// Claim the sync slot for a business and record a run. Returns the run ID; the sync itself
 /// runs in `run_claimed` so the caller can answer the request straight away.
-pub async fn start(state: &AppState, ws: &str, trigger: Trigger, by: Option<String>, full: bool) -> Result<String, SyncError> {
+pub async fn start(
+    state: &AppState,
+    ws: &str,
+    trigger: Trigger,
+    by: Option<String>,
+    full: bool,
+) -> Result<String, SyncError> {
     {
-        let mut set = state.0.tally_running.lock().map_err(|_| SyncError::Internal("lock".into()))?;
+        let mut set = state
+            .0
+            .tally_running
+            .lock()
+            .map_err(|_| SyncError::Internal("lock".into()))?;
         if !set.insert(ws.to_string()) {
             return Err(SyncError::AlreadyRunning);
         }
     }
-    let guard = RunGuard { state: state.clone(), ws: ws.to_string() };
+    let guard = RunGuard {
+        state: state.clone(),
+        ws: ws.to_string(),
+    };
     let ws_ = ws.to_string();
-    let link = state.db(move |s| Ok(s.store.read(|c| load_link(c, &ws_))?)).await?;
+    let link = state
+        .db(move |s| Ok(s.store.read(|c| load_link(c, &ws_))?))
+        .await?;
     let Some(link) = link.filter(|l| l.company_name.is_some()) else {
         return Err(SyncError::NotConfigured);
     };
-    let kind = if link.last_success_at.is_none() { "first" } else if full { "full" } else { "quick" };
+    let kind = if link.last_success_at.is_none() {
+        "first"
+    } else if full {
+        "full"
+    } else {
+        "quick"
+    };
     let run_id = new_id();
     let (rid, ws_, k, by_) = (run_id.clone(), ws.to_string(), kind.to_string(), by.clone());
-    let trig = if trigger == Trigger::Manual { "manual" } else { "schedule" };
+    let trig = if trigger == Trigger::Manual {
+        "manual"
+    } else {
+        "schedule"
+    };
     state
         .db(move |s| {
             s.store.write(|tx| {
@@ -274,6 +320,15 @@ pub async fn run_claimed(state: &AppState, link: Link, run_id: &str, full: bool)
                         )?;
                         // Phones see parties and stock items from this sync on their next pull.
                         crate::sync::publish_tally(tx, &ws_, now)?;
+                        // Pending bills change only when vouchers or ledgers did.
+                        let changed = ["vouchers", "ledgers", "marked_deleted"]
+                            .iter()
+                            .any(|k| out.counts[*k].as_i64().unwrap_or(0) > 0);
+                        if changed || out.kind == "first" || out.was_full {
+                            crate::api::tally::rebuild_outstanding(tx, &ws_)?;
+                        }
+                        // Keep the query planner's statistics current as the copy grows.
+                        let _ = tx.execute_batch("PRAGMA optimize;");
                     }
                     Err(e) => {
                         tx.execute(
@@ -315,7 +370,12 @@ where
         .await?)
 }
 
-async fn sync(state: &AppState, link: &Link, run_id: &str, full: bool) -> Result<Outcome, SyncError> {
+async fn sync(
+    state: &AppState,
+    link: &Link,
+    run_id: &str,
+    full: bool,
+) -> Result<Outcome, SyncError> {
     let ws = link.workspace_id.clone();
     let client = TallyClient::new(&link.host, link.port, REQUEST_TIMEOUT)?;
     let product = client.ping().await?;
@@ -334,42 +394,73 @@ async fn sync(state: &AppState, link: &Link, run_id: &str, full: bool) -> Result
             .find(|c| c.name == name)
             .ok_or(TallyError::CompanyNotLoaded(name.clone()))?,
     };
-    let went_back = company.alter_master_id < link.master_alter_id || company.alter_voucher_id < link.voucher_alter_id;
+    let went_back = company.alter_master_id < link.master_alter_id
+        || company.alter_voucher_id < link.voucher_alter_id;
     let first = link.last_success_at.is_none() || went_back;
     let full = full || first;
-    let kind = if first { "first" } else if full { "full" } else { "quick" };
+    let kind = if first {
+        "first"
+    } else if full {
+        "full"
+    } else {
+        "quick"
+    };
     let mut counts = serde_json::Map::new();
     if went_back {
-        counts.insert("restarted".into(), json!("Tally's change counters went back, so everything was read again"));
+        counts.insert(
+            "restarted".into(),
+            json!("Tally's change counters went back, so everything was read again"),
+        );
     }
 
     // Masters.
     let masters_changed = full || company.alter_master_id > link.master_alter_id;
     if masters_changed {
-        let after = if full { None } else { Some(link.master_alter_id) };
+        let after = if full {
+            None
+        } else {
+            Some(link.master_alter_id)
+        };
         for kind in MasterKind::ALL {
-            let root = client.masters_raw(kind, product, &company.name, after).await?;
+            let root = client
+                .masters_raw(kind, product, &company.name, after)
+                .await?;
             let ws2 = ws.clone();
             let n = match kind {
                 MasterKind::Group => {
                     let list = parse::groups(&root);
-                    write(state, move |tx, now| mirror::upsert_groups(tx, &ws2, &list, now)).await?
+                    write(state, move |tx, now| {
+                        mirror::upsert_groups(tx, &ws2, &list, now)
+                    })
+                    .await?
                 }
                 MasterKind::Ledger => {
                     let list = parse::ledgers(&root);
-                    write(state, move |tx, now| mirror::upsert_ledgers(tx, &ws2, &list, now)).await?
+                    write(state, move |tx, now| {
+                        mirror::upsert_ledgers(tx, &ws2, &list, now)
+                    })
+                    .await?
                 }
                 MasterKind::Unit => {
                     let list = parse::units(&root);
-                    write(state, move |tx, now| mirror::upsert_units(tx, &ws2, &list, now)).await?
+                    write(state, move |tx, now| {
+                        mirror::upsert_units(tx, &ws2, &list, now)
+                    })
+                    .await?
                 }
                 MasterKind::StockItem => {
                     let list = parse::stock_items(&root);
-                    write(state, move |tx, now| mirror::upsert_stock_items(tx, &ws2, &list, now)).await?
+                    write(state, move |tx, now| {
+                        mirror::upsert_stock_items(tx, &ws2, &list, now)
+                    })
+                    .await?
                 }
                 MasterKind::StockGroup | MasterKind::Godown | MasterKind::VoucherType => {
                     let list = parse::heads(&root, &kind.tally_type().to_ascii_uppercase());
-                    write(state, move |tx, now| mirror::upsert_plain(tx, &ws2, kind, &list, now)).await?
+                    write(state, move |tx, now| {
+                        mirror::upsert_plain(tx, &ws2, kind, &list, now)
+                    })
+                    .await?
                 }
             };
             counts.insert(kind.key().into(), json!(n));
@@ -384,20 +475,32 @@ async fn sync(state: &AppState, link: &Link, run_id: &str, full: bool) -> Result
         .or(company.starting_from.clone())
         .or(link.books_from.clone())
         .unwrap_or_else(|| "2000-04-01".into());
-    let last = company.last_voucher_date.clone().unwrap_or_else(|| today.clone()).max(today.clone());
+    let last = company
+        .last_voucher_date
+        .clone()
+        .unwrap_or_else(|| today.clone())
+        .max(today.clone());
     let to = add_days(&last, 400);
     let mut vouchers = 0usize;
     if full {
         for (a, b) in month_ranges(&from, &to) {
             let list = client.vouchers(&company.name, &a, &b, None).await?;
             let ws2 = ws.clone();
-            vouchers += write(state, move |tx, now| mirror::upsert_vouchers(tx, &ws2, &list, now)).await?;
+            vouchers += write(state, move |tx, now| {
+                mirror::upsert_vouchers(tx, &ws2, &list, now)
+            })
+            .await?;
             progress(state, run_id, &counts, vouchers).await;
         }
     } else if company.alter_voucher_id > link.voucher_alter_id {
-        let list = client.vouchers(&company.name, &from, &to, Some(link.voucher_alter_id)).await?;
+        let list = client
+            .vouchers(&company.name, &from, &to, Some(link.voucher_alter_id))
+            .await?;
         let ws2 = ws.clone();
-        vouchers = write(state, move |tx, now| mirror::upsert_vouchers(tx, &ws2, &list, now)).await?;
+        vouchers = write(state, move |tx, now| {
+            mirror::upsert_vouchers(tx, &ws2, &list, now)
+        })
+        .await?;
     }
     counts.insert("vouchers".into(), json!(vouchers));
 
@@ -405,16 +508,32 @@ async fn sync(state: &AppState, link: &Link, run_id: &str, full: bool) -> Result
     if full {
         let mut deleted = 0usize;
         for kind in MasterKind::ALL {
-            let present: HashSet<String> = client.master_guids(kind, &company.name).await?.into_iter().collect();
+            let present: HashSet<String> = client
+                .master_guids(kind, &company.name)
+                .await?
+                .into_iter()
+                .collect();
             let ws2 = ws.clone();
-            deleted += write(state, move |tx, _| mirror::mark_missing_masters(tx, &ws2, kind, &present)).await?;
+            deleted += write(state, move |tx, _| {
+                mirror::mark_missing_masters(tx, &ws2, kind, &present)
+            })
+            .await?;
         }
         let mut present = HashSet::new();
         for (a, b) in year_ranges(&from, &to) {
-            present.extend(client.voucher_ids(&company.name, &a, &b).await?.into_iter().map(|v| v.guid));
+            present.extend(
+                client
+                    .voucher_ids(&company.name, &a, &b)
+                    .await?
+                    .into_iter()
+                    .map(|v| v.guid),
+            );
         }
         let (ws2, f2, t2) = (ws.clone(), from.clone(), to.clone());
-        deleted += write(state, move |tx, _| mirror::mark_missing_vouchers(tx, &ws2, &f2, &t2, &present)).await?;
+        deleted += write(state, move |tx, _| {
+            mirror::mark_missing_vouchers(tx, &ws2, &f2, &t2, &present)
+        })
+        .await?;
         counts.insert("marked_deleted".into(), json!(deleted));
     }
 
@@ -440,15 +559,23 @@ fn year_ranges(from: &str, to: &str) -> Vec<(String, String)> {
 }
 
 /// Show progress on a long first sync.
-async fn progress(state: &AppState, run_id: &str, counts: &serde_json::Map<String, Value>, vouchers: usize) {
+async fn progress(
+    state: &AppState,
+    run_id: &str,
+    counts: &serde_json::Map<String, Value>,
+    vouchers: usize,
+) {
     let mut c = counts.clone();
     c.insert("vouchers".into(), json!(vouchers));
     let (rid, text) = (run_id.to_string(), Value::Object(c).to_string());
     let _ = state
         .db(move |s| {
             s.store.write(|tx| {
-                tx.execute("UPDATE tally_sync_run SET counts = ?2 WHERE id = ?1", params![rid, text])
-                    .map_err(ApiError::from)
+                tx.execute(
+                    "UPDATE tally_sync_run SET counts = ?2 WHERE id = ?1",
+                    params![rid, text],
+                )
+                .map_err(ApiError::from)
             })
         })
         .await;
@@ -478,12 +605,15 @@ pub async fn scheduler(state: AppState) {
         let now = now_ms();
         let (_, hour) = local_now();
         for (ws, interval, full_hour, last_attempt, last_full) in due {
-            let full = hour as i64 == full_hour && last_full.is_none_or(|t| now - t > 20 * 3600 * 1000);
+            let full =
+                hour as i64 == full_hour && last_full.is_none_or(|t| now - t > 20 * 3600 * 1000);
             let quick = last_attempt.is_none_or(|t| now - t >= interval * 1000);
             if (quick || full) && !is_running(&state.0, &ws) {
                 match start(&state, &ws, Trigger::Schedule, None, full).await {
                     Ok(_) | Err(SyncError::AlreadyRunning) | Err(SyncError::NotConfigured) => {}
-                    Err(e) => tracing::warn!(error = %e, workspace = %ws, "could not start a Tally sync"),
+                    Err(e) => {
+                        tracing::warn!(error = %e, workspace = %ws, "could not start a Tally sync")
+                    }
                 }
             }
         }
@@ -536,10 +666,24 @@ mod tests {
     #[test]
     fn freshness_labels() {
         let mut l = Link {
-            workspace_id: "w".into(), host: "h".into(), port: 9000, company_name: Some("c".into()), company_guid: None,
-            product: None, books_from: None, enabled: true, interval_s: 300, stale_after_s: 86400, full_check_hour: 2,
-            master_alter_id: 0, voucher_alter_id: 0, last_attempt_at: None, last_success_at: None, last_full_at: None,
-            last_error: None, last_error_code: None,
+            workspace_id: "w".into(),
+            host: "h".into(),
+            port: 9000,
+            company_name: Some("c".into()),
+            company_guid: None,
+            product: None,
+            books_from: None,
+            enabled: true,
+            interval_s: 300,
+            stale_after_s: 86400,
+            full_check_hour: 2,
+            master_alter_id: 0,
+            voucher_alter_id: 0,
+            last_attempt_at: None,
+            last_success_at: None,
+            last_full_at: None,
+            last_error: None,
+            last_error_code: None,
         };
         let now = 10_000_000_000;
         assert_eq!(freshness(Some(&l), now).state, "never");

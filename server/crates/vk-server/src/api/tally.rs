@@ -80,23 +80,32 @@ pub async fn put_settings(
     ctx.require("tally", "manage")?;
     let host = b.host.trim().to_string();
     if vk_tally::TallyClient::new(&host, b.port, tally::REQUEST_TIMEOUT).is_err() || b.port == 0 {
-        return Err(ApiError::BadRequest("enter the name or IP address of the PC running Tally, and its port".into()));
+        return Err(ApiError::BadRequest(
+            "enter the name or IP address of the PC running Tally, and its port".into(),
+        ));
     }
     let name = b.company_name.trim().to_string();
     if name.is_empty() {
-        return Err(ApiError::BadRequest("choose the Tally company for this business".into()));
+        return Err(ApiError::BadRequest(
+            "choose the Tally company for this business".into(),
+        ));
     }
     let interval = b.interval_s.unwrap_or(300);
     let stale = b.stale_after_s.unwrap_or(86400);
     let hour = b.full_check_hour.unwrap_or(2);
-    if !(60..=86400).contains(&interval) || !(600..=2_592_000).contains(&stale) || !(0..=23).contains(&hour) {
+    if !(60..=86400).contains(&interval)
+        || !(600..=2_592_000).contains(&stale)
+        || !(0..=23).contains(&hour)
+    {
         return Err(ApiError::BadRequest(
             "sync every 1 minute to 24 hours, stale after 10 minutes to 30 days, nightly check at hour 0 to 23".into(),
         ));
     }
     let ws = ctx.workspace_id.clone();
     if tally::is_running(&state.0, &ws) {
-        return Err(ApiError::Conflict("wait for the running Tally sync to finish".into()));
+        return Err(ApiError::Conflict(
+            "wait for the running Tally sync to finish".into(),
+        ));
     }
     state
         .db(move |s| {
@@ -118,6 +127,7 @@ pub async fn put_settings(
                     tally::mirror::clear(tx, &ws)?;
                     // Phones drop the old company's parties and items on their next pull.
                     crate::sync::publish_tally(tx, &ws, now_ms())?;
+                    rebuild_outstanding(tx, &ws)?;
                 }
                 let reset = old.is_none() || changes_company;
                 tx.execute(
@@ -185,13 +195,27 @@ pub async fn sync_now(
         ctx.require("tally", "manage")?;
     }
     let full = body.map(|b| b.full).unwrap_or(false);
-    let run_id = tally::start(&state, &ctx.workspace_id, Trigger::Manual, Some(ctx.auth.user_id.clone()), full)
-        .await
-        .map_err(tally::api_err)?;
+    let run_id = tally::start(
+        &state,
+        &ctx.workspace_id,
+        Trigger::Manual,
+        Some(ctx.auth.user_id.clone()),
+        full,
+    )
+    .await
+    .map_err(tally::api_err)?;
     let rid = run_id.clone();
     state
         .db(move |s| {
-            s.store.write(|tx| ctx.audit(tx, "tally.sync_started", "tally_sync_run", Some(&rid), json!({ "full": full })))
+            s.store.write(|tx| {
+                ctx.audit(
+                    tx,
+                    "tally.sync_started",
+                    "tally_sync_run",
+                    Some(&rid),
+                    json!({ "full": full }),
+                )
+            })
         })
         .await?;
     Ok(Json(json!({ "run_id": run_id })))
@@ -209,6 +233,8 @@ pub struct Page {
     vtype: Option<String>,
     party: Option<String>,
     ledger: Option<String>,
+    /// Outstanding: "receivable" or "payable" (both when absent).
+    side: Option<String>,
 }
 
 impl Page {
@@ -219,11 +245,22 @@ impl Page {
         self.offset.unwrap_or(0).max(0)
     }
     fn like(&self) -> String {
-        format!("%{}%", self.q.as_deref().unwrap_or("").trim().replace(['%', '_'], ""))
+        format!(
+            "%{}%",
+            self.q
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .replace(['%', '_'], "")
+        )
     }
 }
 
-pub async fn list_runs(State(state): State<AppState>, ctx: WsCtx, Query(p): Query<Page>) -> ApiResult<Json<Value>> {
+pub async fn list_runs(
+    State(state): State<AppState>,
+    ctx: WsCtx,
+    Query(p): Query<Page>,
+) -> ApiResult<Json<Value>> {
     ctx.require("tally", "view")?;
     let ws = ctx.workspace_id.clone();
     state
@@ -247,7 +284,11 @@ fn with_freshness(c: &Connection, ws: &str, mut body: Value) -> ApiResult<Value>
     Ok(body)
 }
 
-pub async fn list_ledgers(State(state): State<AppState>, ctx: WsCtx, Query(p): Query<Page>) -> ApiResult<Json<Value>> {
+pub async fn list_ledgers(
+    State(state): State<AppState>,
+    ctx: WsCtx,
+    Query(p): Query<Page>,
+) -> ApiResult<Json<Value>> {
     ctx.require("tally", "view")?;
     let ws = ctx.workspace_id.clone();
     state
@@ -283,7 +324,11 @@ pub async fn list_ledgers(State(state): State<AppState>, ctx: WsCtx, Query(p): Q
         .await
 }
 
-pub async fn list_stock_items(State(state): State<AppState>, ctx: WsCtx, Query(p): Query<Page>) -> ApiResult<Json<Value>> {
+pub async fn list_stock_items(
+    State(state): State<AppState>,
+    ctx: WsCtx,
+    Query(p): Query<Page>,
+) -> ApiResult<Json<Value>> {
     ctx.require("tally", "view")?;
     let ws = ctx.workspace_id.clone();
     state
@@ -315,7 +360,11 @@ pub async fn list_stock_items(State(state): State<AppState>, ctx: WsCtx, Query(p
         .await
 }
 
-pub async fn list_vouchers(State(state): State<AppState>, ctx: WsCtx, Query(p): Query<Page>) -> ApiResult<Json<Value>> {
+pub async fn list_vouchers(
+    State(state): State<AppState>,
+    ctx: WsCtx,
+    Query(p): Query<Page>,
+) -> ApiResult<Json<Value>> {
     ctx.require("tally", "view")?;
     let ws = ctx.workspace_id.clone();
     state
@@ -409,36 +458,78 @@ pub async fn get_voucher(
         .await
 }
 
-/// Pending bills, worked out from every bill reference in the local copy. Cancelled,
-/// optional and deleted vouchers do not count.
-pub fn outstanding(c: &Connection, ws: &str, ledger: Option<&str>) -> rusqlite::Result<Vec<Value>> {
-    c.prepare(
-        "SELECT b.ledger, b.bill_name, SUM(b.amount_paise) AS pending,
-                MIN(CASE WHEN b.bill_type IN ('New Ref', 'Advance') OR b.source = 'opening' THEN b.bill_date END) AS bill_date,
-                MAX(b.credit_period), l.parent
+/// Work out pending bills again from every bill reference in the local copy, into
+/// tally_outstanding. Cancelled, optional and deleted vouchers do not count. Runs inside the
+/// sync's transaction, so screens never see a half-built list.
+pub fn rebuild_outstanding(c: &Connection, ws: &str) -> rusqlite::Result<usize> {
+    c.execute(
+        "DELETE FROM tally_outstanding WHERE workspace_id = ?1",
+        [ws],
+    )?;
+    c.execute(
+        "INSERT INTO tally_outstanding (workspace_id, ledger, bill_name, pending_paise, bill_date, credit_period, grp)
+         SELECT b.workspace_id, b.ledger, b.bill_name, SUM(b.amount_paise) AS pending,
+                MIN(CASE WHEN b.bill_type IN ('New Ref', 'Advance') OR b.source = 'opening' THEN b.bill_date END),
+                MAX(b.credit_period), MAX(l.parent)
          FROM tally_bill b
          LEFT JOIN tally_voucher v ON b.source = 'voucher' AND v.workspace_id = b.workspace_id AND v.guid = b.source_guid
          LEFT JOIN tally_ledger l ON l.workspace_id = b.workspace_id AND l.name = b.ledger AND l.deleted_in_tally = 0
-         WHERE b.workspace_id = ?1 AND (?2 = '' OR b.ledger = ?2)
+         WHERE b.workspace_id = ?1
            AND (b.source = 'opening' OR (v.deleted_in_tally = 0 AND v.is_cancelled = 0 AND v.is_optional = 0))
-         GROUP BY b.ledger, b.bill_name
-         HAVING pending <> 0
-         ORDER BY bill_date, b.ledger",
-    )?
-    .query_map(params![ws, ledger.unwrap_or("")], |r| {
-        let bill_date: Option<String> = r.get(3)?;
-        let period: Option<String> = r.get(4)?;
-        Ok(json!({
-            "ledger": r.get::<_, String>(0)?,
-            "bill": r.get::<_, String>(1)?,
-            "pending_paise": r.get::<_, i64>(2)?,
-            "bill_date": bill_date,
-            "credit_period": period,
-            "due_date": due_date(bill_date.as_deref(), period.as_deref()),
-            "group": r.get::<_, Option<String>>(5)?,
-        }))
-    })?
-    .collect()
+         GROUP BY b.workspace_id, b.ledger, b.bill_name
+         HAVING pending <> 0",
+        [ws],
+    )
+}
+
+/// Pending bills, oldest first, plus the receivable and payable totals over all of them
+/// (not only the page shown).
+pub fn outstanding(
+    c: &Connection,
+    ws: &str,
+    ledger: Option<&str>,
+    side: Option<&str>,
+    limit: i64,
+    offset: i64,
+) -> rusqlite::Result<(Vec<Value>, i64, i64, i64)> {
+    let (receivable, payable): (i64, i64) = c.query_row(
+        "SELECT IFNULL(SUM(CASE WHEN pending_paise < 0 THEN -pending_paise END), 0),
+                IFNULL(SUM(CASE WHEN pending_paise > 0 THEN pending_paise END), 0)
+         FROM tally_outstanding WHERE workspace_id = ?1 AND (?2 = '' OR ledger = ?2)",
+        params![ws, ledger.unwrap_or("")],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let sign = match side {
+        Some("receivable") => " AND pending_paise < 0",
+        Some("payable") => " AND pending_paise > 0",
+        _ => "",
+    };
+    let filter = format!("workspace_id = ?1 AND (?2 = '' OR ledger = ?2){sign}");
+    let count: i64 = c.query_row(
+        &format!("SELECT COUNT(*) FROM tally_outstanding WHERE {filter}"),
+        params![ws, ledger.unwrap_or("")],
+        |r| r.get(0),
+    )?;
+    let bills = c
+        .prepare(&format!(
+            "SELECT ledger, bill_name, pending_paise, bill_date, credit_period, grp FROM tally_outstanding
+             WHERE {filter} ORDER BY bill_date, ledger, bill_name LIMIT ?3 OFFSET ?4"
+        ))?
+        .query_map(params![ws, ledger.unwrap_or(""), limit, offset], |r| {
+            let bill_date: Option<String> = r.get(3)?;
+            let period: Option<String> = r.get(4)?;
+            Ok(json!({
+                "ledger": r.get::<_, String>(0)?,
+                "bill": r.get::<_, String>(1)?,
+                "pending_paise": r.get::<_, i64>(2)?,
+                "bill_date": bill_date,
+                "credit_period": period,
+                "due_date": due_date(bill_date.as_deref(), period.as_deref()),
+                "group": r.get::<_, Option<String>>(5)?,
+            }))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok((bills, count, receivable, payable))
 }
 
 /// "30 Days" after the bill date. Other forms (a fixed date) are returned as written.
@@ -450,17 +541,21 @@ fn due_date(bill_date: Option<&str>, period: Option<&str>) -> Option<String> {
     (base + time::Duration::days(days)).format(&fmt).ok()
 }
 
-pub async fn list_outstanding(State(state): State<AppState>, ctx: WsCtx, Query(p): Query<Page>) -> ApiResult<Json<Value>> {
+pub async fn list_outstanding(
+    State(state): State<AppState>,
+    ctx: WsCtx,
+    Query(p): Query<Page>,
+) -> ApiResult<Json<Value>> {
     ctx.require("tally", "view")?;
     let ws = ctx.workspace_id.clone();
     state
         .db(move |s| {
             Ok(Json(s.store.read(|c| {
-                let bills = outstanding(c, &ws, p.ledger.as_deref())?;
                 // Receivables are debit (negative in Tally's sign); payables credit.
-                let receivable: i64 = bills.iter().filter_map(|b| b["pending_paise"].as_i64()).filter(|v| *v < 0).map(|v| -v).sum();
-                let payable: i64 = bills.iter().filter_map(|b| b["pending_paise"].as_i64()).filter(|v| *v > 0).sum();
-                with_freshness(c, &ws, json!({ "bills": bills, "receivable_paise": receivable, "payable_paise": payable }))
+                let limit = p.limit.unwrap_or(1000).clamp(1, 5000);
+                let offset = p.offset.unwrap_or(0).max(0);
+                let (bills, total, receivable, payable) = outstanding(c, &ws, p.ledger.as_deref(), p.side.as_deref(), limit, offset)?;
+                with_freshness(c, &ws, json!({ "bills": bills, "total": total, "receivable_paise": receivable, "payable_paise": payable }))
             })?))
         })
         .await
@@ -493,7 +588,8 @@ pub async fn summary(State(state): State<AppState>, ctx: WsCtx) -> ApiResult<Jso
                     "groups": count("SELECT COUNT(*) FROM tally_group WHERE workspace_id = ?1 AND deleted_in_tally = 0")?,
                     "stock_items": count("SELECT COUNT(*) FROM tally_stock_item WHERE workspace_id = ?1 AND deleted_in_tally = 0")?,
                     "vouchers": count("SELECT COUNT(*) FROM tally_voucher WHERE workspace_id = ?1 AND deleted_in_tally = 0")?,
-                    "voucher_lines": count("SELECT COUNT(*) FROM tally_voucher_ledger l JOIN tally_voucher v ON v.workspace_id = l.workspace_id AND v.guid = l.voucher_guid WHERE l.workspace_id = ?1 AND v.deleted_in_tally = 0")?,
+                    "voucher_lines": (count("SELECT COUNT(*) FROM tally_voucher_ledger WHERE workspace_id = ?1")?
+                        - count("SELECT COUNT(*) FROM tally_voucher_ledger l JOIN tally_voucher v ON v.workspace_id = l.workspace_id AND v.guid = l.voucher_guid WHERE v.workspace_id = ?1 AND v.deleted_in_tally = 1")?),
                     "deleted_in_tally": count("SELECT COUNT(*) FROM tally_voucher WHERE workspace_id = ?1 AND deleted_in_tally = 1")?,
                     "debtors_closing_paise": count(&under_group("Sundry Debtors"))?,
                     "creditors_closing_paise": count(&under_group("Sundry Creditors"))?,

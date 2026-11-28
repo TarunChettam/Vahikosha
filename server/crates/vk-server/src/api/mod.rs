@@ -73,7 +73,10 @@ pub fn router(state: AppState) -> Router {
         .route("/sync/conflicts", get(sync::list_conflicts))
         .route("/sync/conflicts/{id}/resolve", post(sync::resolve_conflict))
         .route("/sync/files", post(sync::announce_file))
-        .route("/sync/files/{id}", get(sync::file_status).put(sync::put_piece))
+        .route(
+            "/sync/files/{id}",
+            get(sync::file_status).put(sync::put_piece),
+        )
         .route("/sync/files/{id}/content", get(sync::file_content))
         .route("/sync/devices", get(sync::device_states))
         .route("/visit-notes", get(sync::list_visit_notes))

@@ -77,7 +77,10 @@ pub fn load_settings(data_dir: &std::path::Path) -> Option<RelaySettings> {
 
 pub fn save_settings(data_dir: &std::path::Path, s: &RelaySettings) -> std::io::Result<()> {
     let tmp = data_dir.join("relay.json.new");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(s).expect("settings serialise"))?;
+    std::fs::write(
+        &tmp,
+        serde_json::to_vec_pretty(s).expect("settings serialise"),
+    )?;
     std::fs::rename(tmp, settings_path(data_dir))
 }
 
@@ -88,14 +91,21 @@ pub fn route_id(cert_fingerprint: &str) -> String {
 
 /// Address phones use from outside, if the relay is set up and switched on.
 pub fn phone_url(s: &RelaySettings, cert_fingerprint: &str) -> String {
-    format!("https://{}.{}:{}", route_id(cert_fingerprint), s.phone_host, s.phone_port)
+    format!(
+        "https://{}.{}:{}",
+        route_id(cert_fingerprint),
+        s.phone_host,
+        s.phone_port
+    )
 }
 
 fn is_host(h: &str) -> bool {
     !h.is_empty()
         && h.len() <= 253
         && h.split('.').all(|l| {
-            !l.is_empty() && l.len() <= 63 && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            !l.is_empty()
+                && l.len() <= 63
+                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
         })
 }
 
@@ -108,7 +118,8 @@ pub fn validate(s: &RelaySettings) -> Result<(), String> {
     if !is_host(host) && host.parse::<std::net::IpAddr>().is_err() {
         return Err("The relay address is not a valid address.".into());
     }
-    port.parse::<u16>().map_err(|_| "The relay port is not a number.")?;
+    port.parse::<u16>()
+        .map_err(|_| "The relay port is not a number.")?;
     if !is_host(&s.server_name) {
         return Err("The relay certificate name is not a valid name.".into());
     }
@@ -142,12 +153,14 @@ fn client_tls(s: &RelaySettings, cert: &ServerCert) -> Result<Arc<rustls::Client
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
     let key = PrivateKeyDer::from_pem_slice(cert.key_pem.as_bytes()).map_err(|e| e.to_string())?;
-    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|e| e.to_string())?
-        .with_root_certificates(roots(&s.ca_pem)?)
-        .with_client_auth_cert(certs, key)
-        .map_err(|e| e.to_string())?;
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .map_err(|e| e.to_string())?
+    .with_root_certificates(roots(&s.ca_pem)?)
+    .with_client_auth_cert(certs, key)
+    .map_err(|e| e.to_string())?;
     Ok(Arc::new(cfg))
 }
 
@@ -225,10 +238,13 @@ async fn dial(
     s: &RelaySettings,
     tls: &Arc<rustls::ClientConfig>,
 ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
-    let tcp = timeout(Duration::from_secs(10), TcpStream::connect(&s.office_address))
-        .await
-        .map_err(|_| "the relay did not answer in time".to_string())?
-        .map_err(|e| format!("cannot reach the relay: {e}"))?;
+    let tcp = timeout(
+        Duration::from_secs(10),
+        TcpStream::connect(&s.office_address),
+    )
+    .await
+    .map_err(|_| "the relay did not answer in time".to_string())?
+    .map_err(|e| format!("cannot reach the relay: {e}"))?;
     let _ = tcp.set_nodelay(true);
     let name = rustls::pki_types::ServerName::try_from(s.server_name.clone())
         .map_err(|_| "bad relay name".to_string())?;
@@ -251,7 +267,9 @@ async fn run_control(
     let ca = state.0.device_ca().map_err(|e| e.to_string())?;
     let inner = tokio_rustls::TlsAcceptor::from(ca.relay_tls(cert).map_err(|e| e.to_string())?);
     let mut ctl = dial(s, &tls).await?;
-    ctl.write_all(b"VKRELAY/1 CONTROL\n").await.map_err(|e| e.to_string())?;
+    ctl.write_all(b"VKRELAY/1 CONTROL\n")
+        .await
+        .map_err(|e| e.to_string())?;
     ctl.flush().await.map_err(|e| e.to_string())?;
     let ok = timeout(Duration::from_secs(10), vk_relay::read_line(&mut ctl))
         .await
@@ -280,8 +298,14 @@ async fn run_control(
             if token.len() > 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err("the relay sent a bad request".into());
             }
-            let (state, s, tls, inner, app, token) =
-                (state.clone(), s.clone(), tls.clone(), inner.clone(), relayed.clone(), token.to_string());
+            let (state, s, tls, inner, app, token) = (
+                state.clone(),
+                s.clone(),
+                tls.clone(),
+                inner.clone(),
+                relayed.clone(),
+                token.to_string(),
+            );
             tokio::spawn(async move {
                 if let Err(e) = serve_phone(&state, &s, &tls, inner, app, &token).await {
                     tracing::info!(reason = %e, "phone through the relay was refused");
@@ -329,7 +353,10 @@ async fn serve_phone(
     let svc = app
         .layer(axum::Extension(RelayPeer { device_id: device }))
         // Requests from outside never look like they came from this PC.
-        .layer(axum::Extension(ConnectInfo(SocketAddr::from(([0, 0, 0, 0], 0)))));
+        .layer(axum::Extension(ConnectInfo(SocketAddr::from((
+            [0, 0, 0, 0],
+            0,
+        )))));
     let svc = hyper_util::service::TowerToHyperService::new(svc);
     hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
         .serve_connection(hyper_util::rt::TokioIo::new(phone), svc)

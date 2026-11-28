@@ -13,7 +13,13 @@ use vk_tally::request::MasterKind;
 pub type R<T> = rusqlite::Result<T>;
 
 /// Rename references to a master everywhere the local copy stores it by name.
-fn propagate_rename(tx: &Transaction<'_>, ws: &str, kind: MasterKind, old: &str, new: &str) -> R<()> {
+fn propagate_rename(
+    tx: &Transaction<'_>,
+    ws: &str,
+    kind: MasterKind,
+    old: &str,
+    new: &str,
+) -> R<()> {
     let stmts: &[&str] = match kind {
         MasterKind::Ledger => &[
             "UPDATE tally_voucher_ledger SET ledger = ?3 WHERE workspace_id = ?1 AND ledger = ?2",
@@ -24,23 +30,23 @@ fn propagate_rename(tx: &Transaction<'_>, ws: &str, kind: MasterKind, old: &str,
             "UPDATE tally_ledger SET parent = ?3 WHERE workspace_id = ?1 AND parent = ?2",
             "UPDATE tally_group SET parent = ?3 WHERE workspace_id = ?1 AND parent = ?2",
         ],
-        MasterKind::StockItem => &[
-            "UPDATE tally_voucher_item SET item = ?3 WHERE workspace_id = ?1 AND item = ?2",
-        ],
+        MasterKind::StockItem => {
+            &["UPDATE tally_voucher_item SET item = ?3 WHERE workspace_id = ?1 AND item = ?2"]
+        }
         MasterKind::StockGroup => &[
             "UPDATE tally_stock_item SET parent = ?3 WHERE workspace_id = ?1 AND parent = ?2",
             "UPDATE tally_master SET parent = ?3 WHERE workspace_id = ?1 AND kind = 'stock_group' AND parent = ?2",
         ],
-        MasterKind::Godown => &[
-            "UPDATE tally_voucher_item SET godown = ?3 WHERE workspace_id = ?1 AND godown = ?2",
-        ],
+        MasterKind::Godown => {
+            &["UPDATE tally_voucher_item SET godown = ?3 WHERE workspace_id = ?1 AND godown = ?2"]
+        }
         MasterKind::VoucherType => &[
             "UPDATE tally_voucher SET voucher_type = ?3 WHERE workspace_id = ?1 AND voucher_type = ?2",
             "UPDATE tally_master SET parent = ?3 WHERE workspace_id = ?1 AND kind = 'voucher_type' AND parent = ?2",
         ],
-        MasterKind::Unit => &[
-            "UPDATE tally_stock_item SET unit = ?3 WHERE workspace_id = ?1 AND unit = ?2",
-        ],
+        MasterKind::Unit => {
+            &["UPDATE tally_stock_item SET unit = ?3 WHERE workspace_id = ?1 AND unit = ?2"]
+        }
     };
     for s in stmts {
         tx.execute(s, params![ws, old, new])?;
@@ -69,7 +75,10 @@ fn master_kind_code(kind: MasterKind) -> &'static str {
 
 /// Check for a rename before writing a master; returns nothing, updates references.
 fn before_upsert(tx: &Transaction<'_>, ws: &str, kind: MasterKind, h: &MasterHead) -> R<()> {
-    let sql = format!("SELECT name FROM {} WHERE workspace_id = ?1 AND guid = ?2", table(kind));
+    let sql = format!(
+        "SELECT name FROM {} WHERE workspace_id = ?1 AND guid = ?2",
+        table(kind)
+    );
     let old: Option<String> = tx
         .query_row(&sql, params![ws, h.guid], |r| r.get(0))
         .optional()?;
@@ -93,8 +102,16 @@ pub fn upsert_groups(tx: &Transaction<'_>, ws: &str, list: &[Group], now: i64) -
     for g in list {
         before_upsert(tx, ws, MasterKind::Group, &g.head)?;
         st.execute(params![
-            ws, g.head.guid, g.head.name, g.head.parent, g.head.master_id, g.head.alter_id,
-            g.reserved_name, g.is_revenue, g.is_deemed_positive, now
+            ws,
+            g.head.guid,
+            g.head.name,
+            g.head.parent,
+            g.head.master_id,
+            g.head.alter_id,
+            g.reserved_name,
+            g.is_revenue,
+            g.is_deemed_positive,
+            now
         ])?;
     }
     Ok(list.len())
@@ -122,14 +139,37 @@ pub fn upsert_ledgers(tx: &Transaction<'_>, ws: &str, list: &[Ledger], now: i64)
     for l in list {
         before_upsert(tx, ws, MasterKind::Ledger, &l.head)?;
         st.execute(params![
-            ws, l.head.guid, l.head.name, l.head.parent, l.head.master_id, l.head.alter_id,
-            l.gstin, l.state, l.address, l.pincode, l.phone, l.mobile, l.email,
-            l.opening, l.closing, l.is_billwise, l.credit_period, now
+            ws,
+            l.head.guid,
+            l.head.name,
+            l.head.parent,
+            l.head.master_id,
+            l.head.alter_id,
+            l.gstin,
+            l.state,
+            l.address,
+            l.pincode,
+            l.phone,
+            l.mobile,
+            l.email,
+            l.opening,
+            l.closing,
+            l.is_billwise,
+            l.credit_period,
+            now
         ])?;
         del_bills.execute(params![ws, l.head.guid])?;
         for (i, b) in l.opening_bills.iter().enumerate() {
             ins_bill.execute(params![
-                ws, l.head.guid, i as i64, l.head.name, b.name, b.kind, b.amount, b.date, b.credit_period
+                ws,
+                l.head.guid,
+                i as i64,
+                l.head.name,
+                b.name,
+                b.kind,
+                b.amount,
+                b.date,
+                b.credit_period
             ])?;
         }
     }
@@ -147,14 +187,26 @@ pub fn upsert_units(tx: &Transaction<'_>, ws: &str, list: &[Unit], now: i64) -> 
     for u in list {
         before_upsert(tx, ws, MasterKind::Unit, &u.head)?;
         st.execute(params![
-            ws, u.head.guid, u.head.name, u.head.parent, u.head.master_id, u.head.alter_id,
-            u.is_simple, u.decimal_places, now
+            ws,
+            u.head.guid,
+            u.head.name,
+            u.head.parent,
+            u.head.master_id,
+            u.head.alter_id,
+            u.is_simple,
+            u.decimal_places,
+            now
         ])?;
     }
     Ok(list.len())
 }
 
-pub fn upsert_stock_items(tx: &Transaction<'_>, ws: &str, list: &[StockItem], now: i64) -> R<usize> {
+pub fn upsert_stock_items(
+    tx: &Transaction<'_>,
+    ws: &str,
+    list: &[StockItem],
+    now: i64,
+) -> R<usize> {
     let mut st = tx.prepare_cached(
         "INSERT INTO tally_stock_item (workspace_id, guid, name, parent, master_id, alter_id, unit, hsn, gst_rate_bp,
             opening_qty, opening_paise, closing_qty, closing_paise, synced_at, deleted_in_tally)
@@ -168,14 +220,32 @@ pub fn upsert_stock_items(tx: &Transaction<'_>, ws: &str, list: &[StockItem], no
     for s in list {
         before_upsert(tx, ws, MasterKind::StockItem, &s.head)?;
         st.execute(params![
-            ws, s.head.guid, s.head.name, s.head.parent, s.head.master_id, s.head.alter_id,
-            s.unit, s.hsn, s.gst_rate_bp, s.opening_qty, s.opening_value, s.closing_qty, s.closing_value, now
+            ws,
+            s.head.guid,
+            s.head.name,
+            s.head.parent,
+            s.head.master_id,
+            s.head.alter_id,
+            s.unit,
+            s.hsn,
+            s.gst_rate_bp,
+            s.opening_qty,
+            s.opening_value,
+            s.closing_qty,
+            s.closing_value,
+            now
         ])?;
     }
     Ok(list.len())
 }
 
-pub fn upsert_plain(tx: &Transaction<'_>, ws: &str, kind: MasterKind, list: &[MasterHead], now: i64) -> R<usize> {
+pub fn upsert_plain(
+    tx: &Transaction<'_>,
+    ws: &str,
+    kind: MasterKind,
+    list: &[MasterHead],
+    now: i64,
+) -> R<usize> {
     let code = master_kind_code(kind);
     let mut st = tx.prepare_cached(
         "INSERT INTO tally_master (workspace_id, kind, guid, name, parent, master_id, alter_id, synced_at, deleted_in_tally)
@@ -185,7 +255,16 @@ pub fn upsert_plain(tx: &Transaction<'_>, ws: &str, kind: MasterKind, list: &[Ma
     )?;
     for h in list {
         before_upsert(tx, ws, kind, h)?;
-        st.execute(params![ws, code, h.guid, h.name, h.parent, h.master_id, h.alter_id, now])?;
+        st.execute(params![
+            ws,
+            code,
+            h.guid,
+            h.name,
+            h.parent,
+            h.master_id,
+            h.alter_id,
+            now
+        ])?;
     }
     Ok(list.len())
 }
@@ -202,8 +281,12 @@ pub fn upsert_vouchers(tx: &Transaction<'_>, ws: &str, list: &[Voucher], now: i6
            is_optional = excluded.is_optional, amount_paise = excluded.amount_paise, synced_at = excluded.synced_at,
            deleted_in_tally = 0",
     )?;
-    let mut del_l = tx.prepare_cached("DELETE FROM tally_voucher_ledger WHERE workspace_id = ?1 AND voucher_guid = ?2")?;
-    let mut del_i = tx.prepare_cached("DELETE FROM tally_voucher_item WHERE workspace_id = ?1 AND voucher_guid = ?2")?;
+    let mut del_l = tx.prepare_cached(
+        "DELETE FROM tally_voucher_ledger WHERE workspace_id = ?1 AND voucher_guid = ?2",
+    )?;
+    let mut del_i = tx.prepare_cached(
+        "DELETE FROM tally_voucher_item WHERE workspace_id = ?1 AND voucher_guid = ?2",
+    )?;
     let mut del_b = tx.prepare_cached(
         "DELETE FROM tally_bill WHERE workspace_id = ?1 AND source = 'voucher' AND source_guid = ?2",
     )?;
@@ -219,11 +302,33 @@ pub fn upsert_vouchers(tx: &Transaction<'_>, ws: &str, list: &[Voucher], now: i6
          VALUES (?1, 'voucher', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
     )?;
     for v in list {
-        let debit: i64 = v.ledger_lines.iter().filter(|l| l.amount < 0).map(|l| -l.amount).sum();
-        let credit: i64 = v.ledger_lines.iter().filter(|l| l.amount > 0).map(|l| l.amount).sum();
+        let debit: i64 = v
+            .ledger_lines
+            .iter()
+            .filter(|l| l.amount < 0)
+            .map(|l| -l.amount)
+            .sum();
+        let credit: i64 = v
+            .ledger_lines
+            .iter()
+            .filter(|l| l.amount > 0)
+            .map(|l| l.amount)
+            .sum();
         st.execute(params![
-            ws, v.guid, v.master_id, v.alter_id, v.date, v.voucher_type, v.number, v.party, v.narration,
-            v.reference, v.is_cancelled, v.is_optional, debit.max(credit), now
+            ws,
+            v.guid,
+            v.master_id,
+            v.alter_id,
+            v.date,
+            v.voucher_type,
+            v.number,
+            v.party,
+            v.narration,
+            v.reference,
+            v.is_cancelled,
+            v.is_optional,
+            debit.max(credit),
+            now
         ])?;
         del_l.execute(params![ws, v.guid])?;
         del_i.execute(params![ws, v.guid])?;
@@ -232,13 +337,32 @@ pub fn upsert_vouchers(tx: &Transaction<'_>, ws: &str, list: &[Voucher], now: i6
         for (i, l) in v.ledger_lines.iter().enumerate() {
             ins_l.execute(params![ws, v.guid, i as i64, l.ledger, l.amount])?;
             for b in &l.bills {
-                ins_b.execute(params![ws, v.guid, bill_no, l.ledger, b.name, b.kind, b.amount, v.date, b.credit_period])?;
+                ins_b.execute(params![
+                    ws,
+                    v.guid,
+                    bill_no,
+                    l.ledger,
+                    b.name,
+                    b.kind,
+                    b.amount,
+                    v.date,
+                    b.credit_period
+                ])?;
                 bill_no += 1;
             }
         }
         for (i, it) in v.item_lines.iter().enumerate() {
             ins_i.execute(params![
-                ws, v.guid, i as i64, it.item, it.qty, it.unit, it.rate, it.amount, it.discount_bp, it.godown
+                ws,
+                v.guid,
+                i as i64,
+                it.item,
+                it.qty,
+                it.unit,
+                it.rate,
+                it.amount,
+                it.discount_bp,
+                it.godown
             ])?;
         }
     }
@@ -246,16 +370,31 @@ pub fn upsert_vouchers(tx: &Transaction<'_>, ws: &str, list: &[Voucher], now: i6
 }
 
 /// Mark masters of a kind that Tally no longer has. Returns how many were newly marked.
-pub fn mark_missing_masters(tx: &Transaction<'_>, ws: &str, kind: MasterKind, present: &HashSet<String>) -> R<usize> {
+pub fn mark_missing_masters(
+    tx: &Transaction<'_>,
+    ws: &str,
+    kind: MasterKind,
+    present: &HashSet<String>,
+) -> R<usize> {
     let (sql_sel, sql_upd) = if table(kind) == "tally_master" {
         (
-            format!("SELECT guid FROM tally_master WHERE workspace_id = ?1 AND kind = '{}' AND deleted_in_tally = 0", master_kind_code(kind)),
-            "UPDATE tally_master SET deleted_in_tally = 1 WHERE workspace_id = ?1 AND guid = ?2".to_string(),
+            format!(
+                "SELECT guid FROM tally_master WHERE workspace_id = ?1 AND kind = '{}' AND deleted_in_tally = 0",
+                master_kind_code(kind)
+            ),
+            "UPDATE tally_master SET deleted_in_tally = 1 WHERE workspace_id = ?1 AND guid = ?2"
+                .to_string(),
         )
     } else {
         (
-            format!("SELECT guid FROM {} WHERE workspace_id = ?1 AND deleted_in_tally = 0", table(kind)),
-            format!("UPDATE {} SET deleted_in_tally = 1 WHERE workspace_id = ?1 AND guid = ?2", table(kind)),
+            format!(
+                "SELECT guid FROM {} WHERE workspace_id = ?1 AND deleted_in_tally = 0",
+                table(kind)
+            ),
+            format!(
+                "UPDATE {} SET deleted_in_tally = 1 WHERE workspace_id = ?1 AND guid = ?2",
+                table(kind)
+            ),
         )
     };
     let known: Vec<String> = tx
@@ -270,7 +409,13 @@ pub fn mark_missing_masters(tx: &Transaction<'_>, ws: &str, kind: MasterKind, pr
 }
 
 /// Mark vouchers dated within `from..=to` that Tally no longer has.
-pub fn mark_missing_vouchers(tx: &Transaction<'_>, ws: &str, from: &str, to: &str, present: &HashSet<String>) -> R<usize> {
+pub fn mark_missing_vouchers(
+    tx: &Transaction<'_>,
+    ws: &str,
+    from: &str,
+    to: &str,
+    present: &HashSet<String>,
+) -> R<usize> {
     let known: Vec<String> = tx
         .prepare("SELECT guid FROM tally_voucher WHERE workspace_id = ?1 AND deleted_in_tally = 0 AND vdate BETWEEN ?2 AND ?3")?
         .query_map(params![ws, from, to], |r| r.get(0))?

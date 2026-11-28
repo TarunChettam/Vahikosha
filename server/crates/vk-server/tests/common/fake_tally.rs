@@ -97,7 +97,10 @@ impl Model {
     }
 
     pub fn master(&mut self, name: &str) -> &mut Master {
-        self.masters.iter_mut().find(|m| m.name == name).expect("master")
+        self.masters
+            .iter_mut()
+            .find(|m| m.name == name)
+            .expect("master")
     }
 
     /// Rename like Tally: the master's alter ID rises, vouchers show the new name, but their
@@ -119,7 +122,15 @@ impl Model {
         }
     }
 
-    pub fn add_voucher(&mut self, date: &str, vtype: &str, number: &str, party: Option<&str>, lines: Vec<Line>, items: Vec<Item>) -> String {
+    pub fn add_voucher(
+        &mut self,
+        date: &str,
+        vtype: &str,
+        number: &str,
+        party: Option<&str>,
+        lines: Vec<Line>,
+        items: Vec<Item>,
+    ) -> String {
         let a = self.bump();
         self.next_id += 1;
         let guid = format!("v-{}", self.next_id);
@@ -140,7 +151,11 @@ impl Model {
 
     pub fn voucher(&mut self, guid: &str) -> &mut Vch {
         let a = self.bump();
-        let v = self.vouchers.iter_mut().find(|v| v.guid == guid).expect("voucher");
+        let v = self
+            .vouchers
+            .iter_mut()
+            .find(|v| v.guid == guid)
+            .expect("voucher");
         v.alter_id = a;
         v
     }
@@ -148,11 +163,20 @@ impl Model {
     /// Deleting in Tally raises the company's counter but leaves nothing to fetch.
     pub fn delete_voucher(&mut self, guid: &str) {
         self.bump();
-        self.vouchers.iter_mut().find(|v| v.guid == guid).expect("voucher").deleted = true;
+        self.vouchers
+            .iter_mut()
+            .find(|v| v.guid == guid)
+            .expect("voucher")
+            .deleted = true;
     }
 
     fn alt_mst(&self) -> i64 {
-        self.masters.iter().map(|m| m.alter_id).max().unwrap_or(0).max(if self.masters.is_empty() { 0 } else { 1 })
+        self.masters
+            .iter()
+            .map(|m| m.alter_id)
+            .max()
+            .unwrap_or(0)
+            .max(if self.masters.is_empty() { 0 } else { 1 })
     }
     fn alt_vch(&self) -> i64 {
         self.vouchers.iter().map(|v| v.alter_id).max().unwrap_or(0)
@@ -160,7 +184,11 @@ impl Model {
 }
 
 pub fn line(ledger: &str, amount: &str, bill: Option<(&str, &str)>) -> Line {
-    Line { ledger: ledger.into(), amount: amount.into(), bill: bill.map(|(a, b)| (a.into(), b.into())) }
+    Line {
+        ledger: ledger.into(),
+        amount: amount.into(),
+        bill: bill.map(|(a, b)| (a.into(), b.into())),
+    }
 }
 
 #[derive(Clone)]
@@ -223,12 +251,16 @@ fn between<'a>(s: &'a str, a: &str, b: &str) -> Option<&'a str> {
 }
 
 fn esc(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 /// "1-Apr-2024" -> "2024-04-01"
 fn iso(d: &str) -> String {
-    const M: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const M: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
     let p: Vec<&str> = d.split('-').collect();
     let m = M.iter().position(|x| *x == p[1]).unwrap() + 1;
     format!("{}-{:02}-{:02}", p[2], m, p[0].parse::<u32>().unwrap())
@@ -238,7 +270,10 @@ fn compact(d: &str) -> String {
     d.replace('-', "")
 }
 
-async fn export(State(m): State<Arc<Mutex<Model>>>, body: Bytes) -> Result<String, axum::http::StatusCode> {
+async fn export(
+    State(m): State<Arc<Mutex<Model>>>,
+    body: Bytes,
+) -> Result<String, axum::http::StatusCode> {
     let req = vk_tally::xml::decode(&body);
     let mut m = m.lock().unwrap();
     if m.down {
@@ -246,13 +281,19 @@ async fn export(State(m): State<Arc<Mutex<Model>>>, body: Bytes) -> Result<Strin
     }
     m.requests.push(req.clone());
     let id = between(&req, "<ID>", "</ID>").unwrap_or("").to_string();
-    let after: i64 = between(&req, "$ALTERID &gt; ", "<").and_then(|s| s.trim().parse().ok()).unwrap_or(-1);
+    let after: i64 = between(&req, "$ALTERID &gt; ", "<")
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(-1);
     if let Some(c) = between(&req, "<SVCURRENTCOMPANY>", "</SVCURRENTCOMPANY>")
         && c.replace("&amp;", "&") != m.company
     {
-        return Ok(format!("<ENVELOPE><BODY><DATA><LINEERROR>Could not set 'SVCurrentCompany' to '{c}'</LINEERROR></DATA></BODY></ENVELOPE>"));
+        return Ok(format!(
+            "<ENVELOPE><BODY><DATA><LINEERROR>Could not set 'SVCurrentCompany' to '{c}'</LINEERROR></DATA></BODY></ENVELOPE>"
+        ));
     }
-    let mut out = String::from("<ENVELOPE><HEADER><VERSION>1</VERSION><STATUS>1</STATUS></HEADER><BODY><DESC></DESC><DATA><COLLECTION>");
+    let mut out = String::from(
+        "<ENVELOPE><HEADER><VERSION>1</VERSION><STATUS>1</STATUS></HEADER><BODY><DESC></DESC><DATA><COLLECTION>",
+    );
     let tag_for = |id: &str| -> Option<&'static str> {
         Some(match id.trim_start_matches("Vk").trim_end_matches("Ids") {
             "Group" => "GROUP",
@@ -274,11 +315,19 @@ async fn export(State(m): State<Arc<Mutex<Model>>>, body: Bytes) -> Result<Strin
         let from = iso(between(&req, "<SVFROMDATE TYPE=\"Date\">", "<").unwrap());
         let to = iso(between(&req, "<SVTODATE TYPE=\"Date\">", "<").unwrap());
         let only_ids = id == "VkVoucherIds";
-        for v in m.vouchers.iter().filter(|v| !v.deleted && v.alter_id > after && v.date >= from && v.date <= to) {
+        for v in m
+            .vouchers
+            .iter()
+            .filter(|v| !v.deleted && v.alter_id > after && v.date >= from && v.date <= to)
+        {
             out.push_str(&voucher_xml(v, m.flavor, only_ids));
         }
     } else if let Some(tag) = tag_for(&id) {
-        for x in m.masters.iter().filter(|x| x.tag == tag && !x.deleted && x.alter_id > after) {
+        for x in m
+            .masters
+            .iter()
+            .filter(|x| x.tag == tag && !x.deleted && x.alter_id > after)
+        {
             out.push_str(&master_xml(x, m.flavor));
         }
     } else {
@@ -291,7 +340,12 @@ async fn export(State(m): State<Arc<Mutex<Model>>>, body: Bytes) -> Result<Strin
 fn master_xml(x: &Master, flavor: Flavor) -> String {
     let mut s = format!(
         "<{t} NAME=\"{n}\" RESERVEDNAME=\"\"><GUID TYPE=\"String\">{g}</GUID><PARENT TYPE=\"String\">{p}</PARENT><MASTERID TYPE=\"Number\"> {mi}</MASTERID><ALTERID TYPE=\"Number\"> {ai}</ALTERID>",
-        t = x.tag, n = esc(&x.name), g = x.guid, p = esc(&x.parent), mi = x.master_id, ai = x.alter_id
+        t = x.tag,
+        n = esc(&x.name),
+        g = x.guid,
+        p = esc(&x.parent),
+        mi = x.master_id,
+        ai = x.alter_id
     );
     match x.tag {
         "LEDGER" => {
@@ -324,7 +378,9 @@ fn master_xml(x: &Master, flavor: Flavor) -> String {
 fn voucher_xml(v: &Vch, flavor: Flavor, only_ids: bool) -> String {
     let mut s = format!(
         "<VOUCHER VCHTYPE=\"{}\" ACTION=\"Create\"><GUID TYPE=\"String\">{}</GUID><ALTERID TYPE=\"Number\"> {}</ALTERID>",
-        esc(&v.vtype), v.guid, v.alter_id
+        esc(&v.vtype),
+        v.guid,
+        v.alter_id
     );
     if only_ids {
         s.push_str("</VOUCHER>");
@@ -338,7 +394,11 @@ fn voucher_xml(v: &Vch, flavor: Flavor, only_ids: bool) -> String {
         s.push_str(&format!("<PARTYLEDGERNAME>{}</PARTYLEDGERNAME>", esc(p)));
     }
     let line_xml = |tag: &str, l: &Line| {
-        let mut x = format!("<{tag}><LEDGERNAME>{}</LEDGERNAME><AMOUNT>{}</AMOUNT>", esc(&l.ledger), l.amount);
+        let mut x = format!(
+            "<{tag}><LEDGERNAME>{}</LEDGERNAME><AMOUNT>{}</AMOUNT>",
+            esc(&l.ledger),
+            l.amount
+        );
         if let Some((b, k)) = &l.bill {
             x.push_str(&format!(
                 "<BILLALLOCATIONS.LIST><NAME>{}</NAME><BILLTYPE>{}</BILLTYPE><BILLCREDITPERIOD>30 Days</BILLCREDITPERIOD><AMOUNT>{}</AMOUNT></BILLALLOCATIONS.LIST>",

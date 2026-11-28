@@ -113,7 +113,13 @@ pub fn publish_tally(tx: &Transaction<'_>, ws: &str, now: i64) -> R<usize> {
     Ok(changed)
 }
 
-fn reconcile(tx: &Transaction<'_>, ws: &str, entity: &str, current: Vec<(String, Value)>, now: i64) -> R<usize> {
+fn reconcile(
+    tx: &Transaction<'_>,
+    ws: &str,
+    entity: &str,
+    current: Vec<(String, Value)>,
+    now: i64,
+) -> R<usize> {
     use std::collections::HashMap;
     let mut on_feed: HashMap<String, Option<String>> = tx
         .prepare("SELECT entity_id, body FROM sync_change WHERE workspace_id = ?1 AND entity = ?2")?
@@ -171,14 +177,23 @@ pub struct Actor<'a> {
 }
 
 fn rejected(code: &str, message: &str) -> (String, Value) {
-    ("rejected".into(), json!({ "status": "rejected", "error": code, "message": message }))
+    (
+        "rejected".into(),
+        json!({ "status": "rejected", "error": code, "message": message }),
+    )
 }
 
 /// Apply one operation exactly once. Returns the answer to send back; a repeat of an
 /// operation already applied returns the stored answer with `"repeat": true`.
 pub fn apply(tx: &Transaction<'_>, a: &Actor<'_>, op: &Op, now: i64) -> ApiResult<Value> {
-    if op.op_id.is_empty() || op.op_id.len() > 64 || op.entity_id.is_empty() || op.entity_id.len() > 64 {
-        return Err(ApiError::BadRequest("each change needs an op_id and entity_id of 1 to 64 characters".into()));
+    if op.op_id.is_empty()
+        || op.op_id.len() > 64
+        || op.entity_id.is_empty()
+        || op.entity_id.len() > 64
+    {
+        return Err(ApiError::BadRequest(
+            "each change needs an op_id and entity_id of 1 to 64 characters".into(),
+        ));
     }
     let seen: Option<(String, String)> = tx
         .query_row(
@@ -189,8 +204,10 @@ pub fn apply(tx: &Transaction<'_>, a: &Actor<'_>, op: &Op, now: i64) -> ApiResul
         .optional()?;
     if let Some((device, result)) = seen {
         if device != a.device_id {
-            return Ok(json!({ "op_id": op.op_id, "status": "rejected", "error": "op_id_taken",
-                "message": "another device already used this change ID" }));
+            return Ok(
+                json!({ "op_id": op.op_id, "status": "rejected", "error": "op_id_taken",
+                "message": "another device already used this change ID" }),
+            );
         }
         let mut v: Value = serde_json::from_str(&result)?;
         v["repeat"] = json!(true);
@@ -210,15 +227,33 @@ pub fn apply(tx: &Transaction<'_>, a: &Actor<'_>, op: &Op, now: i64) -> ApiResul
 }
 
 /// Fields a phone may set on a visit note.
-const VISIT_FIELDS: &[&str] = &["party_guid", "party_name", "note", "outcome", "visited_at", "lat", "lng", "photo_ids"];
+const VISIT_FIELDS: &[&str] = &[
+    "party_guid",
+    "party_name",
+    "note",
+    "outcome",
+    "visited_at",
+    "lat",
+    "lng",
+    "photo_ids",
+];
 
-fn check_visit_field(tx: &Transaction<'_>, ws: &str, k: &str, v: &Value, now: i64) -> Result<(), String> {
+fn check_visit_field(
+    tx: &Transaction<'_>,
+    ws: &str,
+    k: &str,
+    v: &Value,
+    now: i64,
+) -> Result<(), String> {
     let text = |max: usize, required: bool| -> Result<(), String> {
         match v {
             Value::Null if !required => Ok(()),
             Value::String(s) if !s.trim().is_empty() && s.chars().count() <= max => Ok(()),
             Value::String(s) if s.trim().is_empty() && !required => Ok(()),
-            _ => Err(format!("{k} must be text of up to {max} characters{}", if required { " and not empty" } else { "" })),
+            _ => Err(format!(
+                "{k} must be text of up to {max} characters{}",
+                if required { " and not empty" } else { "" }
+            )),
         }
     };
     match k {
@@ -255,7 +290,9 @@ fn check_visit_field(tx: &Transaction<'_>, ws: &str, k: &str, v: &Value, now: i6
                     )
                     .map_err(|e| e.to_string())?;
                 if !known {
-                    return Err(format!("photo {id} has not been announced; send the file first"));
+                    return Err(format!(
+                        "photo {id} has not been announced; send the file first"
+                    ));
                 }
             }
             Ok(())
@@ -352,11 +389,19 @@ fn same(a: &Value, b: &Value) -> bool {
     norm(a) == norm(b)
 }
 
-fn visit_note(tx: &Transaction<'_>, a: &Actor<'_>, op: &Op, now: i64) -> ApiResult<(String, Value)> {
+fn visit_note(
+    tx: &Transaction<'_>,
+    a: &Actor<'_>,
+    op: &Op,
+    now: i64,
+) -> ApiResult<(String, Value)> {
     let existing = visit_row(tx, a.ws, &op.entity_id)?;
     for (k, v) in &op.fields {
         if !VISIT_FIELDS.contains(&k.as_str()) {
-            return Ok(rejected("bad_field", &format!("{k} cannot be set on a visit note")));
+            return Ok(rejected(
+                "bad_field",
+                &format!("{k} cannot be set on a visit note"),
+            ));
         }
         if let Err(m) = check_visit_field(tx, a.ws, k, v, now) {
             return Ok(rejected("invalid", &m));
@@ -365,7 +410,10 @@ fn visit_note(tx: &Transaction<'_>, a: &Actor<'_>, op: &Op, now: i64) -> ApiResu
     match op.kind.as_str() {
         "create" => {
             if !a.can_create {
-                return Ok(rejected("forbidden", "you do not have permission to add visit notes"));
+                return Ok(rejected(
+                    "forbidden",
+                    "you do not have permission to add visit notes",
+                ));
             }
             if existing.is_some() {
                 return Ok(rejected("exists", "a record with this ID already exists"));
@@ -376,7 +424,12 @@ fn visit_note(tx: &Transaction<'_>, a: &Actor<'_>, op: &Op, now: i64) -> ApiResu
                 }
             }
             let f = |k: &str| sql_value(op.fields.get(k).unwrap_or(&Value::Null));
-            let photos = op.fields.get("photo_ids").cloned().unwrap_or(json!([])).to_string();
+            let photos = op
+                .fields
+                .get("photo_ids")
+                .cloned()
+                .unwrap_or(json!([]))
+                .to_string();
             tx.execute(
                 "INSERT INTO visit_note (workspace_id, id, party_guid, party_name, note, outcome, visited_at, lat, lng, photo_ids,
                     created_by, device_id, created_at, updated_at, updated_by)
@@ -385,20 +438,34 @@ fn visit_note(tx: &Transaction<'_>, a: &Actor<'_>, op: &Op, now: i64) -> ApiResu
                     f("lat"), f("lng"), photos, a.user_id, a.device_id, now],
             )?;
             publish_visit(tx, a.ws, &op.entity_id, now)?;
-            Ok(("applied".into(), json!({ "status": "applied", "version": 1 })))
+            Ok((
+                "applied".into(),
+                json!({ "status": "applied", "version": 1 }),
+            ))
         }
         "update" | "delete" => {
             let Some((cur, owner, version, deleted)) = existing else {
-                return Ok(rejected("not_found", "this visit note is not on the server"));
+                return Ok(rejected(
+                    "not_found",
+                    "this visit note is not on the server",
+                ));
             };
             match a.edit_any {
                 Some(true) => {}
                 Some(false) if owner == a.user_id => {}
-                _ => return Ok(rejected("forbidden", "you can only change your own visit notes")),
+                _ => {
+                    return Ok(rejected(
+                        "forbidden",
+                        "you can only change your own visit notes",
+                    ));
+                }
             }
             if op.kind == "delete" {
                 if deleted {
-                    return Ok(("applied".into(), json!({ "status": "applied", "version": version })));
+                    return Ok((
+                        "applied".into(),
+                        json!({ "status": "applied", "version": version }),
+                    ));
                 }
                 let mut conflicts = vec![];
                 if op.base_version.is_some_and(|b| b < version) {
@@ -420,8 +487,15 @@ fn visit_note(tx: &Transaction<'_>, a: &Actor<'_>, op: &Op, now: i64) -> ApiResu
                     params![a.ws, op.entity_id, now, a.user_id],
                 )?;
                 publish_visit(tx, a.ws, &op.entity_id, now)?;
-                let status = if conflicts.is_empty() { "applied" } else { "merged" };
-                return Ok((status.into(), json!({ "status": status, "version": version + 1, "conflicts": conflicts })));
+                let status = if conflicts.is_empty() {
+                    "applied"
+                } else {
+                    "merged"
+                };
+                return Ok((
+                    status.into(),
+                    json!({ "status": status, "version": version + 1, "conflicts": conflicts }),
+                ));
             }
             if deleted {
                 return Ok(rejected("deleted", "this visit note was deleted"));
@@ -432,7 +506,10 @@ fn visit_note(tx: &Transaction<'_>, a: &Actor<'_>, op: &Op, now: i64) -> ApiResu
             for (k, new) in &op.fields {
                 let now_v = cur.get(k).unwrap_or(&Value::Null);
                 let Some(base) = op.base.get(k) else {
-                    return Ok(rejected("invalid", &format!("base value for {k} is missing")));
+                    return Ok(rejected(
+                        "invalid",
+                        &format!("base value for {k} is missing"),
+                    ));
                 };
                 if same(now_v, new) {
                     continue;
@@ -457,18 +534,36 @@ fn visit_note(tx: &Transaction<'_>, a: &Actor<'_>, op: &Op, now: i64) -> ApiResu
                 new_version += 1;
             }
             publish_visit(tx, a.ws, &op.entity_id, now)?;
-            let status = if conflicts.is_empty() { "applied" } else { "merged" };
-            Ok((status.into(), json!({ "status": status, "version": new_version, "conflicts": conflicts })))
+            let status = if conflicts.is_empty() {
+                "applied"
+            } else {
+                "merged"
+            };
+            Ok((
+                status.into(),
+                json!({ "status": status, "version": new_version, "conflicts": conflicts }),
+            ))
         }
         _ => Ok(rejected("invalid", "kind must be create, update or delete")),
     }
 }
 
-pub fn set_visit_fields(tx: &Transaction<'_>, ws: &str, id: &str, fields: &[(&str, &Value)], by: &str, now: i64) -> R<()> {
+pub fn set_visit_fields(
+    tx: &Transaction<'_>,
+    ws: &str,
+    id: &str,
+    fields: &[(&str, &Value)],
+    by: &str,
+    now: i64,
+) -> R<()> {
     for (k, v) in fields {
         // `k` comes from VISIT_FIELDS only, so it is safe to place in the statement.
         debug_assert!(VISIT_FIELDS.contains(k));
-        let value = if *k == "photo_ids" { rusqlite::types::Value::Text(v.to_string()) } else { sql_value(v) };
+        let value = if *k == "photo_ids" {
+            rusqlite::types::Value::Text(v.to_string())
+        } else {
+            sql_value(v)
+        };
         tx.execute(
             &format!("UPDATE visit_note SET {k} = ?3 WHERE workspace_id = ?1 AND id = ?2"),
             params![ws, id, value],
@@ -482,7 +577,13 @@ pub fn set_visit_fields(tx: &Transaction<'_>, ws: &str, id: &str, fields: &[(&st
 }
 
 /// Use the phone's value for a conflict (the server value stays when a person keeps it).
-pub fn resolve_with_device(tx: &Transaction<'_>, ws: &str, conflict_id: &str, by: &str, now: i64) -> ApiResult<()> {
+pub fn resolve_with_device(
+    tx: &Transaction<'_>,
+    ws: &str,
+    conflict_id: &str,
+    by: &str,
+    now: i64,
+) -> ApiResult<()> {
     let (entity, id, field, device_value): (String, String, String, Option<String>) = tx
         .query_row(
             "SELECT entity, entity_id, field, device_value FROM sync_conflict WHERE workspace_id = ?1 AND id = ?2",
@@ -492,7 +593,9 @@ pub fn resolve_with_device(tx: &Transaction<'_>, ws: &str, conflict_id: &str, by
         .optional()?
         .ok_or(ApiError::NotFound)?;
     if entity != ENTITY_VISIT {
-        return Err(ApiError::BadRequest("this conflict cannot be resolved here".into()));
+        return Err(ApiError::BadRequest(
+            "this conflict cannot be resolved here".into(),
+        ));
     }
     if field == "_deleted" {
         // The phone deleted it; "use phone" keeps it deleted. Nothing to change.
@@ -502,7 +605,11 @@ pub fn resolve_with_device(tx: &Transaction<'_>, ws: &str, conflict_id: &str, by
         return Err(ApiError::BadRequest("unknown field".into()));
     }
     let v: Value = serde_json::from_str(device_value.as_deref().unwrap_or("null"))?;
-    let k = VISIT_FIELDS.iter().find(|f| **f == field).copied().unwrap_or_default();
+    let k = VISIT_FIELDS
+        .iter()
+        .find(|f| **f == field)
+        .copied()
+        .unwrap_or_default();
     set_visit_fields(tx, ws, &id, &[(k, &v)], by, now)?;
     publish_visit(tx, ws, &id, now)?;
     Ok(())

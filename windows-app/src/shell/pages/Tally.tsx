@@ -406,9 +406,11 @@ type Bill = { ledger: string; bill: string; pending_paise: number; bill_date: st
 function Outstanding() {
   const s = useSession();
   const [side, setSide] = useState<"receivable" | "payable">("receivable");
-  const list = useLoad<{ bills: Bill[]; receivable_paise: number; payable_paise: number; freshness: Freshness }>(s.ws("/tally/outstanding"));
+  const list = useLoad<{ bills: Bill[]; total: number; receivable_paise: number; payable_paise: number; freshness: Freshness }>(
+    s.ws(`/tally/outstanding?side=${side}&limit=1000`),
+  );
   const today = new Date().toISOString().slice(0, 10);
-  const rows = (list.data?.bills ?? []).filter((b) => (side === "receivable" ? b.pending_paise < 0 : b.pending_paise > 0));
+  const rows = list.data?.bills ?? [];
   const overdue = (b: Bill) => (b.due_date && b.due_date < today ? Math.round((Date.parse(today) - Date.parse(b.due_date)) / 86400000) : 0);
   return (
     <div className="form">
@@ -419,7 +421,10 @@ function Outstanding() {
         </div>
         {list.data ? <FreshnessBadge f={list.data.freshness} /> : null}
       </div>
-      <p className="muted">Worked out bill by bill from your Tally vouchers and opening balances. Cancelled and optional vouchers do not count.</p>
+      <p className="muted">
+        Worked out bill by bill from your Tally vouchers and opening balances. Cancelled and optional vouchers do not count.
+        {list.data && list.data.total > rows.length ? ` Showing the oldest ${rows.length.toLocaleString("en-IN")} of ${list.data.total.toLocaleString("en-IN")} bills; the totals above cover all of them.` : ""}
+      </p>
       {list.error ? <Banner tone="danger">{list.error}</Banner> : !list.data ? <Loading /> : rows.length === 0 ? (
         <EmptyState icon="receivables" title="Nothing pending" />
       ) : (
