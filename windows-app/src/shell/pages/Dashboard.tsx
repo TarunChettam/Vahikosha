@@ -5,6 +5,7 @@ import { IconName } from "../../ui/icons";
 import { SectionId } from "../nav";
 import { useSession } from "../session";
 import { useLoad } from "../useLoad";
+import type { Status as TallyStatus } from "./Tally";
 
 type Attachments = { attachments: { status: string }[] };
 type Backups = { backups: { created_at: number; status: string }[] };
@@ -26,6 +27,7 @@ export function Dashboard({ health, online, onGo }: { health: Health | null; onl
   const s = useSession();
   const devices = useLoad<Attachments>(s.can("devices") ? s.ws("/devices") : null);
   const backups = useLoad<Backups>(s.can("data") ? s.ws("/backups") : null);
+  const tally = useLoad<TallyStatus>(s.can("tally", "view") ? s.ws("/tally") : null);
   const pending = devices.data?.attachments.filter((a) => a.status === "pending").length ?? 0;
   const lastBackup = backups.data?.backups.find((b) => b.status === "good");
   const hour = new Date().getHours();
@@ -55,7 +57,7 @@ export function Dashboard({ health, online, onGo }: { health: Health | null; onl
             action={!lastBackup ? <div><Button size="sm" variant="ghost" onClick={() => onGo("data")}>Back up now</Button></div> : undefined}
           />
         ) : null}
-        <Stat icon="tally" label="TallyPrime" value="Not connected" tone="neutral" note="Connecting to TallyPrime arrives in Phase 2." />
+        {tally.data ? <TallyStat st={tally.data} onGo={() => onGo("tally")} /> : null}
         <Stat icon="sync-ok" label="Phones and sync" value="Ready" tone="neutral" note="Phones sync with the office server once paired." />
       </div>
       <Card title="Coming next">
@@ -63,4 +65,23 @@ export function Dashboard({ health, online, onGo }: { health: Health | null; onl
       </Card>
     </div>
   );
+}
+
+const TALLY_PRODUCT: Record<string, string> = { tally_prime: "TallyPrime", tally_erp9: "Tally.ERP 9" };
+
+function TallyStat({ st, onGo }: { st: TallyStatus; onGo: () => void }) {
+  const l = st.link;
+  const label = TALLY_PRODUCT[l?.product ?? ""] ?? "Tally";
+  const open = <div><Button size="sm" variant="ghost" onClick={onGo}>{l?.company_name ? "Open Tally data" : "Connect Tally"}</Button></div>;
+  if (!l?.company_name) return <Stat icon="tally" label={label} value="Not connected" tone="neutral" note="Connect your Tally company to see ledgers, stock and outstanding here." action={open} />;
+  const when = st.freshness.last_success_at ? new Intl.DateTimeFormat("en-IN", { dateStyle: "medium", timeStyle: "short" }).format(st.freshness.last_success_at) : null;
+  const failed = st.last_run?.status === "failed";
+  const [value, tone]: [string, "success" | "warning" | "neutral" | "danger"] = st.running
+    ? ["Syncing", "neutral"]
+    : failed ? ["Not reachable", "warning"]
+    : st.freshness.state === "live" ? ["Live", "success"]
+    : st.freshness.state === "cached" ? ["Cached", "success"]
+    : st.freshness.state === "stale" ? ["Stale", "warning"]
+    : ["Not synced yet", "neutral"];
+  return <Stat icon="tally" label={label} value={value} tone={tone} note={`${l.company_name}${when ? ` · last good sync ${when}` : ""}`} action={open} />;
 }
