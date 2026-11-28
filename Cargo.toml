@@ -1,8 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["server/crates/vk-store", "server/crates/vk-server", "shared/vk-protect", "windows-app/client-core", "windows-app/src-tauri"]
+members = ["server/crates/vk-store", "server/crates/vk-tally", "server/crates/vk-server", "shared/vk-protect", "windows-app/client-core", "windows-app/src-tauri"]
 # The desktop shell needs WebView2 (Windows) or WebKitGTK to build, so plain `cargo test` skips it.
-default-members = ["server/crates/vk-store", "server/crates/vk-server", "shared/vk-protect", "windows-app/client-core"]
+default-members = ["server/crates/vk-store", "server/crates/vk-tally", "server/crates/vk-server", "shared/vk-protect", "windows-app/client-core"]
 
 [workspace.package]
 edition = "2024"
