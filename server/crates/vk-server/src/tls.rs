@@ -73,3 +73,25 @@ pub fn fingerprint_of_pem(pem: &str) -> Result<String, KeyError> {
         .map_err(|e| KeyError::Format(e.to_string()))?;
     Ok(hex::encode(Sha256::digest(der)))
 }
+
+/// TLS settings for the LAN port. The crypto provider is chosen explicitly (ring), so the
+/// build never depends on which provider some other crate happened to switch on.
+pub fn server_config(cert: &ServerCert) -> Result<std::sync::Arc<rustls::ServerConfig>, KeyError> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let bad = |e: &dyn std::fmt::Display| KeyError::Format(e.to_string());
+    let certs = CertificateDer::pem_slice_iter(cert.cert_pem.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| bad(&e))?;
+    let key = PrivateKeyDer::from_pem_slice(cert.key_pem.as_bytes()).map_err(|e| bad(&e))?;
+    let mut cfg = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+    .map_err(|e| bad(&e))?
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .map_err(|e| bad(&e))?;
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(std::sync::Arc::new(cfg))
+}

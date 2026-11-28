@@ -4,10 +4,12 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+vk-protect = { path = "../../../shared/vk-protect" }
 aes-gcm = "0.10"
 argon2 = { version = "0.5", features = ["std"] }
 axum = "0.8.9"
-axum-server = { version = "0.7", features = ["tls-rustls"] }
+axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 base64 = "0.22"
 hex = "0.4.3"
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
@@ -35,4 +37,3 @@ tower = { version = "0.5.3", features = ["util"] }
 
 [target."cfg(windows)".dependencies]
 windows-service = "0.7"
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Memory"] }

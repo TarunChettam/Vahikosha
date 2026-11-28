@@ -12,8 +12,7 @@ use std::path::PathBuf;
 
 use vk_server::{Config, api, default_data_dir, open_state};
 
-pub const LOCAL_PORT: u16 = 8470;
-pub const LAN_PORT: u16 = 8471;
+use vk_server::net::{LAN_PORT, LOCAL_PORT};
 
 fn parse_args() -> (String, Config) {
     let mut args = std::env::args().skip(1);
@@ -46,11 +45,8 @@ async fn serve(
     let app = api::router(state).layer(tower_http::trace::TraceLayer::new_for_http());
 
     let handle = axum_server::Handle::new();
-    let tls = axum_server::tls_rustls::RustlsConfig::from_pem(
-        cert.cert_pem.into_bytes(),
-        cert.key_pem.into_bytes(),
-    )
-    .await?;
+    let tls =
+        axum_server::tls_rustls::RustlsConfig::from_config(vk_server::tls::server_config(&cert)?);
     let lan = axum_server::bind_rustls(SocketAddr::from(([0, 0, 0, 0], LAN_PORT)), tls)
         .handle(handle.clone())
         .serve(

@@ -164,7 +164,6 @@ pub async fn setup(
                         entity_type: "organisation",
                         entity_id: Some(&org_id),
                         detail: json!({ "workspace": w.name.trim(), "owner": login_id }),
-                        ..Default::default()
                     },
                 )?;
                 // Wrap the database key with a fresh recovery code before committing.

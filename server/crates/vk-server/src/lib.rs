@@ -4,6 +4,7 @@ pub mod api;
 pub mod auth;
 pub mod error;
 pub mod keys;
+pub mod net;
 pub mod perms;
 pub mod state;
 pub mod tls;

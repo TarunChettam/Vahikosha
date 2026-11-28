@@ -80,7 +80,7 @@ pub async fn create_pairing_code(
                 Ok(Json(json!({
                     "code": code,
                     "expires_at": expires,
-                    "qr_payload": { "v": 1, "code": code, "cert_sha256": fp },
+                    "qr_payload": { "v": 1, "code": code, "cert_sha256": fp, "hosts": crate::net::lan_hosts(), "port": crate::net::LAN_PORT },
                 })))
             })
         })

@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["server/crates/vk-store", "server/crates/vk-server"]
+members = ["server/crates/vk-store", "server/crates/vk-server", "shared/vk-protect", "windows-app/client-core"]
 
 [workspace.package]
-edition = "2021"
+edition = "2024"
 license = "UNLICENSED"
 publish = false
 

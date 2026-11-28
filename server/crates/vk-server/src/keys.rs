@@ -240,103 +240,27 @@ fn unwrap_with_code(w: &WrappedKey, code: &str) -> Result<DbKey, KeyError> {
 
 // ---------- OS protection ----------
 
-#[cfg(windows)]
 mod platform {
     use super::KeyError;
-    use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::Security::Cryptography::{
-        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
-    };
+    use vk_protect::ProtectError;
 
-    const ENTROPY: &[u8] = b"vahikosha-db-key-v1";
+    /// Same DPAPI entropy as before the shared crate existed, so keys already on disk still open.
+    const PURPOSE: &str = "vahikosha-db-key-v1";
 
-    fn blob(data: &[u8]) -> CRYPT_INTEGER_BLOB {
-        CRYPT_INTEGER_BLOB {
-            cbData: data.len() as u32,
-            pbData: data.as_ptr() as *mut u8,
+    fn map(e: ProtectError) -> KeyError {
+        match e {
+            ProtectError::Protect(m) => KeyError::Protect(m),
+            ProtectError::Unprotect => KeyError::Unprotect,
+            ProtectError::InsecureNotAllowed => KeyError::InsecureNotAllowed,
         }
     }
-
-    /// DPAPI, current-user scope: only the account the server runs as can unprotect it.
-    pub fn protect(data: &[u8], _allow_insecure: bool) -> Result<Vec<u8>, KeyError> {
-        let input = blob(data);
-        let entropy = blob(ENTROPY);
-        let mut out = CRYPT_INTEGER_BLOB {
-            cbData: 0,
-            pbData: std::ptr::null_mut(),
-        };
-        // SAFETY: all pointers are valid for the call; DPAPI allocates `out` with LocalAlloc.
-        let ok = unsafe {
-            CryptProtectData(
-                &input,
-                std::ptr::null(),
-                &entropy,
-                std::ptr::null(),
-                std::ptr::null(),
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut out,
-            )
-        };
-        if ok == 0 {
-            return Err(KeyError::Protect(
-                std::io::Error::last_os_error().to_string(),
-            ));
-        }
-        // SAFETY: DPAPI returned a buffer of cbData bytes, which we copy and then free.
-        let v = unsafe { std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec() };
-        unsafe { LocalFree(out.pbData as _) };
-        Ok(v)
-    }
-
-    pub fn unprotect(data: &[u8], _allow_insecure: bool) -> Result<Vec<u8>, KeyError> {
-        let input = blob(data);
-        let entropy = blob(ENTROPY);
-        let mut out = CRYPT_INTEGER_BLOB {
-            cbData: 0,
-            pbData: std::ptr::null_mut(),
-        };
-        // SAFETY: as above.
-        let ok = unsafe {
-            CryptUnprotectData(
-                &input,
-                std::ptr::null_mut(),
-                &entropy,
-                std::ptr::null(),
-                std::ptr::null(),
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut out,
-            )
-        };
-        if ok == 0 {
-            return Err(KeyError::Unprotect);
-        }
-        let v = unsafe { std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec() };
-        unsafe { LocalFree(out.pbData as _) };
-        Ok(v)
-    }
-}
-
-#[cfg(not(windows))]
-mod platform {
-    use super::KeyError;
-    const MAGIC: &[u8] = b"VK-DEV-UNPROTECTED-KEY\n";
 
     pub fn protect(data: &[u8], allow_insecure: bool) -> Result<Vec<u8>, KeyError> {
-        if !allow_insecure {
-            return Err(KeyError::InsecureNotAllowed);
-        }
-        let mut v = MAGIC.to_vec();
-        v.extend_from_slice(data);
-        Ok(v)
+        vk_protect::protect(data, PURPOSE, allow_insecure).map_err(map)
     }
 
     pub fn unprotect(data: &[u8], allow_insecure: bool) -> Result<Vec<u8>, KeyError> {
-        if !allow_insecure {
-            return Err(KeyError::InsecureNotAllowed);
-        }
-        data.strip_prefix(MAGIC)
-            .map(|d| d.to_vec())
-            .ok_or(KeyError::Unprotect)
+        vk_protect::unprotect(data, PURPOSE, allow_insecure).map_err(map)
     }
 }
 
