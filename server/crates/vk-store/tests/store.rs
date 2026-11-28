@@ -13,7 +13,12 @@ fn key(b: u8) -> DbKey {
 
 fn temp_store() -> (tempfile::TempDir, Store) {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path().join("office.vkdb"), &key(7), StoreOptions::default()).unwrap();
+    let store = Store::open(
+        dir.path().join("office.vkdb"),
+        &key(7),
+        StoreOptions::default(),
+    )
+    .unwrap();
     (dir, store)
 }
 
@@ -40,7 +45,10 @@ fn file_is_encrypted_and_wrong_key_is_refused() {
     drop(Store::open(&path, &key(1), StoreOptions::default()).unwrap());
 
     let raw = std::fs::read(&path).unwrap();
-    assert!(!raw.starts_with(b"SQLite format 3"), "file must not be plain SQLite");
+    assert!(
+        !raw.starts_with(b"SQLite format 3"),
+        "file must not be plain SQLite"
+    );
 
     match Store::open(&path, &key(2), StoreOptions::default()) {
         Err(Error::WrongKeyOrNotADatabase) => {}
@@ -76,7 +84,9 @@ fn failed_write_rolls_back_everything() {
         Err(Error::Integrity("simulated failure".into()))
     });
     assert!(res.is_err());
-    let n: i64 = store.read(|c| c.query_row("SELECT count(*) FROM organisation", [], |r| r.get(0))).unwrap();
+    let n: i64 = store
+        .read(|c| c.query_row("SELECT count(*) FROM organisation", [], |r| r.get(0)))
+        .unwrap();
     assert_eq!(n, 0);
 }
 
@@ -86,7 +96,10 @@ fn newer_schema_is_refused() {
     let path = dir.path().join("office.vkdb");
     let s = Store::open(&path, &key(3), StoreOptions::default()).unwrap();
     s.write(|tx| {
-        tx.execute("INSERT INTO schema_version VALUES (9999, 'future', 'x', 0)", [])?;
+        tx.execute(
+            "INSERT INTO schema_version VALUES (9999, 'future', 'x', 0)",
+            [],
+        )?;
         Ok::<_, Error>(())
     })
     .unwrap();
@@ -103,7 +116,10 @@ fn edited_migration_is_detected() {
     let path = dir.path().join("office.vkdb");
     let s = Store::open(&path, &key(4), StoreOptions::default()).unwrap();
     s.write(|tx| {
-        tx.execute("UPDATE schema_version SET checksum = 'tampered' WHERE version = 1", [])?;
+        tx.execute(
+            "UPDATE schema_version SET checksum = 'tampered' WHERE version = 1",
+            [],
+        )?;
         Ok::<_, Error>(())
     })
     .unwrap();
@@ -133,11 +149,21 @@ fn audit_log_is_append_only_and_chain_detects_tampering() {
             })
             .unwrap();
     }
-    assert_eq!(store.read(|c| audit::verify(c)).unwrap(), 5);
+    assert_eq!(store.read(audit::verify).unwrap(), 5);
 
     // Triggers block normal edits and deletes.
-    assert!(store.write(|tx| Ok::<_, Error>(tx.execute("UPDATE audit_log SET action = 'x' WHERE seq = 2", [])?)).is_err());
-    assert!(store.write(|tx| Ok::<_, Error>(tx.execute("DELETE FROM audit_log WHERE seq = 2", [])?)).is_err());
+    assert!(
+        store
+            .write(|tx| Ok::<_, Error>(
+                tx.execute("UPDATE audit_log SET action = 'x' WHERE seq = 2", [])?
+            ))
+            .is_err()
+    );
+    assert!(
+        store
+            .write(|tx| Ok::<_, Error>(tx.execute("DELETE FROM audit_log WHERE seq = 2", [])?))
+            .is_err()
+    );
 
     // Someone who drops the trigger and edits a row is still caught by the chain.
     store
@@ -149,7 +175,10 @@ fn audit_log_is_append_only_and_chain_detects_tampering() {
             Ok::<_, Error>(())
         })
         .unwrap();
-    assert!(matches!(store.read(|c| audit::verify(c)), Err(Error::AuditChainBroken { seq: 3 })));
+    assert!(matches!(
+        store.read(audit::verify),
+        Err(Error::AuditChainBroken { seq: 3 })
+    ));
 }
 
 #[test]
@@ -173,10 +202,14 @@ fn readers_work_while_a_write_is_open() {
     });
     started_rx.recv().unwrap();
     // The uncommitted row is invisible, and the read does not wait for the writer.
-    let n: i64 = store.read(|c| c.query_row("SELECT count(*) FROM organisation", [], |r| r.get(0))).unwrap();
+    let n: i64 = store
+        .read(|c| c.query_row("SELECT count(*) FROM organisation", [], |r| r.get(0)))
+        .unwrap();
     assert_eq!(n, 0);
     finish_tx.send(()).unwrap();
     writer.join().unwrap();
-    let n: i64 = store.read(|c| c.query_row("SELECT count(*) FROM organisation", [], |r| r.get(0))).unwrap();
+    let n: i64 = store
+        .read(|c| c.query_row("SELECT count(*) FROM organisation", [], |r| r.get(0)))
+        .unwrap();
     assert_eq!(n, 1);
 }

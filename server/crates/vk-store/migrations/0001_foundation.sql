@@ -69,6 +69,7 @@ CREATE TABLE app_user (
     password_hash         TEXT NOT NULL,           -- Argon2id PHC string
     totp_secret_enc       BLOB,                    -- encrypted with the server data key
     totp_enabled          INTEGER NOT NULL DEFAULT 0 CHECK (totp_enabled IN (0, 1)),
+    totp_last_step        INTEGER,                 -- last accepted 30-second step; blocks code reuse
     must_change_password  INTEGER NOT NULL DEFAULT 0 CHECK (must_change_password IN (0, 1)),
     failed_logins         INTEGER NOT NULL DEFAULT 0,
     locked_until          INTEGER,
@@ -191,9 +192,27 @@ CREATE TABLE device_session (
     created_at    INTEGER NOT NULL,
     expires_at    INTEGER NOT NULL,
     last_used_at  INTEGER NOT NULL,
-    revoked_at    INTEGER
+    revoked_at    INTEGER,
+    -- 1 while an Owner or Administrator has not yet set up their app code (TOTP):
+    -- such a session may only reach the app-code setup endpoints.
+    restricted    INTEGER NOT NULL DEFAULT 0 CHECK (restricted IN (0, 1))
 );
 CREATE INDEX ix_session_device ON device_session(device_id);
+CREATE INDEX ix_session_user ON device_session(user_id);
+
+-- One-time codes that let a new device ask to join a workspace for a given person.
+-- Only the hash is stored. A used or expired code cannot be used again.
+CREATE TABLE pairing_code (
+    id            TEXT PRIMARY KEY,
+    workspace_id  TEXT NOT NULL REFERENCES workspace(id),
+    user_id       TEXT NOT NULL REFERENCES app_user(id),
+    code_hash     TEXT NOT NULL UNIQUE,
+    created_by    TEXT NOT NULL REFERENCES app_user(id),
+    created_at    INTEGER NOT NULL,
+    expires_at    INTEGER NOT NULL,
+    used_at       INTEGER,
+    used_by_device TEXT REFERENCES device(id)
+);
 
 CREATE TABLE device_event (
     id            TEXT PRIMARY KEY,

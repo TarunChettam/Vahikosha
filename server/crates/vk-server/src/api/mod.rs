@@ -1,0 +1,302 @@
+//! Local API, version 1. Every route lives under /api/v1.
+
+mod auth_routes;
+mod devices;
+mod members;
+mod setup;
+mod workspaces;
+
+use std::collections::HashMap;
+
+use axum::Json;
+use axum::Router;
+use axum::extract::{DefaultBodyLimit, State};
+use axum::routing::{get, patch, post, put};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use vk_store::clock::now_ms;
+use vk_store::ids::new_id;
+
+use crate::error::{ApiError, ApiResult};
+use crate::perms::ROLE_TEMPLATES;
+use crate::state::AppState;
+
+pub fn router(state: AppState) -> Router {
+    let ws = Router::new()
+        .route(
+            "/",
+            get(workspaces::get_workspace).patch(workspaces::update_workspace),
+        )
+        .route(
+            "/branches",
+            get(workspaces::list_branches).post(workspaces::create_branch),
+        )
+        .route(
+            "/members",
+            get(members::list_members).post(members::add_member),
+        )
+        .route("/members/{member_id}", patch(members::update_member))
+        .route("/roles", get(members::list_roles))
+        .route(
+            "/roles/{role_id}/permissions",
+            put(members::set_role_permissions),
+        )
+        .route("/me/permissions", get(members::my_permissions))
+        .route(
+            "/me/defaults",
+            get(members::get_defaults).put(members::put_defaults),
+        )
+        .route("/audit", get(workspaces::list_audit))
+        .route(
+            "/support-access",
+            post(workspaces::grant_support).get(workspaces::list_support),
+        )
+        .route(
+            "/support-access/{grant_id}/revoke",
+            post(workspaces::revoke_support),
+        )
+        .route("/devices", get(devices::list_devices))
+        .route("/devices/pairing-codes", post(devices::create_pairing_code))
+        .route(
+            "/devices/attachments/{attachment_id}/{action}",
+            post(devices::attachment_action),
+        )
+        .route("/devices/{device_id}/history", get(devices::device_history));
+
+    let api = Router::new()
+        .route("/health", get(health))
+        .route("/setup", post(setup::setup))
+        .route("/auth/challenge", get(auth_routes::challenge))
+        .route("/auth/login", post(auth_routes::login))
+        .route("/auth/logout", post(auth_routes::logout))
+        .route("/auth/password", post(auth_routes::change_password))
+        .route("/auth/app-code/setup", post(auth_routes::app_code_setup))
+        .route(
+            "/auth/app-code/confirm",
+            post(auth_routes::app_code_confirm),
+        )
+        .route("/me", get(auth_routes::me))
+        .route("/workspaces", post(workspaces::create_workspace))
+        .route("/pair", post(devices::pair))
+        .nest("/w/{ws}", ws);
+
+    Router::new()
+        .nest("/api/v1", api)
+        .layer(DefaultBodyLimit::max(1024 * 1024))
+        .with_state(state)
+}
+
+#[derive(Serialize)]
+struct Health {
+    status: &'static str,
+    version: &'static str,
+    schema_version: i64,
+    setup_complete: bool,
+    server_id: Option<String>,
+    cert_fingerprint: Option<String>,
+}
+
+async fn health(State(state): State<AppState>) -> ApiResult<Json<Health>> {
+    let fp = state.0.cert_fingerprint.clone();
+    state
+        .db(move |s| {
+            let schema = s.store.schema_version()?;
+            let server_id: Option<String> = s.store.read(|c| {
+                c.query_row("SELECT id FROM server_identity", [], |r| r.get(0))
+                    .optional()
+            })?;
+            Ok(Json(Health {
+                status: "ok",
+                version: env!("CARGO_PKG_VERSION"),
+                schema_version: schema,
+                setup_complete: server_id.is_some(),
+                server_id,
+                cert_fingerprint: fp,
+            }))
+        })
+        .await
+}
+
+// ---------- shared helpers ----------
+
+#[derive(Debug, Deserialize)]
+pub struct DeviceInfo {
+    pub name: String,
+    pub platform: String,
+    pub os_version: Option<String>,
+    pub app_version: Option<String>,
+    /// Base64 SEC1 P-256 public key made on the device.
+    pub public_key: String,
+}
+
+impl DeviceInfo {
+    pub fn validate(&self) -> ApiResult<()> {
+        if self.name.trim().is_empty() || self.name.len() > 100 {
+            return Err(ApiError::BadRequest(
+                "device name is required (up to 100 characters)".into(),
+            ));
+        }
+        if !matches!(self.platform.as_str(), "windows" | "android") {
+            return Err(ApiError::BadRequest(
+                "platform must be windows or android".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Find the device by its key fingerprint, or register it. Returns the device ID.
+pub fn upsert_device(c: &Connection, d: &DeviceInfo, public_key_sec1: &[u8]) -> ApiResult<String> {
+    let fp = crate::auth::fingerprint(public_key_sec1);
+    let now = now_ms();
+    if let Some(id) = c
+        .query_row(
+            "SELECT id FROM device WHERE key_fingerprint = ?1",
+            [&fp],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        c.execute(
+            "UPDATE device SET name = ?1, os_version = ?2, app_version = ?3, last_seen_at = ?4 WHERE id = ?5",
+            params![d.name.trim(), d.os_version, d.app_version, now, id],
+        )?;
+        return Ok(id);
+    }
+    let id = new_id();
+    c.execute(
+        "INSERT INTO device (id, name, platform, os_version, app_version, public_key, key_fingerprint, registered_at, last_seen_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+        params![id, d.name.trim(), d.platform, d.os_version, d.app_version, public_key_sec1, fp, now],
+    )?;
+    Ok(id)
+}
+
+pub fn device_event(
+    c: &Connection,
+    device_id: &str,
+    ws: Option<&str>,
+    kind: &str,
+    actor: Option<&str>,
+    detail: Value,
+) -> ApiResult<()> {
+    c.execute(
+        "INSERT INTO device_event (id, device_id, workspace_id, kind, actor_user_id, at, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![new_id(), device_id, ws, kind, actor, now_ms(), detail.to_string()],
+    )?;
+    Ok(())
+}
+
+/// Copy the built-in role templates into a new workspace. Returns role code -> role ID.
+pub fn seed_roles(c: &Connection, workspace_id: &str) -> ApiResult<HashMap<&'static str, String>> {
+    let now = now_ms();
+    let mut ids = HashMap::new();
+    for t in ROLE_TEMPLATES {
+        let id = new_id();
+        c.execute(
+            "INSERT INTO role (id, workspace_id, code, name, description, is_system, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?6)",
+            params![id, workspace_id, t.code, t.name, t.description, now],
+        )?;
+        for (m, a, s) in (t.grants)() {
+            c.execute(
+                "INSERT INTO role_permission (role_id, module, action, scope) VALUES (?1, ?2, ?3, ?4)",
+                params![id, m, a, s.as_str()],
+            )?;
+        }
+        ids.insert(t.code, id);
+    }
+    Ok(ids)
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct WorkspaceInput {
+    pub name: String,
+    pub business_type: Option<String>,
+    pub gstin: Option<String>,
+    pub pan: Option<String>,
+    pub state_code: Option<String>,
+    pub financial_year_start_month: Option<i64>,
+}
+
+pub fn clean_upper(v: &Option<String>) -> Option<String> {
+    v.as_ref()
+        .map(|s| s.trim().to_uppercase())
+        .filter(|s| !s.is_empty())
+}
+
+impl WorkspaceInput {
+    pub fn validate(&self) -> ApiResult<()> {
+        if self.name.trim().is_empty() || self.name.len() > 200 {
+            return Err(ApiError::BadRequest(
+                "business name is required (up to 200 characters)".into(),
+            ));
+        }
+        if let Some(g) = clean_upper(&self.gstin)
+            && !valid_gstin(&g)
+        {
+            return Err(ApiError::BadRequest("GSTIN is not valid".into()));
+        }
+        if let Some(p) = clean_upper(&self.pan)
+            && !valid_pan(&p)
+        {
+            return Err(ApiError::BadRequest("PAN is not valid".into()));
+        }
+        if let Some(m) = self.financial_year_start_month
+            && !(1..=12).contains(&m)
+        {
+            return Err(ApiError::BadRequest(
+                "financial year start month must be 1 to 12".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub fn valid_pan(p: &str) -> bool {
+    let b = p.as_bytes();
+    b.len() == 10
+        && b[..5].iter().all(u8::is_ascii_uppercase)
+        && b[5..9].iter().all(u8::is_ascii_digit)
+        && b[9].is_ascii_uppercase()
+}
+
+/// GSTIN: 2-digit state, 10-char PAN, entity digit, 'Z' (usually), and a mod-36 check character.
+pub fn valid_gstin(g: &str) -> bool {
+    const CHARS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let b = g.as_bytes();
+    if b.len() != 15 || !b[..2].iter().all(u8::is_ascii_digit) || !valid_pan(&g[2..12]) {
+        return false;
+    }
+    let mut sum = 0u32;
+    for (i, ch) in b[..14].iter().enumerate() {
+        let Some(v) = CHARS.iter().position(|c| c == ch) else {
+            return false;
+        };
+        let factor = if i % 2 == 0 { 1 } else { 2 };
+        let p = v as u32 * factor;
+        sum += p / 36 + p % 36;
+    }
+    let check = (36 - sum % 36) % 36;
+    b[14] == CHARS[check as usize]
+}
+
+pub fn ok() -> Json<Value> {
+    Json(json!({ "ok": true }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gstin_and_pan_checks() {
+        assert!(valid_pan("ABCDE1234F"));
+        assert!(!valid_pan("ABCD1234F0"));
+        // Real-format sample with a correct check digit.
+        assert!(valid_gstin("27AAPFU0939F1ZV"));
+        assert!(!valid_gstin("27AAPFU0939F1ZX"));
+        assert!(!valid_gstin("27AAPFU0939F1Z"));
+    }
+}

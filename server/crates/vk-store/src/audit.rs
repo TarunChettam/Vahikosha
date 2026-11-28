@@ -66,7 +66,11 @@ fn chain_hash(
 /// so the change and its audit entry are saved together or not at all.
 pub fn append(conn: &Connection, e: &AuditEntry<'_>) -> Result<String> {
     let prev: String = conn
-        .query_row("SELECT hash FROM audit_log ORDER BY seq DESC LIMIT 1", [], |r| r.get(0))
+        .query_row(
+            "SELECT hash FROM audit_log ORDER BY seq DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
         .optional()?
         .unwrap_or_else(|| GENESIS_HASH.to_string());
     let id = new_id();

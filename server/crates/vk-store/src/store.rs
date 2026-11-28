@@ -39,7 +39,10 @@ pub struct StoreOptions {
 
 impl Default for StoreOptions {
     fn default() -> Self {
-        Self { readers: 4, busy_timeout: Duration::from_secs(5) }
+        Self {
+            readers: 4,
+            busy_timeout: Duration::from_secs(5),
+        }
     }
 }
 
@@ -54,13 +57,20 @@ fn open_conn(path: &Path, key: &DbKey, opts: &StoreOptions, read_only: bool) -> 
     let flags = if read_only {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX
     } else {
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
     };
     let conn = Connection::open_with_flags(path, flags)?;
     // The key must be the first statement on a SQLCipher connection.
     conn.execute_batch(&format!("PRAGMA key = {};", key.pragma_value()))?;
     // Reading the schema fails if the key is wrong or the file is not ours.
-    if conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0)).is_err() {
+    if conn
+        .query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .is_err()
+    {
         return Err(Error::WrongKeyOrNotADatabase);
     }
     conn.busy_timeout(opts.busy_timeout)?;
@@ -80,7 +90,9 @@ impl Store {
         let mut writer = open_conn(&path, key, &opts, false)?;
         let mode: String = writer.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
         if !mode.eq_ignore_ascii_case("wal") {
-            return Err(Error::Integrity(format!("could not switch to WAL mode (got {mode})")));
+            return Err(Error::Integrity(format!(
+                "could not switch to WAL mode (got {mode})"
+            )));
         }
         migrate::run(&mut writer)?;
 
@@ -88,7 +100,12 @@ impl Store {
         for _ in 0..opts.readers.max(1) {
             readers.push(Mutex::new(open_conn(&path, key, &opts, true)?));
         }
-        Ok(Self { path, writer: Mutex::new(writer), readers, next_reader: AtomicUsize::new(0) })
+        Ok(Self {
+            path,
+            writer: Mutex::new(writer),
+            readers,
+            next_reader: AtomicUsize::new(0),
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -119,7 +136,9 @@ impl Store {
                 return f(&conn);
             }
         }
-        let conn = self.readers[start].lock().unwrap_or_else(|p| p.into_inner());
+        let conn = self.readers[start]
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         f(&conn)
     }
 
@@ -139,6 +158,12 @@ impl Store {
     }
 
     pub fn schema_version(&self) -> Result<i64> {
-        self.read(|c| Ok(c.query_row("SELECT COALESCE(MAX(version), 0) FROM schema_version", [], |r| r.get(0))?))
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM schema_version",
+                [],
+                |r| r.get(0),
+            )?)
+        })
     }
 }

@@ -6,3 +6,9 @@ members = ["server/crates/vk-store", "server/crates/vk-server"]
 edition = "2021"
 license = "UNLICENSED"
 publish = false
+
+# Password hashing is deliberately expensive; optimise it even in debug builds so tests stay fast.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3

@@ -42,7 +42,11 @@ pub fn run(conn: &mut Connection) -> Result<Vec<i64>> {
         );",
     )?;
 
-    let found: i64 = conn.query_row("SELECT COALESCE(MAX(version), 0) FROM schema_version", [], |r| r.get(0))?;
+    let found: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_version",
+        [],
+        |r| r.get(0),
+    )?;
     let known = latest_version();
     if found > known {
         return Err(Error::SchemaTooNew { found, known });
@@ -52,15 +56,23 @@ pub fn run(conn: &mut Connection) -> Result<Vec<i64>> {
     for m in MIGRATIONS {
         let sum = checksum(m.sql);
         let existing: Option<String> = conn
-            .query_row("SELECT checksum FROM schema_version WHERE version = ?1", [m.version], |r| r.get(0))
+            .query_row(
+                "SELECT checksum FROM schema_version WHERE version = ?1",
+                [m.version],
+                |r| r.get(0),
+            )
             .optional()?;
         match existing {
             Some(s) if s == sum => continue,
             Some(_) => {
-                return Err(Error::MigrationChanged { version: m.version, name: m.name.to_string() });
+                return Err(Error::MigrationChanged {
+                    version: m.version,
+                    name: m.name.to_string(),
+                });
             }
             None => {
-                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let tx =
+                    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 tx.execute_batch(m.sql)?;
                 tx.execute(
                     "INSERT INTO schema_version (version, name, checksum, applied_at) VALUES (?1, ?2, ?3, ?4)",

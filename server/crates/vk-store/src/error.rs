@@ -10,7 +10,9 @@ pub enum Error {
     #[error("the database key is wrong, or the file is not a Vahikosha database")]
     WrongKeyOrNotADatabase,
 
-    #[error("the database was made by a newer Vahikosha (schema {found}, this version knows up to {known})")]
+    #[error(
+        "the database was made by a newer Vahikosha (schema {found}, this version knows up to {known})"
+    )]
     SchemaTooNew { found: i64, known: i64 },
 
     #[error("migration {version} ({name}) was changed after it was applied; refusing to continue")]
