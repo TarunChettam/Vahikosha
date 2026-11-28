@@ -4,6 +4,7 @@ import { Badge, Banner, Button, CopyButton, Dialog, EmptyState, Field, formatDat
 import { Qr } from "../../../ui/Qr";
 import { useSession } from "../../session";
 import { useLoad } from "../../useLoad";
+import { OutsideAccess } from "./OutsideAccess";
 import { Attachment, Member } from "./types";
 
 const STATUS: Record<string, { label: string; tone: "warning" | "success" | "danger" | "neutral" }> = {
@@ -49,6 +50,7 @@ export function Devices({ onChanged }: { onChanged: () => void }) {
         {s.can("devices", "assign") ? <Button variant="primary" icon="qr-code" onClick={() => setPairing(true)}>Pair a device</Button> : null}
       </div>
       {msg ? <Banner tone={msg.tone}>{msg.text}</Banner> : null}
+      <OutsideAccess />
       {rows.length === 0 ? (
         <EmptyState icon="devices" title="No devices yet" />
       ) : (

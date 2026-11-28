@@ -104,19 +104,19 @@ pub fn validate(s: &RelaySettings) -> Result<(), String> {
     let (host, port) = s
         .office_address
         .rsplit_once(':')
-        .ok_or("the relay address needs a port, like relay.example.in:7443")?;
+        .ok_or("The relay address needs a port, like relay.vahikosha.in:7443.")?;
     if !is_host(host) && host.parse::<std::net::IpAddr>().is_err() {
-        return Err("the relay address is not a host name".into());
+        return Err("The relay address is not a valid address.".into());
     }
-    port.parse::<u16>().map_err(|_| "the relay port is not a number")?;
+    port.parse::<u16>().map_err(|_| "The relay port is not a number.")?;
     if !is_host(&s.server_name) {
-        return Err("the relay's certificate name is not a host name".into());
+        return Err("The relay certificate name is not a valid name.".into());
     }
     if !is_host(&s.phone_host) || s.phone_host.len() > 200 {
-        return Err("the phone address is not a host name".into());
+        return Err("The address phones use is not a valid address.".into());
     }
     if s.phone_port == 0 {
-        return Err("the phone port cannot be 0".into());
+        return Err("Enter the phone port (usually 443).".into());
     }
     roots(&s.ca_pem)?;
     Ok(())
@@ -127,11 +127,11 @@ fn roots(ca_pem: &str) -> Result<rustls::RootCertStore, String> {
     let mut roots = rustls::RootCertStore::empty();
     for c in CertificateDer::pem_slice_iter(ca_pem.as_bytes()) {
         roots
-            .add(c.map_err(|_| "the relay certificate authority is not a PEM certificate")?)
-            .map_err(|_| "the relay certificate authority is not a usable certificate")?;
+            .add(c.map_err(|_| "The relay security certificate is not readable. Paste the whole text again.")?)
+            .map_err(|_| "The relay security certificate cannot be used. Ask Vahikosha Support for it again.")?;
     }
     if roots.is_empty() {
-        return Err("the relay certificate authority is missing".into());
+        return Err("Paste the relay security certificate. The text starts with -----BEGIN CERTIFICATE-----.".into());
     }
     Ok(roots)
 }
