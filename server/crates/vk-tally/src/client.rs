@@ -47,7 +47,9 @@ impl Product {
 
 #[derive(Clone)]
 pub struct TallyClient {
-    http: reqwest::Client,
+    host: String,
+    port: u16,
+    timeout: Duration,
     url: String,
 }
 
@@ -63,18 +65,12 @@ impl TallyClient {
         {
             return Err(TallyError::Network(format!("not a valid PC address: {host}")));
         }
-        let http = reqwest::Client::builder()
-            .timeout(timeout)
-            .connect_timeout(Duration::from_secs(5))
-            .no_proxy()
-            .build()
-            .map_err(|e| TallyError::Network(e.to_string()))?;
         let url = if host.contains(':') && !host.starts_with('[') {
             format!("http://[{host}]:{port}")
         } else {
             format!("http://{host}:{port}")
         };
-        Ok(Self { http, url })
+        Ok(Self { host: host.trim_matches(['[', ']']).to_string(), port, timeout, url })
     }
 
     pub fn url(&self) -> &str {
@@ -84,8 +80,7 @@ impl TallyClient {
     /// Is Tally there, and which product? Tally answers a plain GET with
     /// "<RESPONSE>TallyPrime Server is Running</RESPONSE>" (or "Tally.ERP 9 ...").
     pub async fn ping(&self) -> Result<Product> {
-        let res = self.http.get(&self.url).send().await.map_err(|e| self.map(e))?;
-        let body = res.bytes().await.map_err(|e| self.map(e))?;
+        let body = self.http("GET", None, &[]).await?;
         let text = xml::decode(&body).to_ascii_lowercase();
         Ok(if text.contains("tallyprime") || text.contains("tally prime") {
             Product::TallyPrime
@@ -112,15 +107,7 @@ impl TallyClient {
             }
             (b, "text/xml; charset=utf-16")
         };
-        let res = self
-            .http
-            .post(&self.url)
-            .header("Content-Type", content_type)
-            .body(bytes)
-            .send()
-            .await
-            .map_err(|e| self.map(e))?;
-        let raw = res.bytes().await.map_err(|e| self.map(e))?;
+        let raw = self.http("POST", Some(content_type), &bytes).await?;
         let root = xml::parse(&raw)?;
         if let Some(err) = parse::reply_error(&root) {
             let lower = err.to_ascii_lowercase();
@@ -189,13 +176,111 @@ impl TallyClient {
         Ok(parse::heads(&root, &tag).into_iter().map(|h| h.guid).collect())
     }
 
-    fn map(&self, e: reqwest::Error) -> TallyError {
-        if e.is_timeout() {
-            TallyError::Timeout
-        } else if e.is_connect() {
-            TallyError::NotRunning(self.url.clone())
-        } else {
-            TallyError::Network(e.to_string())
+    /// One HTTP/1.1 exchange. Tally's server is plain HTTP on the office network, so a small
+    /// client is enough and keeps TLS libraries (and their global settings) out of this path.
+    async fn http(&self, method: &str, content_type: Option<&str>, body: &[u8]) -> Result<Vec<u8>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let addr = (self.host.as_str(), self.port);
+        let mut stream = match tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(addr)).await {
+            Err(_) => return Err(TallyError::NotRunning(self.url.clone())),
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                return Err(TallyError::NotRunning(self.url.clone()));
+            }
+            Ok(Err(e)) => return Err(TallyError::Network(e.to_string())),
+            Ok(Ok(s)) => s,
+        };
+        let host_header = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
+        let mut head = format!(
+            "{method} / HTTP/1.1\r\nHost: {host_header}:{}\r\nConnection: close\r\nContent-Length: {}\r\n",
+            self.port,
+            body.len()
+        );
+        if let Some(ct) = content_type {
+            head.push_str(&format!("Content-Type: {ct}\r\n"));
         }
+        head.push_str("\r\n");
+        let exchange = async {
+            stream.write_all(head.as_bytes()).await?;
+            stream.write_all(body).await?;
+            stream.flush().await?;
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await?;
+            Ok::<_, std::io::Error>(buf)
+        };
+        let raw = match tokio::time::timeout(self.timeout, exchange).await {
+            Err(_) => return Err(TallyError::Timeout),
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionReset && body.is_empty() => {
+                return Err(TallyError::NotRunning(self.url.clone()));
+            }
+            Ok(Err(e)) => return Err(TallyError::Network(e.to_string())),
+            Ok(Ok(b)) => b,
+        };
+        parse_http(&raw)
+    }
+}
+
+/// Split an HTTP/1.1 response into status and body, undoing chunked transfer if used.
+fn parse_http(raw: &[u8]) -> Result<Vec<u8>> {
+    let end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| TallyError::BadReply("no HTTP header in Tally's reply".into()))?;
+    let head = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
+    let body = &raw[end + 4..];
+    let status: u16 = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| TallyError::BadReply("no HTTP status in Tally's reply".into()))?;
+    if !(200..300).contains(&status) {
+        return Err(TallyError::BadReply(format!("Tally answered with HTTP status {status}")));
+    }
+    let body = if head.lines().any(|l| l.starts_with("transfer-encoding:") && l.contains("chunked")) {
+        dechunk(body)?
+    } else if let Some(len) = head
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .and_then(|v| v.trim().parse::<usize>().ok())
+    {
+        body[..len.min(body.len())].to_vec()
+    } else {
+        body.to_vec()
+    };
+    Ok(body)
+}
+
+fn dechunk(mut b: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let line_end = b
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| TallyError::BadReply("broken chunked reply".into()))?;
+        let size_text = String::from_utf8_lossy(&b[..line_end]);
+        let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16)
+            .map_err(|_| TallyError::BadReply("broken chunked reply".into()))?;
+        b = &b[line_end + 2..];
+        if size == 0 {
+            return Ok(out);
+        }
+        if b.len() < size {
+            return Err(TallyError::BadReply("Tally's reply was cut short".into()));
+        }
+        out.extend_from_slice(&b[..size]);
+        b = &b[(size + 2).min(b.len())..];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_bodies_plain_and_chunked() {
+        let r = parse_http(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello+extra").unwrap();
+        assert_eq!(r, b"hello");
+        let r = parse_http(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n").unwrap();
+        assert_eq!(r, b"hello world");
+        assert!(parse_http(b"HTTP/1.1 503 Busy\r\n\r\n").is_err());
     }
 }

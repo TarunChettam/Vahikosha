@@ -86,6 +86,7 @@ async fn serve(
     let (state, cert) = open_state(&cfg)?;
     tracing::info!(data_dir = %cfg.data_dir.display(), cert_sha256 = %cert.fingerprint, "Vahikosha Server starting");
     tokio::spawn(scheduled_backups(state.clone()));
+    tokio::spawn(vk_server::tally::scheduler(state.clone()));
     let app = api::router(state).layer(tower_http::trace::TraceLayer::new_for_http());
 
     let handle = axum_server::Handle::new();

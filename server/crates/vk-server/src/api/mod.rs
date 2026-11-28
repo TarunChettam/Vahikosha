@@ -5,6 +5,7 @@ pub mod backups;
 mod devices;
 mod members;
 mod setup;
+pub mod tally;
 mod workspaces;
 
 use std::collections::HashMap;
@@ -54,6 +55,17 @@ pub fn router(state: AppState) -> Router {
             "/backups",
             get(backups::list_backups).post(backups::create_backup),
         )
+        .route("/tally", get(tally::get_status))
+        .route("/tally/settings", put(tally::put_settings))
+        .route("/tally/test", post(tally::test_connection))
+        .route("/tally/sync", post(tally::sync_now))
+        .route("/tally/runs", get(tally::list_runs))
+        .route("/tally/summary", get(tally::summary))
+        .route("/tally/ledgers", get(tally::list_ledgers))
+        .route("/tally/stock-items", get(tally::list_stock_items))
+        .route("/tally/vouchers", get(tally::list_vouchers))
+        .route("/tally/vouchers/{guid}", get(tally::get_voucher))
+        .route("/tally/outstanding", get(tally::list_outstanding))
         .route(
             "/support-access",
             post(workspaces::grant_support).get(workspaces::list_support),

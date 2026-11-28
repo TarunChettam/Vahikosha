@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -20,6 +20,8 @@ pub struct Inner {
     pub challenges: Mutex<HashMap<String, i64>>,
     /// TLS certificate fingerprint (SHA-256 hex) that devices pin when pairing.
     pub cert_fingerprint: Option<String>,
+    /// Businesses whose Tally sync is running now (one at a time each).
+    pub tally_running: Mutex<HashSet<String>>,
 }
 
 impl AppState {
@@ -39,6 +41,7 @@ impl AppState {
             data_dir,
             challenges: Mutex::new(HashMap::new()),
             cert_fingerprint,
+            tally_running: Mutex::new(HashSet::new()),
         }))
     }
 
