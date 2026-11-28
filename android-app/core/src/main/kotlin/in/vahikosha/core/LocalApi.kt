@@ -21,7 +21,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 sealed class VkError(message: String) : Exception(message) {
     class CertificateMismatch : VkError("The office server's security check number does not match. Do not sign in; ask your Owner.")
     class Network(cause: String) : VkError("Cannot reach the office server ($cause)")
-    class Api(val status: Int, val code: String, message: String) : VkError(message)
+    class Api(val status: Int, val code: String, message: String, val body: JsonObject? = null) : VkError(message)
 }
 
 @Serializable
@@ -50,17 +50,25 @@ data class LoginOutcome(
 class LocalApi(val endpoint: Endpoint) {
     private val json = Json { ignoreUnknownKeys = true }
     private val jsonType = "application/json".toMediaType()
+    private val octetType = "application/octet-stream".toMediaType()
     private val pair = pinnedClient(endpoint)
     private val http = pair.first
     private val pin = pair.second
 
     @Volatile var token: String? = null
 
-    fun call(method: String, path: String, body: JsonElement? = null): JsonElement {
+    fun call(method: String, path: String, body: JsonElement? = null): JsonElement =
+        send(method, path, body?.let { it.toString().toRequestBody(jsonType) } ?: if (method == "GET") null else "{}".toRequestBody(jsonType))
+
+    /** Send raw bytes (a file piece) and read the JSON answer. */
+    fun callBytes(method: String, path: String, bytes: ByteArray): JsonElement =
+        send(method, path, bytes.toRequestBody(octetType))
+
+    private fun send(method: String, path: String, requestBody: okhttp3.RequestBody?): JsonElement {
         require(path.startsWith("/") && !path.contains("..")) { "bad API path" }
         val req = Request.Builder()
             .url(endpoint.baseUrl.trimEnd('/') + "/api/v1" + path)
-            .method(method, body?.let { it.toString().toRequestBody(jsonType) } ?: if (method == "GET") null else "{}".toRequestBody(jsonType))
+            .method(method, requestBody)
             .header("User-Agent", "Vahikosha-Android/0.1.0")
             .apply { token?.let { header("Authorization", "Bearer $it") } }
             .build()
@@ -82,6 +90,7 @@ class LocalApi(val endpoint: Endpoint) {
                     it.code,
                     o?.get("error")?.jsonPrimitive?.contentOrNull ?: "error",
                     o?.get("message")?.jsonPrimitive?.contentOrNull ?: "The server refused the request.",
+                    o,
                 )
             }
             return v
