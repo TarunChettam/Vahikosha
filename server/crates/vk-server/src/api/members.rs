@@ -366,6 +366,18 @@ fn role_code_of(ctx: &WsCtx) -> String {
     ctx.role_code.clone()
 }
 
+/// The modules and actions a role can be granted, so screens never keep their own copy.
+pub async fn permission_catalogue(ctx: WsCtx) -> ApiResult<Json<Value>> {
+    ctx.require("roles", "view")?;
+    let modules: Vec<Value> = crate::perms::MODULES
+        .iter()
+        .map(|(m, acts)| json!({ "module": m, "actions": acts }))
+        .collect();
+    Ok(Json(
+        json!({ "modules": modules, "scopes": ["own", "branch", "workspace"] }),
+    ))
+}
+
 pub async fn my_permissions(ctx: WsCtx) -> Json<Value> {
     let perms: Vec<Value> = ctx
         .perms

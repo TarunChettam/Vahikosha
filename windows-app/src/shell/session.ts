@@ -1,0 +1,29 @@
+import { createContext, useContext } from "react";
+
+export type Me = {
+  user: { id: string; login_id: string; display_name: string; email: string | null; mobile: string | null; app_code_enabled: boolean; must_change_password: boolean };
+  device_id: string;
+  workspaces: { id: string; name: string; role_code: string; role_name: string }[];
+};
+
+export type Perm = { module: string; action: string; scope: "own" | "branch" | "workspace" };
+
+export type Session = {
+  me: Me;
+  workspaceId: string;
+  workspace: Me["workspaces"][number];
+  perms: Perm[];
+  can: (module: string, action?: string) => boolean;
+  /** Path under the current workspace, e.g. ws("/members") -> /w/<id>/members */
+  ws: (path: string) => string;
+  refreshMe: () => Promise<void>;
+  signOut: () => void;
+};
+
+export const SessionContext = createContext<Session | null>(null);
+
+export function useSession(): Session {
+  const s = useContext(SessionContext);
+  if (!s) throw new Error("useSession outside the signed-in shell");
+  return s;
+}

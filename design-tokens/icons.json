@@ -1,7 +1,11 @@
 {
   "$comment": "Product icon names mapped to Lucide (ISC licence) glyph names, in one place, as the design starter asks. Apps import icons only through this map. Lucide is the only icon family; Tabler is allowed only for a glyph Lucide lacks, recorded here with its source.",
   "family": "lucide",
-  "sizePx": { "dense": 16, "default": 20, "navigation": 24 },
+  "sizePx": {
+    "dense": 16,
+    "default": 20,
+    "navigation": 24
+  },
   "stroke": 1.75,
   "icons": {
     "dashboard": "layout-dashboard",
@@ -62,6 +66,17 @@
     "approve": "check",
     "reject": "ban",
     "lock": "lock",
-    "logout": "log-out"
+    "logout": "log-out",
+    "show-password": "eye",
+    "hide-password": "eye-off",
+    "copy": "copy",
+    "expand": "chevron-down",
+    "qr-code": "qr-code",
+    "server": "server",
+    "computer": "monitor",
+    "help": "circle-help",
+    "app-code": "shield-check",
+    "refresh": "rotate-cw",
+    "forward": "chevron-right"
   }
 }

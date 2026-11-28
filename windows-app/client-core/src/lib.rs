@@ -9,6 +9,7 @@
 
 mod client;
 mod identity;
+mod link;
 mod pin;
 
 pub use client::{
@@ -16,6 +17,8 @@ pub use client::{
     SetupRequest,
 };
 pub use identity::DeviceIdentity;
+pub use link::{LinkStore, SavedLink};
+pub use reqwest::Method;
 
 /// Messages the device signs. They must match the server exactly.
 pub mod messages {
