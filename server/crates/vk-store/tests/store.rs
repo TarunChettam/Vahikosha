@@ -213,3 +213,45 @@ fn readers_work_while_a_write_is_open() {
         .unwrap();
     assert_eq!(n, 1);
 }
+
+#[test]
+fn backup_is_a_verified_encrypted_copy_that_never_overwrites() {
+    let (dir, store) = temp_store();
+    store
+        .write(|tx| {
+            audit::append(
+                tx,
+                &AuditEntry {
+                    action: "test.one",
+                    entity_type: "test",
+                    detail: json!({}),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+    let dest = dir.path().join("copy.vkdb");
+    store.backup_to(&dest, &key(7)).unwrap();
+    let rep = vk_store::verify_file(&dest, &key(7)).unwrap();
+    assert_eq!(rep.schema_version, migrate::latest_version());
+    assert_eq!(rep.audit_entries, 1);
+    // Encrypted: the wrong key cannot read it, and no plain SQLite header is present.
+    assert!(matches!(
+        vk_store::verify_file(&dest, &key(8)),
+        Err(Error::WrongKeyOrNotADatabase)
+    ));
+    assert!(
+        !std::fs::read(&dest)
+            .unwrap()
+            .starts_with(b"SQLite format 3")
+    );
+    // Never overwrites an existing file.
+    assert!(store.backup_to(&dest, &key(7)).is_err());
+    // A damaged copy is caught.
+    let mut bytes = std::fs::read(&dest).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0xFF;
+    let bad = dir.path().join("bad.vkdb");
+    std::fs::write(&bad, bytes).unwrap();
+    assert!(vk_store::verify_file(&bad, &key(7)).is_err());
+}

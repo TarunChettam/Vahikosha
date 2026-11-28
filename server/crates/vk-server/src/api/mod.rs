@@ -1,6 +1,7 @@
 //! Local API, version 1. Every route lives under /api/v1.
 
 mod auth_routes;
+pub mod backups;
 mod devices;
 mod members;
 mod setup;
@@ -49,6 +50,10 @@ pub fn router(state: AppState) -> Router {
             get(members::get_defaults).put(members::put_defaults),
         )
         .route("/audit", get(workspaces::list_audit))
+        .route(
+            "/backups",
+            get(backups::list_backups).post(backups::create_backup),
+        )
         .route(
             "/support-access",
             post(workspaces::grant_support).get(workspaces::list_support),

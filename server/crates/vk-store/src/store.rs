@@ -157,6 +157,30 @@ impl Store {
         })
     }
 
+    /// Copy the whole database, consistently, into a new encrypted file at `dest` (same key).
+    /// Readers and the writer keep working; the copy is a single snapshot.
+    /// `dest` must not exist yet, so a backup can never overwrite anything.
+    pub fn backup_to(&self, dest: &Path, key: &DbKey) -> Result<()> {
+        if dest.exists() {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("{} already exists", dest.display()),
+            )));
+        }
+        let opts = StoreOptions::default();
+        let mut dst = open_conn(dest, key, &opts, false)?;
+        self.read(|src| -> Result<()> {
+            let b = rusqlite::backup::Backup::new(src, &mut dst)?;
+            // -1 = all pages in one step, so the copy is one consistent snapshot.
+            b.step(-1)?;
+            Ok(())
+        })?;
+        // A standalone file: no WAL side files to lose when it is copied around.
+        let _: String = dst.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))?;
+        dst.close().map_err(|(_, e)| Error::from(e))?;
+        Ok(())
+    }
+
     pub fn schema_version(&self) -> Result<i64> {
         self.read(|c| {
             Ok(c.query_row(
@@ -166,4 +190,46 @@ impl Store {
             )?)
         })
     }
+}
+
+/// What a check of a database file found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileReport {
+    pub schema_version: i64,
+    pub audit_entries: u64,
+}
+
+/// Open a database file read-only with `key` and check it fully: the key opens it, SQLite's
+/// integrity and foreign-key checks pass, and the audit chain is unbroken. Used on every backup
+/// before it is marked good, and again before a restore.
+pub fn verify_file(path: &Path, key: &DbKey) -> Result<FileReport> {
+    let conn = open_conn(path, key, &StoreOptions::default(), true)?;
+    let res: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+    if res != "ok" {
+        return Err(Error::Integrity(res));
+    }
+    if conn
+        .prepare("PRAGMA foreign_key_check")?
+        .query([])?
+        .next()?
+        .is_some()
+    {
+        return Err(Error::Integrity("foreign key violations found".into()));
+    }
+    let schema_version: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_version",
+        [],
+        |r| r.get(0),
+    )?;
+    if schema_version > crate::migrate::latest_version() {
+        return Err(Error::SchemaTooNew {
+            found: schema_version,
+            known: crate::migrate::latest_version(),
+        });
+    }
+    let audit_entries = crate::audit::verify(&conn)?;
+    Ok(FileReport {
+        schema_version,
+        audit_entries,
+    })
 }

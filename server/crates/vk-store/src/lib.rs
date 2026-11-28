@@ -12,4 +12,4 @@ pub mod migrate;
 pub mod store;
 
 pub use error::{Error, Result};
-pub use store::{DbKey, Store, StoreOptions};
+pub use store::{DbKey, FileReport, Store, StoreOptions, verify_file};

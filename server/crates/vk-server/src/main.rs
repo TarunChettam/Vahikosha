@@ -14,15 +14,21 @@ use vk_server::{Config, api, default_data_dir, open_state};
 
 use vk_server::net::{LAN_PORT, LOCAL_PORT};
 
-fn parse_args() -> (String, Config) {
+fn parse_args() -> (String, Config, Option<PathBuf>) {
     let mut args = std::env::args().skip(1);
     let cmd = args.next().unwrap_or_else(|| "run".into());
     let mut cfg = Config {
         data_dir: default_data_dir(),
         dev: false,
     };
+    let mut from = None;
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--from" => {
+                from = Some(PathBuf::from(
+                    args.next().expect("--from needs a backup folder"),
+                ))
+            }
             "--data-dir" => {
                 cfg.data_dir = PathBuf::from(args.next().expect("--data-dir needs a path"))
             }
@@ -33,7 +39,44 @@ fn parse_args() -> (String, Config) {
             }
         }
     }
-    (cmd, cfg)
+    (cmd, cfg, from)
+}
+
+/// `vk-server restore --from <backup folder> [--data-dir <dir>]`, with the server stopped.
+/// The recovery code is read from the keyboard (or VK_RECOVERY_CODE for scripted tests).
+fn restore_cmd(cfg: Config, from: Option<PathBuf>) -> ! {
+    let Some(folder) = from else {
+        eprintln!("usage: vk-server restore --from <backup folder> [--data-dir <dir>]");
+        std::process::exit(2);
+    };
+    let code = match std::env::var("VK_RECOVERY_CODE") {
+        Ok(c) => c,
+        Err(_) => {
+            eprint!("Type the Owner's recovery code: ");
+            let mut line = String::new();
+            if std::io::stdin().read_line(&mut line).is_err() {
+                std::process::exit(2);
+            }
+            line
+        }
+    };
+    match vk_server::backup::restore(&folder, &cfg.data_dir, code.trim(), cfg.dev) {
+        Ok(r) => {
+            println!(
+                "Restored backup {} ({} audit entries, data format {}).",
+                r.backup_id, r.audit_entries, r.schema_version
+            );
+            if let Some(p) = r.previous_moved_to {
+                println!("The data that was here before was kept in {p}.");
+            }
+            println!("Start the Vahikosha Server service now.");
+            std::process::exit(0);
+        }
+        Err(e) => {
+            eprintln!("Restore did not happen: {e}");
+            std::process::exit(1);
+        }
+    }
 }
 
 async fn serve(
@@ -42,6 +85,7 @@ async fn serve(
 ) -> vk_server::anyhow_like::Result<()> {
     let (state, cert) = open_state(&cfg)?;
     tracing::info!(data_dir = %cfg.data_dir.display(), cert_sha256 = %cert.fingerprint, "Vahikosha Server starting");
+    tokio::spawn(scheduled_backups(state.clone()));
     let app = api::router(state).layer(tower_http::trace::TraceLayer::new_for_http());
 
     let handle = axum_server::Handle::new();
@@ -67,6 +111,45 @@ async fn serve(
     Ok(())
 }
 
+/// Once an hour, make a backup if the newest good one is more than a day old.
+async fn scheduled_backups(state: vk_server::state::AppState) {
+    const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
+    loop {
+        tick.tick().await;
+        let st = state.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let s = &st.0;
+            let due = vk_server::backup::latest_at(&s.data_dir)
+                .is_none_or(|t| vk_store::clock::now_ms() - t > DAY_MS);
+            if !due || !s.keys.has_recovery() {
+                return Ok(None);
+            }
+            let m = vk_server::api::backups::make_backup(s, "scheduled")?;
+            let _ = s.store.write(|tx| {
+                vk_store::audit::append(
+                    tx,
+                    &vk_store::audit::AuditEntry {
+                        action: "backup.created",
+                        entity_type: "backup",
+                        entity_id: Some(&m.id),
+                        detail: serde_json::json!({ "kind": "scheduled" }),
+                        ..Default::default()
+                    },
+                )
+            });
+            Ok::<_, vk_server::backup::BackupError>(Some(m.id))
+        })
+        .await;
+        match res {
+            Ok(Ok(Some(id))) => tracing::info!(%id, "scheduled backup made"),
+            Ok(Ok(None)) => {}
+            Ok(Err(e)) => tracing::error!(error = %e, "scheduled backup failed"),
+            Err(e) => tracing::error!(error = %e, "scheduled backup worker failed"),
+        }
+    }
+}
+
 fn init_logging() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -76,7 +159,7 @@ fn init_logging() {
 }
 
 fn main() {
-    let (cmd, cfg) = parse_args();
+    let (cmd, cfg, from) = parse_args();
     init_logging();
     match cmd.as_str() {
         "run" => {
@@ -89,10 +172,11 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        "restore" => restore_cmd(cfg, from),
         #[cfg(windows)]
         "service" => service::run(),
         other => {
-            eprintln!("unknown command: {other} (use: run)");
+            eprintln!("unknown command: {other} (use: run, restore)");
             std::process::exit(2);
         }
     }
