@@ -28,7 +28,7 @@ export const GROUPS: { label: string; sections: Section[] }[] = [
     sections: [
       { id: "receivables", short: "Receivables", label: "Payments & Receivables", icon: "receivables", module: "receivables", phase: 3, summary: "Who owes what, follow-ups and receipts, read from TallyPrime.", items: ["Outstanding by party and bill", "Receipts and follow-ups", "Promises to pay"] },
       { id: "routes", short: "Routes", label: "Routes & Collections", icon: "route", module: "routes", phase: 5, summary: "Collection routes and visits for your field team, with offline phones.", items: ["Routes and beats", "Visit plans", "Field collections"] },
-      { id: "tally", short: "Tally", label: "Tally Integration", icon: "tally", module: "tally", phase: 2, summary: "Read masters and vouchers from TallyPrime, and send approved entries back.", items: ["Company connection", "Sync status and history", "Posting queue with approval"] },
+      { id: "tally", short: "Tally", label: "Tally Integration", icon: "tally", module: "tally", phase: 2, summary: "A read-only copy of your TallyPrime or Tally.ERP 9 company, kept up to date.", items: ["Company connection", "Sync status and history", "Posting queue with approval"] },
     ],
   },
   {

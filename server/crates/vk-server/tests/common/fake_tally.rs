@@ -171,6 +171,10 @@ pub struct FakeTally {
 
 impl FakeTally {
     pub async fn start(flavor: Flavor) -> FakeTally {
+        Self::start_on(flavor, "127.0.0.1:0").await
+    }
+
+    pub async fn start_on(flavor: Flavor, addr: &str) -> FakeTally {
         let model = Arc::new(Mutex::new(Model {
             flavor,
             company: "Demo Traders".into(),
@@ -186,7 +190,7 @@ impl FakeTally {
         let app = Router::new()
             .route("/", get(ping).post(export))
             .with_state(model.clone());
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let l = tokio::net::TcpListener::bind(addr).await.unwrap();
         let port = l.local_addr().unwrap().port();
         tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
         FakeTally { model, port }

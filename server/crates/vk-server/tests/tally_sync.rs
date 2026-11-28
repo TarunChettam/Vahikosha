@@ -275,3 +275,21 @@ async fn a_second_sync_while_one_runs_is_refused_and_viewing_needs_permission() 
     let (st, _) = h.call(Method::GET, &format!("/w/{ws}/tally/ledgers"), None, None).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn debtor_totals_include_sub_groups_at_any_depth() {
+    let (h, ws, token, t) = ready(Flavor::Prime).await;
+    t.with(|m| {
+        m.add_master("GROUP", "Bengaluru Debtors", "Sundry Debtors");
+        m.add_master("GROUP", "Jayanagar", "Bengaluru Debtors");
+        m.add_master("LEDGER", "Sri Ram Traders", "Jayanagar").closing = "-1000.50".into();
+        m.add_master("GROUP", "Not Debtors", "&#4; Primary");
+        m.add_master("LEDGER", "Elsewhere", "Not Debtors").closing = "-999.00".into();
+    });
+    connect(&h, &ws, &token, &t).await;
+    let run = sync(&h, &ws, &token, false).await;
+    assert_eq!(run["status"], "ok", "{run}");
+    let (_, s) = h.get(&format!("/w/{ws}/tally/summary"), &token).await;
+    // 59,000 + 11,800 directly under Sundry Debtors, plus 1,000.50 two groups down.
+    assert_eq!(s["debtors_closing_paise"], -7_080_000 - 100_050);
+}

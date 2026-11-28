@@ -464,6 +464,20 @@ pub async fn list_outstanding(State(state): State<AppState>, ctx: WsCtx, Query(p
         .await
 }
 
+/// Closing balance of every ledger under a primary group, through sub-groups at any depth.
+/// The group is found by Tally's reserved name, so it still matches if the user renamed it.
+fn under_group(reserved: &str) -> String {
+    format!(
+        "WITH RECURSIVE g(name) AS (
+            SELECT name FROM tally_group WHERE workspace_id = ?1 AND deleted_in_tally = 0
+              AND IFNULL(NULLIF(reserved_name, ''), name) = '{reserved}'
+            UNION SELECT t.name FROM tally_group t JOIN g ON t.parent = g.name
+             WHERE t.workspace_id = ?1 AND t.deleted_in_tally = 0)
+         SELECT IFNULL(SUM(closing_paise), 0) FROM tally_ledger
+          WHERE workspace_id = ?1 AND deleted_in_tally = 0 AND parent IN (SELECT name FROM g)"
+    )
+}
+
 /// Totals to compare with Tally's own reports (Trial Balance, Stock Summary, Bills Receivable).
 pub async fn summary(State(state): State<AppState>, ctx: WsCtx) -> ApiResult<Json<Value>> {
     ctx.require("tally", "view")?;
@@ -479,8 +493,8 @@ pub async fn summary(State(state): State<AppState>, ctx: WsCtx) -> ApiResult<Jso
                     "vouchers": count("SELECT COUNT(*) FROM tally_voucher WHERE workspace_id = ?1 AND deleted_in_tally = 0")?,
                     "voucher_lines": count("SELECT COUNT(*) FROM tally_voucher_ledger l JOIN tally_voucher v ON v.workspace_id = l.workspace_id AND v.guid = l.voucher_guid WHERE l.workspace_id = ?1 AND v.deleted_in_tally = 0")?,
                     "deleted_in_tally": count("SELECT COUNT(*) FROM tally_voucher WHERE workspace_id = ?1 AND deleted_in_tally = 1")?,
-                    "debtors_closing_paise": count("SELECT IFNULL(SUM(closing_paise), 0) FROM tally_ledger WHERE workspace_id = ?1 AND deleted_in_tally = 0 AND parent = 'Sundry Debtors'")?,
-                    "creditors_closing_paise": count("SELECT IFNULL(SUM(closing_paise), 0) FROM tally_ledger WHERE workspace_id = ?1 AND deleted_in_tally = 0 AND parent = 'Sundry Creditors'")?,
+                    "debtors_closing_paise": count(&under_group("Sundry Debtors"))?,
+                    "creditors_closing_paise": count(&under_group("Sundry Creditors"))?,
                     "stock_value_paise": count("SELECT IFNULL(SUM(closing_paise), 0) FROM tally_stock_item WHERE workspace_id = ?1 AND deleted_in_tally = 0")?,
                 });
                 with_freshness(c, &ws, body)

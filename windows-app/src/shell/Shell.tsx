@@ -9,6 +9,7 @@ import { Business } from "./pages/Business";
 import { Account } from "./pages/Account";
 import { DataManagement } from "./pages/DataManagement";
 import { ComingSoon } from "./pages/ComingSoon";
+import { Tally, TallyChip } from "./pages/Tally";
 
 const WS_KEY = "vk-last-workspace";
 
@@ -156,7 +157,7 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
                     <button key={s.id} type="button" className="nav-item" aria-current={s.id === current ? "page" : undefined} onClick={() => setSection(s.id)}>
                       <Icon name={s.icon} />
                       <span title={s.label}>{s.short}</span>
-                      {s.phase > 1 ? <span className="nav-soon" aria-label={`coming in phase ${s.phase}`}>Soon</span> : null}
+                      {s.phase > 2 ? <span className="nav-soon" aria-label={`coming in phase ${s.phase}`}>Soon</span> : null}
                     </button>
                   ))}
                 </div>
@@ -183,9 +184,7 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
             <Icon name={online ? "status-success" : "offline"} size={16} />
             {online ? "Server connected" : "Server not reachable"}
           </span>
-          <span className="chip chip-off" title="TallyPrime connection arrives in Phase 2">
-            <Icon name="tally" size={16} /> Tally not connected
-          </span>
+          {session.can("tally", "view") ? <TallyChip onOpen={() => setSection("tally")} /> : null}
           <button type="button" className="icon-btn" aria-label="Notifications" disabled>
             <Icon name="notifications" />
           </button>
@@ -226,6 +225,8 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
             <Account onForget={onForget} />
           ) : current === "data" ? (
             <DataManagement />
+          ) : current === "tally" ? (
+            <Tally />
           ) : (
             <ComingSoon section={sec} />
           )}
