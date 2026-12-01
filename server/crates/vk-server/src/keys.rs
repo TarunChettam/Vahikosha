@@ -5,6 +5,9 @@
 //!   useless if copied to another PC or read by another account.
 //! * At setup the key is also wrapped with the Owner's recovery code (Argon2id + AES-256-GCM).
 //!   That wrapped copy travels with backups and is the only way to open the data on a new PC.
+//! * On the online server (Linux) the key comes from a systemd credential (`vk-db-key`, which
+//!   systemd can keep encrypted on disk with the machine's TPM or host key), or from a file named
+//!   by VK_DB_KEY_FILE that only the service account may read. It is never written next to the data.
 //! * On other systems (developer machines, CI) the key is kept unprotected and the server
 //!   refuses to start unless explicitly told it is a development install.
 
@@ -63,6 +66,9 @@ impl KeyStore {
 
     /// Load the database key, creating it on first start.
     pub fn load_or_create(&self) -> Result<DbKey, KeyError> {
+        if let Some(k) = external_key()? {
+            return Ok(k);
+        }
         fs::create_dir_all(&self.dir)?;
         let path = self.dir.join(DB_KEY_FILE);
         if path.exists() {
@@ -80,6 +86,11 @@ impl KeyStore {
 
     /// Put a key recovered with the recovery code back into OS protection (restore on a new PC).
     pub fn install(&self, key: &DbKey) -> Result<(), KeyError> {
+        if external_key_path().is_some() {
+            return Err(KeyError::Format(
+                "this server takes its key from a systemd credential or VK_DB_KEY_FILE; restore with --out FILE and put that key there instead".into(),
+            ));
+        }
         fs::create_dir_all(&self.dir)?;
         let blob = platform::protect(key.as_bytes(), self.allow_insecure)?;
         fs::write(self.dir.join(DB_KEY_FILE), blob)?;
@@ -104,6 +115,63 @@ impl KeyStore {
             .map_err(|e| KeyError::Format(e.to_string()))?;
         unwrap_with_code(&wrapped, code)
     }
+}
+
+/// Where the online server's key comes from, if it is supplied from outside the data folder.
+pub fn external_key_path() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("CREDENTIALS_DIRECTORY") {
+        let p = PathBuf::from(dir).join("vk-db-key");
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    std::env::var_os("VK_DB_KEY_FILE").map(PathBuf::from)
+}
+
+/// Read a key supplied from outside: 64 hex characters. A plain key file must not be readable
+/// by other accounts.
+fn external_key() -> Result<Option<DbKey>, KeyError> {
+    let Some(path) = external_key_path() else {
+        return Ok(None);
+    };
+    #[cfg(unix)]
+    if std::env::var_os("CREDENTIALS_DIRECTORY").is_none() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&path)?.permissions().mode();
+        if mode & 0o077 != 0 {
+            return Err(KeyError::Format(format!(
+                "{} can be read by other accounts; run: chmod 600 {}",
+                path.display(),
+                path.display()
+            )));
+        }
+    }
+    let text = fs::read_to_string(&path)?;
+    let raw = hex::decode(text.trim()).map_err(|_| KeyError::Unprotect)?;
+    let bytes: [u8; 32] = raw.try_into().map_err(|_| KeyError::Unprotect)?;
+    Ok(Some(DbKey::from_bytes(bytes)))
+}
+
+/// Write a key file that only this account can read (created that way, never loosened later).
+/// Refuses to replace a file that is already there.
+pub fn write_key_file(path: &Path, key_hex: &str) -> std::io::Result<()> {
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    let mut f = o.open(path)?;
+    std::io::Write::write_all(&mut f, key_hex.as_bytes())?;
+    f.sync_all()
+}
+
+/// A new database key as 64 hex characters, for `vahikosha-server make-key`.
+pub fn new_key_hex() -> String {
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
 }
 
 /// A sub-key for a specific purpose (for example encrypting TOTP secrets), derived from the database key.

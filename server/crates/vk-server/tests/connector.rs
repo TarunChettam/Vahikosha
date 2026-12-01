@@ -214,6 +214,13 @@ async fn update_offers_reach_older_connectors_only() {
     let mut newer = hello();
     newer.version = "0.2.0".into();
     assert!(pc.hello(&newer).await.unwrap().update.is_none());
+    // The Owner's Tally page offers the same release as the download for a new Tally PC.
+    let (st, d) = h
+        .get(&format!("/w/{ws}/tally/connector/download"), &token)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{d}");
+    assert_eq!(d["download"]["url"], "https://example.in/c.exe");
+    assert!(d["download"].get("signature").is_none());
 }
 
 #[tokio::test]

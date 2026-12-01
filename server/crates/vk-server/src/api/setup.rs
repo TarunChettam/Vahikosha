@@ -1,4 +1,6 @@
-//! First-run setup. Works once, and only from the office PC itself (loopback).
+//! First-run setup. Works once. On the online server it needs the one-time setup code that the
+//! server prints in its log at first start (or `vahikosha-server setup-code`), so nobody else
+//! can claim a fresh server; on an office install it works only from the PC itself (loopback).
 //! Creates the organisation, the first business, the Owner, the Owner's device on this PC,
 //! and the recovery code that the Owner prints and keeps.
 
@@ -36,6 +38,48 @@ pub struct SetupRequest {
     pub device: DeviceInfo,
     /// Signature over "vahikosha-pair-v1:SETUP:<public_key>" proving the device holds its private key.
     pub signature: String,
+    /// The one-time setup code (online server only).
+    pub setup_code: Option<String>,
+}
+
+const SETUP_CODE_FILE: &str = "setup-code.sha256";
+
+/// Make a new one-time setup code and keep only its hash. Returns the code to show the operator.
+pub fn new_setup_code(data_dir: &std::path::Path) -> std::io::Result<String> {
+    let code = super::devices::new_pairing_code();
+    std::fs::write(
+        data_dir.join(SETUP_CODE_FILE),
+        super::devices::code_hash(&code),
+    )?;
+    Ok(code)
+}
+
+pub fn setup_code_pending(data_dir: &std::path::Path) -> bool {
+    data_dir.join(SETUP_CODE_FILE).exists()
+}
+
+fn check_setup_code(data_dir: &std::path::Path, given: Option<&str>) -> ApiResult<()> {
+    let want = std::fs::read_to_string(data_dir.join(SETUP_CODE_FILE)).map_err(|_| {
+        ApiError::Denied(
+            "setup_code_missing",
+            "make a setup code on the server first: vahikosha-server setup-code".into(),
+        )
+    })?;
+    let got = super::devices::code_hash(given.unwrap_or(""));
+    let same = want.trim().len() == got.len()
+        && want
+            .trim()
+            .bytes()
+            .zip(got.bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0;
+    if !same {
+        return Err(ApiError::Denied(
+            "invalid_setup_code",
+            "the setup code is wrong; it is in the server's log, or make a new one with: vahikosha-server setup-code".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -67,7 +111,9 @@ pub async fn setup(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(req): Json<SetupRequest>,
 ) -> ApiResult<Json<SetupResponse>> {
-    if !addr.ip().is_loopback() {
+    if state.0.online.load(std::sync::atomic::Ordering::Relaxed) {
+        check_setup_code(&state.0.data_dir, req.setup_code.as_deref())?;
+    } else if !addr.ip().is_loopback() {
         return Err(ApiError::Denied(
             "setup_local_only",
             "first-run setup can only be done on the office PC itself".into(),
@@ -150,7 +196,7 @@ pub async fn setup(
                 tx.execute(
                     "INSERT INTO device_attachment (id, device_id, workspace_id, user_id, status, requested_at,
                                                     decided_at, decided_by, decision_note, activated_at)
-                     VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?5, ?4, 'Owner device on the office PC, attached at setup', ?5)",
+                     VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?5, ?4, 'Owner device, attached at setup', ?5)",
                     params![att_id, device_id, ws_id, user_id, now],
                 )?;
                 device_event(tx, &device_id, Some(&ws_id), "attached_at_setup", Some(&user_id), json!({ "attachment_id": att_id }))?;
@@ -169,6 +215,7 @@ pub async fn setup(
                 // Wrap the database key with a fresh recovery code before committing.
                 let recovery_code =
                     s.keys.create_recovery(&s.db_key).map_err(|e| ApiError::Internal(e.to_string()))?;
+                let _ = std::fs::remove_file(s.data_dir.join(SETUP_CODE_FILE));
                 Ok(Json(SetupResponse { recovery_code, organisation_id: org_id, workspace_id: ws_id, user_id, device_id }))
             })
         })

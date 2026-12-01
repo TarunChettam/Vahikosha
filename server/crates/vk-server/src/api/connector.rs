@@ -376,6 +376,15 @@ pub async fn get_connector(State(state): State<AppState>, ctx: WsCtx) -> ApiResu
         .await
 }
 
+/// Where to download the connector for the Tally PC: the release the operator published.
+pub async fn get_download(State(state): State<AppState>, ctx: WsCtx) -> ApiResult<Json<Value>> {
+    ctx.require("tally", "manage")?;
+    let offer = update_offer(&state.0.data_dir, "0.0.0");
+    Ok(Json(json!({
+        "download": offer.map(|o| json!({ "version": o.version, "url": o.url, "sha256": o.sha256 })),
+    })))
+}
+
 pub async fn create_link_code(State(state): State<AppState>, ctx: WsCtx) -> ApiResult<Json<Value>> {
     ctx.require("tally", "manage")?;
     state

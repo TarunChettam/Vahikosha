@@ -38,6 +38,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "tally_push",
         sql: include_str!("../migrations/0004_tally_push.sql"),
     },
+    Migration {
+        version: 5,
+        name: "browser_devices",
+        sql: include_str!("../migrations/0005_browser_devices.sql"),
+    },
 ];
 
 pub fn latest_version() -> i64 {

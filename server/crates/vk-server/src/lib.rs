@@ -10,6 +10,7 @@ pub mod perms;
 pub mod state;
 pub mod tally;
 pub mod tls;
+pub mod web;
 pub mod ws;
 
 use std::path::{Path, PathBuf};

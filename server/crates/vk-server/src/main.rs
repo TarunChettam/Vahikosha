@@ -1,8 +1,14 @@
 //! vahikosha-server
 //!
-//!   vahikosha-server run [--data-dir DIR] [--dev]   run in the foreground (console)
+//!   vahikosha-server online --data-dir DIR --web DIR [--listen 127.0.0.1:8480] [--dev]
+//!       the online server: API and web app over plain HTTP on this machine only, behind the
+//!       web proxy (Caddy) that holds the HTTPS certificate for app.vahikosha.in
+//!   vahikosha-server setup-code [--data-dir DIR]    a new one-time code for first-run setup
+//!   vahikosha-server make-key --out FILE            a new database key (for a systemd credential)
+//!   vahikosha-server run [--data-dir DIR] [--dev]   office install: run in the foreground (console)
 //!   vahikosha-server service                        entry point used by the Windows Service Manager
 //!
+//! Office install
 //! Listens on two ports:
 //!   127.0.0.1:8470  plain HTTP, only reachable from this PC (the Windows app on the office PC, first-run setup)
 //!   0.0.0.0:8471    HTTPS with the pinned server certificate, for other office PCs and phones
@@ -14,7 +20,14 @@ use vk_server::{Config, api, default_data_dir, open_state};
 
 use vk_server::net::{LAN_PORT, LOCAL_PORT};
 
-fn parse_args() -> (String, Config, Option<PathBuf>) {
+struct Extra {
+    from: Option<PathBuf>,
+    web: Option<PathBuf>,
+    listen: String,
+    out: Option<PathBuf>,
+}
+
+fn parse_args() -> (String, Config, Extra) {
     let mut args = std::env::args().skip(1);
     let cmd = args.next().unwrap_or_else(|| "run".into());
     let mut cfg = Config {
@@ -22,8 +35,17 @@ fn parse_args() -> (String, Config, Option<PathBuf>) {
         dev: false,
     };
     let mut from = None;
+    let mut x = Extra {
+        from: None,
+        web: None,
+        listen: "127.0.0.1:8480".into(),
+        out: None,
+    };
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--web" => x.web = Some(PathBuf::from(args.next().expect("--web needs a folder"))),
+            "--listen" => x.listen = args.next().expect("--listen needs an address"),
+            "--out" => x.out = Some(PathBuf::from(args.next().expect("--out needs a file"))),
             "--from" => {
                 from = Some(PathBuf::from(
                     args.next().expect("--from needs a backup folder"),
@@ -39,16 +61,87 @@ fn parse_args() -> (String, Config, Option<PathBuf>) {
             }
         }
     }
-    (cmd, cfg, from)
+    x.from = from;
+    (cmd, cfg, x)
 }
 
-/// `vk-server restore --from <backup folder> [--data-dir <dir>]`, with the server stopped.
+/// The online server: plain HTTP on this machine only; the web proxy in front holds HTTPS.
+async fn serve_online(
+    cfg: Config,
+    web: Option<PathBuf>,
+    listen: String,
+) -> vk_server::anyhow_like::Result<()> {
+    let (state, _cert) = open_state(&cfg)?;
+    state
+        .0
+        .online
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let setup_done = {
+        let s = state.clone();
+        s.db(|i| {
+            Ok(i.store.read(|c| {
+                c.query_row("SELECT count(*) FROM organisation", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+            })? > 0)
+        })
+        .await?
+    };
+    if !setup_done && !vk_server::api::setup::setup_code_pending(&cfg.data_dir) {
+        let code = vk_server::api::setup::new_setup_code(&cfg.data_dir)?;
+        tracing::warn!(
+            "first-run setup code: {code}  (type it on the setup screen; it works once)"
+        );
+    }
+    tokio::spawn(scheduled_backups(state.clone()));
+    let api = api::router(state);
+    let app = match &web {
+        Some(dir) => vk_server::web::with_web(api, dir),
+        None => vk_server::web::api_only(api),
+    }
+    .layer(tower_http::trace::TraceLayer::new_for_http());
+    let addr: SocketAddr = listen.parse()?;
+    if !addr.ip().is_loopback() && !cfg.dev {
+        return Err("listen on 127.0.0.1 only; the web proxy (Caddy) faces the internet".into());
+    }
+    tracing::info!(%addr, web = ?web, data_dir = %cfg.data_dir.display(), "Vahikosha online server starting");
+    let l = tokio::net::TcpListener::bind(addr).await?;
+    axum::serve(l, app.into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(async {
+            let mut term =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .expect("signal handler");
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {},
+                _ = term.recv() => {},
+            }
+        })
+        .await?;
+    Ok(())
+}
+
+/// `vahikosha-server restore --from <backup folder> [--data-dir <dir>] [--out <key file>]`, with the server stopped.
 /// The recovery code is read from the keyboard (or VK_RECOVERY_CODE for scripted tests).
-fn restore_cmd(cfg: Config, from: Option<PathBuf>) -> ! {
+fn restore_cmd(cfg: Config, from: Option<PathBuf>, out: Option<PathBuf>) -> ! {
     let Some(folder) = from else {
-        eprintln!("usage: vk-server restore --from <backup folder> [--data-dir <dir>]");
+        eprintln!(
+            "usage: vahikosha-server restore --from <backup folder> [--data-dir <dir>] [--out <key file>]"
+        );
         std::process::exit(2);
     };
+    if vk_server::keys::external_key_path().is_some() && out.is_none() {
+        eprintln!(
+            "This server takes its database key from outside (systemd credential or VK_DB_KEY_FILE)."
+        );
+        eprintln!(
+            "Run restore with --out FILE; it writes the restored key there for you to install."
+        );
+        std::process::exit(2);
+    }
+    if let Some(o) = out.as_ref().filter(|o| o.exists()) {
+        eprintln!("{} already exists; not replacing it", o.display());
+        std::process::exit(1);
+    }
     let code = match std::env::var("VK_RECOVERY_CODE") {
         Ok(c) => c,
         Err(_) => {
@@ -60,7 +153,7 @@ fn restore_cmd(cfg: Config, from: Option<PathBuf>) -> ! {
             line
         }
     };
-    match vk_server::backup::restore(&folder, &cfg.data_dir, code.trim(), cfg.dev) {
+    match vk_server::backup::restore(&folder, &cfg.data_dir, code.trim(), cfg.dev, out.as_deref()) {
         Ok(r) => {
             println!(
                 "Restored backup {} ({} audit entries, data format {}).",
@@ -159,9 +252,43 @@ fn init_logging() {
 }
 
 fn main() {
-    let (cmd, cfg, from) = parse_args();
+    let (cmd, cfg, x) = parse_args();
     init_logging();
     match cmd.as_str() {
+        #[cfg(unix)]
+        "online" => {
+            let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+            if let Err(e) = rt.block_on(serve_online(cfg, x.web, x.listen)) {
+                eprintln!("Vahikosha online server could not start: {e}");
+                std::process::exit(1);
+            }
+        }
+        "setup-code" => {
+            std::fs::create_dir_all(&cfg.data_dir).expect("data folder");
+            match vk_server::api::setup::new_setup_code(&cfg.data_dir) {
+                Ok(code) => println!(
+                    "Setup code: {code}\nType it on the first-run setup screen. It works once."
+                ),
+                Err(e) => {
+                    eprintln!("could not make a setup code: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        "make-key" => {
+            let Some(out) = x.out else {
+                eprintln!("usage: vahikosha-server make-key --out FILE");
+                std::process::exit(2);
+            };
+            if let Err(e) = vk_server::keys::write_key_file(&out, &vk_server::keys::new_key_hex()) {
+                eprintln!("could not write {}: {e}", out.display());
+                std::process::exit(1);
+            }
+            println!(
+                "Database key written to {}. Keep a copy somewhere safe and offline.",
+                out.display()
+            );
+        }
         "run" => {
             let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
             let result = rt.block_on(serve(cfg, async {
@@ -172,11 +299,11 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        "restore" => restore_cmd(cfg, from),
+        "restore" => restore_cmd(cfg, x.from, x.out),
         #[cfg(windows)]
         "service" => service::run(),
         other => {
-            eprintln!("unknown command: {other} (use: run, restore)");
+            eprintln!("unknown command: {other} (use: online, setup-code, make-key, run, restore)");
             std::process::exit(2);
         }
     }

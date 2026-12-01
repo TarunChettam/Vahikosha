@@ -339,7 +339,14 @@ pub fn restore(
     data_dir: &Path,
     recovery_code: &str,
     allow_insecure_key: bool,
+    key_out: Option<&Path>,
 ) -> Result<RestoreReport, BackupError> {
+    if let Some(out) = key_out.filter(|o| o.exists()) {
+        return Err(BackupError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("{} already exists; not replacing it", out.display()),
+        )));
+    }
     let m = check_files(folder)?;
     let key =
         KeyStore::open_recovery(&folder.join(RECOVERY_FILE), recovery_code).map_err(
@@ -378,7 +385,12 @@ pub fn restore(
     fs::rename(&tmp, crate::db_path(data_dir))?;
 
     let keys = KeyStore::new(data_dir, allow_insecure_key);
-    keys.install(&key)?;
+    match key_out {
+        // Online server: the key lives in a systemd credential, written by the operator.
+        Some(out) => crate::keys::write_key_file(out, &hex::encode(key.as_bytes()))?,
+        None => keys.install(&key)?,
+    }
+    fs::create_dir_all(keys.recovery_file().parent().unwrap_or(data_dir))?;
     fs::copy(folder.join(RECOVERY_FILE), keys.recovery_file())?;
     if folder.join("tls").is_dir() {
         let tls = data_dir.join("tls");

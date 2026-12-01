@@ -8,9 +8,6 @@
 /target
 dist/
 node_modules/
-windows-app/dist/
-windows-app/node_modules/
-windows-app/src-tauri/gen/
 # Generated design tokens are committed so a fresh clone builds without Node.
 !design-tokens/dist/
 # Android / Gradle

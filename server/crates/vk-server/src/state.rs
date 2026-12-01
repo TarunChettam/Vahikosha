@@ -22,6 +22,8 @@ pub struct Inner {
     pub cert_fingerprint: Option<String>,
     /// Per business: wakes its Tally connector's waiting call (Sync now, settings changed).
     pub tally_wake: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+    /// Running as the online server (behind the web proxy): setup needs the one-time setup code.
+    pub online: std::sync::atomic::AtomicBool,
 }
 
 impl AppState {
@@ -42,6 +44,7 @@ impl AppState {
             challenges: Mutex::new(HashMap::new()),
             cert_fingerprint,
             tally_wake: Mutex::new(HashMap::new()),
+            online: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 

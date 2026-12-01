@@ -6,7 +6,7 @@ pub mod connector;
 mod devices;
 mod members;
 pub mod push;
-mod setup;
+pub mod setup;
 pub mod tally;
 mod workspaces;
 
@@ -87,6 +87,7 @@ pub fn router(state: AppState) -> Router {
             get(connector::get_connector).delete(connector::unlink_connector),
         )
         .route("/tally/connector/code", post(connector::create_link_code))
+        .route("/tally/connector/download", get(connector::get_download))
         .route(
             "/tally/pushes",
             get(push::list_pushes).post(push::create_push),
@@ -137,10 +138,13 @@ struct Health {
     setup_complete: bool,
     server_id: Option<String>,
     cert_fingerprint: Option<String>,
+    /// The online server (first-run setup asks for the one-time setup code).
+    online: bool,
 }
 
 async fn health(State(state): State<AppState>) -> ApiResult<Json<Health>> {
     let fp = state.0.cert_fingerprint.clone();
+    let online = state.0.online.load(std::sync::atomic::Ordering::Relaxed);
     state
         .db(move |s| {
             let schema = s.store.schema_version()?;
@@ -154,7 +158,8 @@ async fn health(State(state): State<AppState>) -> ApiResult<Json<Health>> {
                 schema_version: schema,
                 setup_complete: server_id.is_some(),
                 server_id,
-                cert_fingerprint: fp,
+                cert_fingerprint: if online { None } else { fp },
+                online,
             }))
         })
         .await
@@ -179,9 +184,9 @@ impl DeviceInfo {
                 "device name is required (up to 100 characters)".into(),
             ));
         }
-        if !matches!(self.platform.as_str(), "windows" | "android") {
+        if !matches!(self.platform.as_str(), "windows" | "android" | "browser") {
             return Err(ApiError::BadRequest(
-                "platform must be windows or android".into(),
+                "platform must be windows, android or browser".into(),
             ));
         }
         Ok(())
