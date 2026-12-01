@@ -1,0 +1,36 @@
+# Builds the Tally connector for Windows. Run it by hand (Actions > Build Tally connector > Run).
+# The release public key comes from the repository variable VK_RELEASE_PUBKEY, so connectors
+# built here accept only updates signed with the matching private key, which stays offline.
+name: Build Tally connector
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the release key is set
+        shell: bash
+        env:
+          VK_RELEASE_PUBKEY: ${{ vars.VK_RELEASE_PUBKEY }}
+        run: |
+          if [ -z "$VK_RELEASE_PUBKEY" ]; then
+            echo "Set the repository variable VK_RELEASE_PUBKEY first (vahikosha-connector make-release-key prints it)."
+            exit 1
+          fi
+      - name: Test
+        run: cargo test -p vk-connector -p vk-tally --release
+      - name: Build
+        env:
+          VK_RELEASE_PUBKEY: ${{ vars.VK_RELEASE_PUBKEY }}
+        run: cargo build --release -p vk-connector --bin vahikosha-connector
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vahikosha-connector
+          path: target/release/vahikosha-connector.exe
+          if-no-files-found: error

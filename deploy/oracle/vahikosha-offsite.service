@@ -1,0 +1,18 @@
+# Copies the server's daily encrypted backups to Oracle Object Storage (a separate place from
+# the server's disk). Backups stay encrypted; they open only with the Owner's recovery code.
+[Unit]
+Description=Copy Vahikosha backups to Object Storage
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=vahikosha
+Group=vahikosha
+EnvironmentFile=/etc/vahikosha/offsite.env
+ExecStart=/opt/vahikosha/offsite.sh
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadOnlyPaths=/var/lib/vahikosha

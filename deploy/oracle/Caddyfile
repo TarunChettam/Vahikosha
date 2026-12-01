@@ -1,0 +1,34 @@
+# Caddy faces the internet for app.vahikosha.in: it gets and renews the HTTPS certificate
+# (Let's Encrypt) and passes requests to the Vahikosha server on this machine only.
+{
+	email {$VK_ADMIN_EMAIL}
+}
+
+{$VK_DOMAIN} {
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		-Server
+	}
+	# Connector uploads (a month of vouchers) can be several megabytes; the server checks its own limits.
+	request_body {
+		max_size 50MB
+	}
+	reverse_proxy 127.0.0.1:8480 {
+		# The connector's wait call is held open for up to 25 seconds.
+		transport http {
+			read_timeout 60s
+		}
+	}
+	log {
+		output file /var/log/caddy/vahikosha.log {
+			roll_size 20MiB
+			roll_keep 10
+		}
+	}
+}
+
+# Bare domain: send people to the app.
+{$VK_ROOT_DOMAIN} {
+	redir https://{$VK_DOMAIN}{uri} permanent
+}

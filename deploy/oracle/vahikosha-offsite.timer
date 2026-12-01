@@ -1,0 +1,11 @@
+[Unit]
+Description=Copy Vahikosha backups to Object Storage every night
+
+[Timer]
+# India time 03:30 (the server makes its own backup earlier in the night).
+OnCalendar=*-*-* 22:00:00 UTC
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
