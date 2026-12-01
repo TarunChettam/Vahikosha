@@ -20,7 +20,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.2"
 thiserror = "2.0.21"
-time = "0.3.55"
+time = { version = "0.3.55", features = ["macros", "parsing", "formatting"] }
 tokio = { version = "1.54.1", features = ["full"] }
 totp-rs = { version = "5", features = ["otpauth", "gen_secret"] }
 tower-http = { version = "0.7.1", features = ["trace", "limit"] }
@@ -28,8 +28,10 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 uuid = { version = "1.29.3", features = ["v7"] }
 vk-store = { version = "0.1.0", path = "../vk-store" }
+vk-tally = { path = "../vk-tally" }
 
 [dev-dependencies]
+vk-connector = { path = "../vk-connector" }
 http-body-util = "0.1.5"
 serde_json = "1.0.154"
 tempfile = "3.27.0"

@@ -1,0 +1,133 @@
+//! What Vahikosha reads from Tally. Money in paise (Tally signs: negative = debit),
+//! quantities in thousandths, dates as "YYYY-MM-DD".
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Company {
+    pub name: String,
+    pub guid: String,
+    /// First day of the financial year the company was created with.
+    pub starting_from: Option<String>,
+    /// First day with entries.
+    pub books_from: Option<String>,
+    /// Highest alter ID of any master. Rises on every master change.
+    pub alter_master_id: i64,
+    /// Highest alter ID of any voucher. Rises on every voucher change.
+    pub alter_voucher_id: i64,
+    pub last_voucher_date: Option<String>,
+}
+
+/// Fields every master has.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct MasterHead {
+    pub guid: String,
+    pub name: String,
+    pub parent: Option<String>,
+    pub master_id: i64,
+    pub alter_id: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Group {
+    pub head: MasterHead,
+    /// Tally's own reserved name for the 28 built-in groups ("Sundry Debtors"...).
+    pub reserved_name: Option<String>,
+    pub is_revenue: bool,
+    pub is_deemed_positive: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct BillRef {
+    pub name: String,
+    /// "New Ref", "Agst Ref", "Advance" or "On Account".
+    pub kind: String,
+    pub amount: i64,
+    pub credit_period: Option<String>,
+    /// Bill date, for opening bills in the ledger master.
+    pub date: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Ledger {
+    pub head: MasterHead,
+    pub gstin: Option<String>,
+    pub state: Option<String>,
+    pub address: Option<String>,
+    pub pincode: Option<String>,
+    pub phone: Option<String>,
+    pub mobile: Option<String>,
+    pub email: Option<String>,
+    pub opening: i64,
+    pub closing: i64,
+    pub is_billwise: bool,
+    pub credit_period: Option<String>,
+    pub opening_bills: Vec<BillRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Unit {
+    pub head: MasterHead,
+    pub is_simple: bool,
+    pub decimal_places: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct StockItem {
+    pub head: MasterHead,
+    pub unit: Option<String>,
+    pub hsn: Option<String>,
+    /// Integrated GST rate in basis points (18% = 1800).
+    pub gst_rate_bp: Option<i32>,
+    pub opening_qty: i64,
+    pub opening_value: i64,
+    pub closing_qty: i64,
+    pub closing_value: i64,
+}
+
+/// Groups of stock items, godowns and voucher types are plain named masters with a parent.
+pub type StockGroup = MasterHead;
+pub type Godown = MasterHead;
+pub type VoucherType = MasterHead;
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct LedgerLine {
+    pub ledger: String,
+    pub amount: i64,
+    pub bills: Vec<BillRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ItemLine {
+    pub item: String,
+    pub qty: i64,
+    pub unit: String,
+    pub rate: Option<i64>,
+    pub amount: i64,
+    pub discount_bp: Option<i32>,
+    pub godown: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Voucher {
+    pub guid: String,
+    pub master_id: i64,
+    pub alter_id: i64,
+    pub date: String,
+    pub voucher_type: String,
+    pub number: Option<String>,
+    pub party: Option<String>,
+    pub narration: Option<String>,
+    pub reference: Option<String>,
+    pub is_cancelled: bool,
+    pub is_optional: bool,
+    pub ledger_lines: Vec<LedgerLine>,
+    pub item_lines: Vec<ItemLine>,
+}
+
+/// Only the identity of a voucher: used by the nightly check to find deleted vouchers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoucherId {
+    pub guid: String,
+    pub alter_id: i64,
+}

@@ -27,7 +27,7 @@ use crate::ws::WsCtx;
 pub const PAIRING_CODE_MS: i64 = 10 * 60_000;
 const CODE_ALPHABET: &[u8] = b"23456789ABCDEFGHJKMNPQRSTVWXYZ";
 
-fn new_pairing_code() -> String {
+pub(crate) fn new_pairing_code() -> String {
     let mut rng = rand::rngs::OsRng;
     let s: String = (0..10)
         .map(|_| CODE_ALPHABET[rng.gen_range(0..CODE_ALPHABET.len())] as char)
@@ -35,7 +35,7 @@ fn new_pairing_code() -> String {
     format!("{}-{}", &s[..5], &s[5..])
 }
 
-fn code_hash(code: &str) -> String {
+pub(crate) fn code_hash(code: &str) -> String {
     let norm: String = code
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())

@@ -20,6 +20,8 @@ pub struct Inner {
     pub challenges: Mutex<HashMap<String, i64>>,
     /// TLS certificate fingerprint (SHA-256 hex) that devices pin when pairing.
     pub cert_fingerprint: Option<String>,
+    /// Per business: wakes its Tally connector's waiting call (Sync now, settings changed).
+    pub tally_wake: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
 }
 
 impl AppState {
@@ -39,6 +41,7 @@ impl AppState {
             data_dir,
             challenges: Mutex::new(HashMap::new()),
             cert_fingerprint,
+            tally_wake: Mutex::new(HashMap::new()),
         }))
     }
 

@@ -170,6 +170,28 @@ pub fn create(
                 }
             }
         }
+        // Photos and files from phones (already encrypted), finished ones only.
+        let files_src = data_dir.join("files");
+        if files_src.is_dir() {
+            for ws in fs::read_dir(&files_src)? {
+                let ws = ws?;
+                if !ws.file_type()?.is_dir() {
+                    continue;
+                }
+                let ws_name = ws.file_name().to_string_lossy().to_string();
+                for f in fs::read_dir(ws.path())? {
+                    let f = f?;
+                    let name = f.file_name().to_string_lossy().to_string();
+                    if !f.file_type()?.is_file() || name.contains('.') {
+                        continue;
+                    }
+                    let rel = format!("files/{ws_name}/{name}");
+                    fs::create_dir_all(partial.join("files").join(&ws_name))?;
+                    fs::copy(f.path(), partial.join(&rel))?;
+                    files.push(entry(&partial, &rel)?);
+                }
+            }
+        }
         let manifest = Manifest {
             format: FORMAT,
             id: id.clone(),
@@ -332,7 +354,7 @@ pub fn restore(
     fs::create_dir_all(data_dir)?;
     let db_dir = data_dir.join("db");
     let mut moved = None;
-    let existing: Vec<&str> = ["db", "keys", "tls"]
+    let existing: Vec<&str> = ["db", "keys", "tls", "files"]
         .into_iter()
         .filter(|d| data_dir.join(d).exists())
         .collect();
@@ -349,7 +371,8 @@ pub fn restore(
     let tmp = db_dir.join("office.vkdb.restoring");
     fs::copy(folder.join(DB_FILE), &tmp)?;
     {
-        let f = fs::File::open(&tmp)?;
+        // Opened for writing: Windows refuses to flush a read-only handle.
+        let f = fs::OpenOptions::new().write(true).open(&tmp)?;
         f.sync_all()?;
     }
     fs::rename(&tmp, crate::db_path(data_dir))?;
@@ -363,6 +386,13 @@ pub fn restore(
         for f in m.files.iter().filter(|f| f.path.starts_with("tls/")) {
             fs::copy(folder.join(&f.path), data_dir.join(&f.path))?;
         }
+    }
+    for f in m.files.iter().filter(|f| f.path.starts_with("files/")) {
+        let to = data_dir.join(&f.path);
+        if let Some(dir) = to.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        fs::copy(folder.join(&f.path), to)?;
     }
     sync_dir(data_dir);
     Ok(RestoreReport {

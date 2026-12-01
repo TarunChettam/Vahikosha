@@ -1,0 +1,38 @@
+[package]
+name = "vk-connector"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Vahikosha Tally connector: runs on the Tally PC, reads Tally and sends the data to the Vahikosha server."
+
+[[bin]]
+name = "vahikosha-connector"
+path = "src/main.rs"
+
+[dependencies]
+vk-tally = { path = "../vk-tally" }
+vk-protect = { path = "../../../shared/vk-protect" }
+axum = "0.8.9"
+base64 = "0.22"
+ed25519-dalek = "2"
+hex = "0.4.3"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.2"
+thiserror = "2.0.21"
+time = { version = "0.3.55", features = ["macros", "local-offset", "parsing", "formatting"] }
+tokio = { version = "1.54.1", features = ["full"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+[target."cfg(windows)".dependencies]
+windows-service = "0.7"
+
+[dev-dependencies]
+vk-server = { path = "../vk-server" }
+vk-store = { path = "../vk-store" }
+tempfile = "3.27.0"

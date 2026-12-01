@@ -1,0 +1,16 @@
+[package]
+name = "vk-tally"
+version = "0.1.0"
+edition = "2024"
+description = "Reads TallyPrime and Tally.ERP 9 over Tally's XML interface. Read only."
+
+[dependencies]
+quick-xml = "0.37"
+encoding_rs = "0.8"
+serde = { version = "1.0.229", features = ["derive"] }
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["time", "net", "io-util"] }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["full"] }
+axum = "0.8.9"
