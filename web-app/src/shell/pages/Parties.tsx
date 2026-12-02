@@ -6,6 +6,7 @@ import { dmy, drCr, rupees } from "../../ui/money";
 import { useSession } from "../session";
 import { useLoad } from "../useLoad";
 import { FreshnessBadge, type Freshness } from "./Tally";
+import { EntryDialog, EntryView } from "./money/Entries";
 import {
   Ageing, AgeingBars, BillRow, CloseFollowUpDialog, FollowUp, FollowUpDialog, FollowUpRow, inr, Lists, toPaise,
 } from "./money/shared";
@@ -24,7 +25,7 @@ type Party = {
   receivable_paise?: number; payable_paise?: number;
 };
 type Contact = { id: string; name: string; designation: string | null; mobile: string | null; phone: string | null; email: string | null; whatsapp: boolean; is_primary: boolean };
-type PartyDetail = Party & { contacts: Contact[]; receivable?: Ageing; payable?: Ageing; open: { promises: number; disputes: number; follow_ups: number } };
+type PartyDetail = Party & { contacts: Contact[]; receivable?: Ageing; payable?: Ageing; received_not_in_tally_paise?: number; open: { promises: number; disputes: number; follow_ups: number } };
 
 export function Parties() {
   const s = useSession();
@@ -175,6 +176,8 @@ function PartyPage({ id, onBack }: { id: string; onBack: () => void }) {
   const [tab, setTab] = useState<Tab>("summary");
   const [editing, setEditing] = useState(false);
   const [follow, setFollow] = useState<FollowUp["kind"] | null>(null);
+  const [receiving, setReceiving] = useState(false);
+  const [viewing, setViewing] = useState<string | null>(null);
   const money = s.can("receivables");
   const canFollow = s.can("receivables", "create") || s.can("parties", "edit");
   const bills = useLoad<{ bills: BillRow[] }>(money ? s.ws(`/parties/${id}/bills`) : null);
@@ -207,6 +210,7 @@ function PartyPage({ id, onBack }: { id: string; onBack: () => void }) {
           <>
             {tel ? <a className="btn btn-secondary btn-md" href={`tel:${tel}`}><Icon name="phone" /> <span>Call</span></a> : null}
             {wa ? <a className="btn btn-secondary btn-md" href={`https://wa.me/${wa.length === 10 ? `91${wa}` : wa}`} target="_blank" rel="noreferrer"><Icon name="whatsapp" /> <span>WhatsApp</span></a> : null}
+            {s.can("receivables", "create") ? <Button variant="primary" icon="receipt" onClick={() => setReceiving(true)}>Receive payment</Button> : null}
             {canFollow ? <Button icon="follow-up" onClick={() => setFollow("call")}>Add follow-up</Button> : null}
             {s.can("parties", "edit") ? <Button icon="edit" onClick={() => setEditing(true)}>Edit</Button> : null}
           </>
@@ -217,7 +221,7 @@ function PartyPage({ id, onBack }: { id: string; onBack: () => void }) {
       {d.tally.deleted_in_tally ? <Banner tone="warning">This party's ledger was deleted in Tally. Vahikosha keeps it for history.</Banner> : null}
       {money && d.receivable ? (
         <div className="grid-cards">
-          <Card><div className="stat"><span className="stat-head"><Icon name="receivables" size={16} /> To receive</span><span className="stat-value num">{inr(d.receivable.total_paise)}</span>{d.receivable.overdue_paise ? <span className="cell-sub">Overdue {inr(d.receivable.overdue_paise)}</span> : <span className="cell-sub">Nothing overdue</span>}</div></Card>
+          <Card><div className="stat"><span className="stat-head"><Icon name="receivables" size={16} /> To receive</span><span className="stat-value num">{inr(d.receivable.total_paise)}</span>{d.receivable.overdue_paise ? <span className="cell-sub">Overdue {inr(d.receivable.overdue_paise)}</span> : <span className="cell-sub">Nothing overdue</span>}{d.received_not_in_tally_paise ? <span className="cell-sub">{inr(d.received_not_in_tally_paise)} received in Vahikosha, not in Tally yet</span> : null}</div></Card>
           {d.payable && d.payable.total_paise ? <Card><div className="stat"><span className="stat-head"><Icon name="wallet" size={16} /> To pay</span><span className="stat-value num">{inr(d.payable.total_paise)}</span></div></Card> : null}
           <Card><div className="stat"><span className="stat-head"><Icon name="promise" size={16} /> Open promises</span><span className="stat-value">{d.open.promises}</span>{d.open.disputes ? <span className="cell-sub">{d.open.disputes} open dispute{d.open.disputes > 1 ? "s" : ""}</span> : null}</div></Card>
           {d.tally.closing_paise != null ? <Card><div className="stat"><span className="stat-head"><Icon name="tally" size={16} /> Tally balance</span><span className="stat-value num">{drCr(d.tally.closing_paise)}</span></div></Card> : null}
@@ -229,6 +233,8 @@ function PartyPage({ id, onBack }: { id: string; onBack: () => void }) {
       {tab === "ledger" ? <LedgerTab id={id} /> : null}
       {tab === "follow" ? <PartyFollowUps id={id} onAdd={canFollow ? (k) => setFollow(k) : undefined} /> : null}
       {tab === "activity" ? <Activity id={id} /> : null}
+      <EntryDialog open={receiving} kind="receipt" party={{ id: d.id, name: d.name }} onClose={() => setReceiving(false)} onSaved={(e) => { void p.reload(); void bills.reload(); setViewing(e.id); }} />
+      <EntryView id={viewing} onClose={() => setViewing(null)} onChanged={() => { void p.reload(); void bills.reload(); }} />
       <PartyDialog open={editing} party={d} lists={lists.data} onClose={() => setEditing(false)} onSaved={() => { setEditing(false); void p.reload(); }} />
       {follow ? (
         <FollowUpDialog
@@ -302,7 +308,7 @@ function Bills({ rows, error, receivable }: { rows: BillRow[] | null; error: str
           <tbody>
             {rows.map((b) => (
               <tr key={`${b.side}|${b.bill}`}>
-                <td className="mono">{b.bill || "On account"} {b.disputed ? <Badge tone="warning">Disputed</Badge> : null}</td>
+                <td className="mono">{b.bill || "On account"} {b.disputed ? <Badge tone="warning">Disputed</Badge> : null} {b.received_not_in_tally_paise ? <Badge tone="info">{inr(b.received_not_in_tally_paise)} received in Vahikosha</Badge> : null}</td>
                 <td>{b.side === "receivable" ? "To receive" : "To pay"}</td>
                 <td className="num">{dmy(b.bill_date)}</td>
                 <td className="num">{dmy(b.due_date)} {b.overdue_days ? <Badge tone="danger">{b.overdue_days} days overdue</Badge> : null}</td>

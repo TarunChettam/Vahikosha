@@ -6,6 +6,8 @@ import { Setup } from "./screens/Setup";
 import { ChangePassword, PairWait, SignIn } from "./screens/SignIn";
 import { AppCodeSetup } from "./screens/AppCodeSetup";
 import { Shell } from "./shell/Shell";
+import * as offline from "./offline/store";
+import { OfflineDesk, OfflineUnlock } from "./offline/OfflineDesk";
 
 type Stage =
   | { name: "loading" }
@@ -15,12 +17,18 @@ type Stage =
   | { name: "sign-in" }
   | { name: "change-password"; password: string; next: LoginOutcome }
   | { name: "app-code" }
-  | { name: "shell" };
+  | { name: "shell" }
+  | { name: "offline-unlock" }
+  | { name: "offline" };
 
 export function App() {
   const [status, setStatus] = useState<Status | null>(null);
   const [stage, setStage] = useState<Stage>({ name: "loading" });
   const [fatal, setFatal] = useState<string | null>(null);
+  const [canOffline, setCanOffline] = useState(false);
+  useEffect(() => {
+    void offline.hasData(status?.link?.last_login_id).then(setCanOffline, () => setCanOffline(false));
+  }, [status, stage.name]);
 
   const refresh = useCallback(async () => {
     try {
@@ -58,6 +66,7 @@ export function App() {
 
   const afterLogin = (o: LoginOutcome) => setStage(o.app_code_setup_required ? { name: "app-code" } : { name: "shell" });
   const forget = async () => {
+    await offline.lock();
     await bridge.signOut().catch(() => undefined);
     await bridge.forgetDevice();
     await refresh();
@@ -84,7 +93,13 @@ export function App() {
           status={status}
           onPending={async () => { await refresh(); setStage({ name: "pair-wait" }); }}
           onForget={forget}
-          onSignedIn={(o, _id, password) => (o.must_change_password ? setStage({ name: "change-password", password, next: o }) : afterLogin(o))}
+          onSignedIn={(o, loginId, password) => {
+            // Ready the offline key while the password is at hand (it is never stored).
+            void offline.prepare(loginId, password);
+            if (o.must_change_password) setStage({ name: "change-password", password, next: o });
+            else afterLogin(o);
+          }}
+          onOffline={canOffline ? () => setStage({ name: "offline-unlock" }) : undefined}
         />
       );
     case "change-password":
@@ -93,5 +108,9 @@ export function App() {
       return <AppCodeSetup onDone={() => setStage({ name: "shell" })} onSignOut={async () => { await bridge.signOut(); await toSignIn(); }} />;
     case "shell":
       return <Shell onSignedOut={toSignIn} onForget={forget} />;
+    case "offline-unlock":
+      return <OfflineUnlock login={status.link?.last_login_id ?? ""} unlock={offline.unlock} onUnlocked={() => setStage({ name: "offline" })} onBack={() => setStage({ name: "sign-in" })} />;
+    case "offline":
+      return <OfflineDesk onBack={async () => { await offline.lock(); setStage({ name: "sign-in" }); }} backLabel="Sign in" />;
   }
 }

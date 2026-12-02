@@ -14,6 +14,8 @@ import { Parties } from "./pages/Parties";
 import { Receivables } from "./pages/Receivables";
 import { GlobalSearch } from "./GlobalSearch";
 import { PageBoundary } from "./PageBoundary";
+import * as offline from "../offline/store";
+import { OfflineDesk } from "../offline/OfflineDesk";
 
 const WS_KEY = "vk-last-workspace";
 
@@ -38,11 +40,14 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
   const [perms, setPerms] = useState<Perm[] | null>(null);
   const [section, setSection] = useState<SectionId>("dashboard");
   const [partyId, setPartyId] = useState<string | null>(null);
+  const [tab, setTab] = useState<{ t: string | null; n: number }>({ t: null, n: 0 });
   const [health, setHealth] = useState<Health | null>(null);
   const [online, setOnline] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [menu, setMenu] = useState(false);
   const [navOpen, setNavOpen] = useState(false);
+  const [offlineDesk, setOfflineDesk] = useState(false);
+  const [sentNote, setSentNote] = useState<string | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
 
   const refreshMe = useCallback(async () => {
@@ -69,7 +74,8 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
       .catch((e) => setError((e as Error).message));
   }, [wsId]);
 
-  // Server status for the top bar, checked every 30 seconds.
+  // Server status for the top bar: checked every 30 seconds, and at once when the phone or PC
+  // says its connection came or went.
   useEffect(() => {
     let live = true;
     const tick = () =>
@@ -79,9 +85,14 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
         .catch(() => live && setOnline(false));
     tick();
     const t = setInterval(tick, 30_000);
+    const gone = () => setOnline(false);
+    window.addEventListener("online", tick);
+    window.addEventListener("offline", gone);
     return () => {
       live = false;
       clearInterval(t);
+      window.removeEventListener("online", tick);
+      window.removeEventListener("offline", gone);
     };
   }, []);
 
@@ -98,6 +109,7 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
   }, []);
 
   const signOut = useCallback(() => {
+    void offline.lock();
     bridge.signOut().finally(onSignedOut);
   }, [onSignedOut]);
 
@@ -122,15 +134,38 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
         if (id) setSection("parties");
         window.scrollTo?.(0, 0);
       },
-      go: (id) => {
+      go: (id, t) => {
         setPartyId(null);
         setSection(id);
+        setTab((x) => ({ t: t ?? null, n: x.n + 1 }));
       },
+      tab: tab.t,
       ws: (path) => `/w/${wsId}${path}`,
       refreshMe,
       signOut,
     };
-  }, [me, wsId, perms, refreshMe, signOut, partyId]);
+  }, [me, wsId, perms, refreshMe, signOut, partyId, tab]);
+
+  // Field staff: keep their parties and bills on the phone for offline work, and send what was
+  // written offline as soon as the server answers.
+  const fieldWork = !!session?.can("receivables", "create");
+  useEffect(() => {
+    if (!session || !fieldWork || !online) return;
+    let live = true;
+    (async () => {
+      if (!(await offline.isUnlocked())) return;
+      const r = await offline.flush((m, p, b) => bridge.api(m, p, b), session.workspaceId);
+      if (live && (r.sent || r.refused)) setSentNote(r.refused ? `${r.sent} sent from offline work; ${r.refused} not accepted, see Work offline.` : `${r.sent} entr${r.sent === 1 ? "y" : "ies"} written offline sent to Vahikosha.`);
+      const cur = await offline.load();
+      if (!cur.pack || cur.pack.workspace_id !== session.workspaceId || Date.now() - cur.pack.made_at > 15 * 60_000) {
+        const pack = await bridge.api<Omit<offline.Pack, "workspace_id" | "workspace_name">>("GET", session.ws("/money/offline-pack"));
+        await offline.setPack({ ...pack, workspace_id: session.workspaceId, workspace_name: session.workspace.name });
+      }
+    })().catch(() => undefined);
+    return () => {
+      live = false;
+    };
+  }, [session, fieldWork, online]);
 
   if (error && !session) {
     return (
@@ -178,7 +213,7 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
                 <div className="nav-group" key={g.label}>
                   <p className="nav-group-title">{g.label}</p>
                   {items.map((s) => (
-                    <button key={s.id} type="button" className="nav-item" aria-current={s.id === current ? "page" : undefined} onClick={() => (setSection(s.id), setPartyId(null), setNavOpen(false))}>
+                    <button key={s.id} type="button" className="nav-item" aria-current={s.id === current ? "page" : undefined} onClick={() => (setSection(s.id), setPartyId(null), setTab((x) => ({ t: null, n: x.n + 1 })), setNavOpen(false))}>
                       <Icon name={s.icon} />
                       <span title={s.label}>{s.short}</span>
                       {s.phase > 3 ? <span className="nav-soon" aria-label={`coming in phase ${s.phase}`}>Soon</span> : null}
@@ -234,10 +269,15 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
         <main id="main" className="content" onClick={() => menu && setMenu(false)}>
           {!online ? (
             <div className="content-banner">
-              <Banner tone="warning" title="Vahikosha not reachable">Check your internet connection. Changes cannot be saved until it is back.</Banner>
+              <Banner tone="warning" title="Vahikosha not reachable" action={fieldWork && !offlineDesk ? <Button size="sm" icon="offline" onClick={() => setOfflineDesk(true)}>Work offline</Button> : undefined}>
+                Check your internet connection. {fieldWork ? "You can still write receipts and notes offline; they are sent when you are back." : "Changes cannot be saved until it is back."}
+              </Banner>
             </div>
           ) : null}
+          {sentNote ? <div className="content-banner"><Banner tone="success" action={<Button size="sm" variant="ghost" onClick={() => setSentNote(null)}>Close</Button>}>{sentNote}</Banner></div> : null}
+          {offlineDesk ? <OfflineDesk onBack={() => setOfflineDesk(false)} backLabel={online ? "Back to Vahikosha" : "Back"} /> : null}
           <PageBoundary resetKey={`${current}|${partyId ?? ""}`}>
+          <div key={`${current}|${tab.n}`} className="contents" hidden={offlineDesk || undefined}>
           {current === "dashboard" ? (
             <Dashboard health={health} online={online} onGo={session.go} />
           ) : current === "administration" ? (
@@ -257,6 +297,7 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
           ) : (
             <ComingSoon section={sec} />
           )}
+          </div>
           </PageBoundary>
         </main>
       </div>

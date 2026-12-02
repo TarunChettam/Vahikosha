@@ -66,9 +66,21 @@ pub async fn list(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<Q>)
                 let (limit, offset) = (q.limit.unwrap_or(100).clamp(1, 1000) as usize, q.offset.unwrap_or(0).max(0) as usize);
                 let link = load_link(c, &ws)?;
                 let fresh = freshness(link.as_ref(), now_ms());
+                // Received in Vahikosha, not yet in Tally (shown beside Tally's figures, never mixed in).
+                let (by_party, by_bill) = if receivable { super::money::received_not_in_tally(c, &ws)? } else { Default::default() };
                 if q.by.as_deref() == Some("bill") {
                     let total = bills.len();
-                    let rows: Vec<Value> = bills.iter().skip(offset).take(limit).map(|b| b.json()).collect();
+                    let rows: Vec<Value> = bills
+                        .iter()
+                        .skip(offset)
+                        .take(limit)
+                        .map(|b| {
+                            let mut v = b.json();
+                            let k = b.party.as_ref().map(|p| (p.id.clone(), b.bill.clone()));
+                            v["received_not_in_tally_paise"] = json!(k.and_then(|k| by_bill.get(&k).copied()).unwrap_or(0));
+                            v
+                        })
+                        .collect();
                     return Ok(Json(json!({ "bills": rows, "total": total, "summary": summary, "today": today, "freshness": fresh })));
                 }
                 // By party: one row per ledger, largest first.
@@ -105,6 +117,7 @@ pub async fn list(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<Q>)
                             "oldest_overdue_days": oldest,
                             "disputed": list.iter().any(|b| b.disputed),
                             "buckets": buckets,
+                            "received_not_in_tally_paise": p.and_then(|p| by_party.get(&p.id).copied()).unwrap_or(0),
                         })
                     })
                     .collect();

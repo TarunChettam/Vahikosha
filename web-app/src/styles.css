@@ -380,6 +380,16 @@ button.chip:hover { filter: brightness(0.97); }
 .search-empty { padding: 8px 10px; }
 .search-results .cell-sub, .search-results svg { position: static; transform: none; }
 
+/* Money entries */
+.picked { display: flex; align-items: center; justify-content: space-between; gap: var(--vk-space-2); min-height: var(--vk-size-control-desktop); padding: 0 4px 0 12px; border: var(--vk-border-thin) solid var(--vk-color-border); border-radius: var(--vk-radius-sm); background: var(--vk-color-surface-sunken); }
+.picker { max-width: none; }
+.table-compact td, .table-compact th { padding-top: 6px; padding-bottom: 6px; }
+.input-num { width: 120px; text-align: right; font-variant-numeric: tabular-nums; }
+.input-amount { font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.input-file { padding-top: 8px; height: auto; }
+.entry-amount { display: flex; align-items: center; gap: var(--vk-space-3); flex-wrap: wrap; }
+.entry-amount .num { font: var(--vk-type-page-title); }
+
 /* ---------- Phone and tablet widths ---------- */
 .nav-toggle { display: none; }
 .nav-scrim { display: none; }
@@ -417,3 +427,4 @@ button.chip:hover { filter: brightness(0.97); }
   .topbar .chip { padding: 0 8px; }
   .dialog { width: calc(100vw - 24px); max-height: calc(100dvh - 24px); }
 }
+.contents { display: contents; }

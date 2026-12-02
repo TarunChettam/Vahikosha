@@ -215,6 +215,16 @@ pub struct PushJob {
     pub retry: bool,
     /// The voucher's REMOTEID in Tally, unique per entry, so a repeat can be recognised.
     pub remote_id: String,
+    /// "voucher" (default) or "ledger" (a new party's ledger, created on a press only).
+    #[serde(default = "voucher_kind")]
+    pub kind: String,
+    /// For a ledger: its exact name, to look it up in Tally before trying again.
+    #[serde(default)]
+    pub lookup_name: Option<String>,
+}
+
+fn voucher_kind() -> String {
+    "voucher".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

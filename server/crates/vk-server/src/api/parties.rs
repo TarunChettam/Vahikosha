@@ -251,6 +251,10 @@ pub async fn get_party(State(state): State<AppState>, ctx: WsCtx, Path((_ws, id)
                     p["receivable"] = books::ageing(&rec);
                     p["payable"] = books::ageing(&pay);
                 }
+                if money {
+                    let (by_party, _) = super::money::received_not_in_tally(c, &ws)?;
+                    p["received_not_in_tally_paise"] = json!(by_party.get(&id).copied().unwrap_or(0));
+                }
                 let open: (i64, i64, i64) = c.query_row(
                     "SELECT COUNT(*) FILTER (WHERE kind = 'promise' AND status = 'open'),
                             COUNT(*) FILTER (WHERE kind = 'dispute' AND status = 'open'),
@@ -741,7 +745,16 @@ pub async fn party_bills(State(state): State<AppState>, ctx: WsCtx, Path((_ws, i
                 };
                 let today = books::india_today(now_ms());
                 let bills = books::open_bills(c, &ws, &scope, None, Some(&ledger), &today)?;
-                Ok(Json(json!({ "bills": bills.iter().map(|b| b.json()).collect::<Vec<_>>(), "linked": true })))
+                let (_, by_bill) = super::money::received_not_in_tally(c, &ws)?;
+                let rows: Vec<Value> = bills
+                    .iter()
+                    .map(|b| {
+                        let mut v = b.json();
+                        v["received_not_in_tally_paise"] = json!(by_bill.get(&(id.clone(), b.bill.clone())).copied().unwrap_or(0));
+                        v
+                    })
+                    .collect();
+                Ok(Json(json!({ "bills": rows, "linked": true })))
             })
         })
         .await

@@ -67,6 +67,27 @@ async fn demo_business_for_screenshots() {
         assert_eq!(st, StatusCode::OK, "{v}");
     }
 
+    // Phase 3b: money entries in each state, one already in Tally.
+    let (st, v) = b.put("/tally/push", &b.owner, json!({ "enabled": true })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let kaveri = b.party("Kaveri Paints").await["id"].as_str().unwrap().to_string();
+    let chamundi = b.party("Chamundi Traders").await["id"].as_str().unwrap().to_string();
+    let mut made = vec![];
+    for (token, body) in [
+        (&ravi_t, json!({ "kind": "receipt", "party_id": gid, "amount_paise": 1_500_000, "mode": "cash", "allocations": [{ "bill": "S-1", "amount_paise": 1_500_000 }], "submit": true, "narration": "Paid at shop" })),
+        (&ravi_t, json!({ "kind": "receipt", "party_id": kaveri, "amount_paise": 1_200_000, "mode": "cheque", "reference": "004512", "submit": true })),
+        (&ravi_t, json!({ "kind": "expense", "expense_ledger": "Fuel", "amount_paise": 45_000, "mode": "cash", "submit": true, "narration": "Bike fuel, Mysuru North round" })),
+        (&b.owner, json!({ "kind": "receipt", "party_id": chamundi, "amount_paise": 500_000, "mode": "upi", "cash_bank_ledger": "HDFC Bank", "reference": "UPI 4419", "submit": true })),
+        (&b.owner, json!({ "kind": "payment", "party_id": b.party("Shree Metals").await["id"], "amount_paise": 2_500_000, "mode": "bank", "cash_bank_ledger": "HDFC Bank", "reference": "NEFT 88213" })),
+    ] {
+        let (st, e) = b.post("/money/entries", token, body).await;
+        assert_eq!(st, StatusCode::OK, "{e}");
+        made.push(e["id"].as_str().unwrap().to_string());
+    }
+    let (st, e) = b.post(&format!("/money/entries/{}/push", made[3]), &b.owner, json!({})).await;
+    assert_eq!(st, StatusCode::OK, "{e}");
+    assert_eq!(vk_connector::push::run(&b.pc.client, &b.pc.server).await.unwrap(), 1);
+
     let app = vk_server::api::router(b.h.state.clone());
     let l = tokio::net::TcpListener::bind("127.0.0.1:8480").await.expect("port 8480 is free");
     let out = std::env::var("VK_SCREENS_OUT").unwrap_or_else(|_| "screens-env.json".into());

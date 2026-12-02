@@ -227,6 +227,19 @@ impl TallyClient {
         }))
     }
 
+    /// The GUID and master ID of the ledger with exactly this name, if Tally has it.
+    pub async fn find_ledger_by_name(&self, company: &str, name: &str) -> Result<Option<(String, i64)>> {
+        let root = self
+            .send(&crate::push::find_ledger_by_name(company, name), Some(company))
+            .await?;
+        Ok(parse::records(&root, "LEDGER").first().map(|n| {
+            (
+                n.text_of("GUID").map(|s| s.trim().to_string()).unwrap_or_default(),
+                n.text_of("MASTERID").and_then(|t| t.trim().parse().ok()).unwrap_or(0),
+            )
+        }))
+    }
+
     /// One HTTP/1.1 exchange. Tally's server is plain HTTP on the office network, so a small
     /// client is enough and keeps TLS libraries (and their global settings) out of this path.
     async fn http(&self, method: &str, content_type: Option<&str>, body: &[u8]) -> Result<Vec<u8>> {

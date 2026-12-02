@@ -1,4 +1,5 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
+import { EntryDialog, EntryView } from "./money/Entries";
 import { Health } from "../../bridge";
 import { Badge, Button, Card, Icon, PageHeader } from "../../ui/kit";
 import { IconName } from "../../ui/icons";
@@ -41,6 +42,11 @@ export function Dashboard({ health, online, onGo }: { health: Health | null; onl
   const backups = useLoad<Backups>(s.can("data") ? s.ws("/backups") : null);
   const tally = useLoad<TallyStatus>(s.can("tally", "view") ? s.ws("/tally") : null);
   const dash = useLoad<Dash>(s.ws("/dashboard"));
+  const field = s.can("receivables", "create") && !s.can("receivables", "edit");
+  const cash = useLoad<{ people: { held_paise: number; entries: number }[] }>(field ? s.ws("/money/cash") : null);
+  const queue = useLoad<{ counts: { to_push: number; to_check: number; in_tally_queue: number } }>(s.can("tally", "approve") || s.can("receivables", "approve") ? s.ws("/money/entries?status=to_push&limit=1") : null);
+  const [receiving, setReceiving] = useState(false);
+  const [viewing, setViewing] = useState<string | null>(null);
   const pending = devices.data?.attachments.filter((a) => a.status === "pending").length ?? 0;
   const lastBackup = backups.data?.backups.find((b) => b.status === "good");
   const hour = new Date().getHours();
@@ -48,8 +54,29 @@ export function Dashboard({ health, online, onGo }: { health: Health | null; onl
 
   return (
     <div className="page">
-      <PageHeader title={`${greet}, ${s.me.user.display_name.split(" ")[0]}`} subtitle={`${s.workspace.name} · ${s.workspace.role_name}`} />
+      <PageHeader
+        title={`${greet}, ${s.me.user.display_name.split(" ")[0]}`}
+        subtitle={`${s.workspace.name} · ${s.workspace.role_name}`}
+        actions={s.can("receivables", "create") ? <Button variant="primary" icon="receipt" onClick={() => setReceiving(true)}>New receipt</Button> : undefined}
+      />
       {dash.data?.receivable || dash.data?.follow_ups ? <MoneyTiles d={dash.data} onGo={onGo} /> : null}
+      {cash.data || queue.data ? (
+        <div className="grid-cards">
+          {cash.data ? (
+            <Tile icon="wallet" label="Cash with me" value={inr(cash.data.people[0]?.held_paise ?? 0)} onClick={() => s.go("receivables", "cash")}
+              note={cash.data.people[0] ? `${cash.data.people[0].entries} entries not handed over yet` : "Nothing to hand over"} />
+          ) : null}
+          {queue.data && s.can("tally", "approve") ? (
+            <Tile icon="tally" label="Waiting for Push to Tally" value={String(queue.data.counts.to_push)} onClick={() => s.go("receivables", "entries")}
+              note={queue.data.counts.in_tally_queue ? `${queue.data.counts.in_tally_queue} on the way to Tally` : "Receipts, payments and expenses"} />
+          ) : null}
+          {queue.data && queue.data.counts.to_check && s.can("receivables", "approve") ? (
+            <Tile icon="approve" label="Waiting to be checked" value={String(queue.data.counts.to_check)} onClick={() => s.go("receivables", "entries")} />
+          ) : null}
+        </div>
+      ) : null}
+      <EntryDialog open={receiving} kind="receipt" onClose={() => setReceiving(false)} onSaved={(e) => { setViewing(e.id); void dash.reload(); void cash.reload(); }} />
+      <EntryView id={viewing} onClose={() => setViewing(null)} onChanged={() => { void dash.reload(); void cash.reload(); void queue.reload(); }} />
       <div className="grid-cards">
         <Stat icon="server" label="Office server" value={online ? "Connected" : "Not reachable"} tone={online ? "success" : "danger"} note={health ? `Version ${health.version} · data format ${health.schema_version}` : undefined} />
         {s.can("devices") ? (
@@ -110,6 +137,7 @@ function Tile({ icon, label, value, note, onClick }: { icon: IconName; label: st
 
 /** The money row: what is pending, what came in, and what needs chasing today. */
 function MoneyTiles({ d, onGo }: { d: Dash; onGo: (s: SectionId) => void }) {
+  const { go } = useSession();
   const f = d.my_follow_ups;
   const chase = f ? f.due_today + f.promises_due_today + f.promises_broken : 0;
   return (
@@ -126,7 +154,7 @@ function MoneyTiles({ d, onGo }: { d: Dash; onGo: (s: SectionId) => void }) {
           note={d.payable.due_7_days_paise ? `Due in 7 days ${inr(d.payable.due_7_days_paise)}` : "Nothing due in 7 days"} />
       ) : null}
       {f ? (
-        <Tile icon="follow-up" label="My follow-ups today" value={String(chase)} onClick={() => onGo("receivables")}
+        <Tile icon="follow-up" label="My follow-ups today" value={String(chase)} onClick={() => go("receivables", "follow")}
           note={[f.promises_broken ? `${f.promises_broken} broken promise${f.promises_broken > 1 ? "s" : ""}` : "", f.promises_due_today ? `${f.promises_due_today} promise${f.promises_due_today > 1 ? "s" : ""} due` : ""].filter(Boolean).join(" · ") || "Calls, visits and promises due"} />
       ) : null}
     </div>

@@ -758,7 +758,7 @@ function PushSetting() {
     <Card title="Push to Tally">
       {error ? <Banner tone="danger">{error}</Banner> : null}
       <p>When this is on, an Accountant or the Owner can press “Push to Tally” on an entry, and only then is it sent to Tally. Nothing is ever written to Tally on its own, and an entry is never sent twice.</p>
-      <p className="muted" style={{ marginTop: 8 }}>The entry screens arrive in the next phase. Until then, keep this off for your real company.</p>
+      <p className="muted" style={{ marginTop: 8 }}>Turn it on after a test push to a test company works. Entries waiting for a push are in Payments &amp; Receivables, under Receipts &amp; payments.</p>
       <div className="toolbar" style={{ marginTop: 16 }}>
         {!st.data ? <Loading /> : on ? <><Badge tone="warning">On</Badge><Button size="sm" busy={busy} onClick={() => set(false)}>Turn off</Button></> : <><Badge>Off</Badge><Button size="sm" busy={busy} onClick={() => set(true)}>Turn on</Button></>}
       </div>

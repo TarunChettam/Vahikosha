@@ -8,6 +8,7 @@ mod devices;
 pub mod followups;
 mod members;
 pub mod parties;
+pub mod money;
 pub mod push;
 pub mod receivables;
 pub mod setup;
@@ -97,6 +98,20 @@ pub fn router(state: AppState) -> Router {
             get(push::list_pushes).post(push::create_push),
         )
         .route("/tally/push", put(push::put_push_setting))
+        .route("/tally/pushes/{id}/cancel", post(push::cancel_push))
+        .route("/money/settings", get(money::get_settings).put(money::put_settings))
+        .route("/money/entries", get(money::list_entries).post(money::create_entry))
+        .route("/money/entries/{id}", get(money::get_entry).patch(money::update_entry))
+        .route("/money/entries/{id}/push", post(money::push_entry))
+        .route(
+            "/money/entries/{id}/attachments",
+            post(money::add_attachment).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
+        .route("/money/entries/{id}/{action}", post(money::entry_action))
+        .route("/money/attachments/{id}", get(money::get_attachment))
+        .route("/money/cash", get(money::cash_held))
+        .route("/money/handovers", post(money::create_handover))
+        .route("/money/offline-pack", get(money::offline_pack))
         .route("/parties", get(parties::list_parties).post(parties::create_party))
         .route("/parties/{id}", get(parties::get_party).patch(parties::update_party))
         .route("/parties/{id}/contacts", post(parties::add_contact))
