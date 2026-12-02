@@ -6,6 +6,7 @@ pub mod backup;
 pub mod error;
 pub mod keys;
 pub mod net;
+pub mod pdf;
 pub mod perms;
 pub mod state;
 pub mod tally;

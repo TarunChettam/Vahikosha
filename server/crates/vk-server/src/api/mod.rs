@@ -3,12 +3,14 @@
 mod auth_routes;
 pub mod backups;
 pub mod books;
+pub mod catalogue;
 pub mod connector;
 mod devices;
 pub mod followups;
 mod members;
 pub mod parties;
 pub mod products;
+pub mod prices;
 pub mod money;
 pub mod push;
 pub mod receivables;
@@ -139,7 +141,27 @@ pub fn router(state: AppState) -> Router {
         .route("/product-photos/{iid}", get(products::get_image))
         .route("/product-lists", get(products::product_lists))
         .route("/product-categories", post(products::create_category))
-        .route("/stock/alerts", get(products::stock_alerts));
+        .route("/stock/alerts", get(products::stock_alerts))
+        .route("/products/{id}/prices", get(prices::product_prices))
+        .route("/price-lists", get(prices::list_price_lists).post(prices::create_price_list))
+        .route("/price-lists/{id}", patch(prices::update_price_list))
+        .route("/price-lists/{id}/prices", get(prices::list_prices).post(prices::set_prices))
+        .route("/price-lists/{id}/export", get(prices::export_list))
+        .route(
+            "/price-lists/{id}/import",
+            post(prices::import_list).layer(DefaultBodyLimit::max(12 * 1024 * 1024)),
+        )
+        .route("/prices/from-tally", post(prices::bring_in_from_tally))
+        .route("/price-check", get(prices::price_check))
+        .route("/parties/{id}/pricing", get(prices::party_pricing))
+        .route("/parties/{id}/price-list", put(prices::set_party_list))
+        .route("/parties/{id}/prices", post(prices::set_party_price))
+        .route("/parties/{id}/products", get(prices::party_products))
+        .route("/party-groups/{id}/price-list", put(prices::set_group_list))
+        .route("/catalogue/offline-pack", get(catalogue::offline_pack))
+        .route("/catalogue-shares", get(catalogue::list_shares).post(catalogue::create_share))
+        .route("/catalogue-shares/{id}", patch(catalogue::update_share))
+        .route("/catalogue-shares/{id}/pdf", get(catalogue::share_pdf));
 
     // The Tally connector's own calls. Uploads of a month of vouchers can be several megabytes.
     let connector = Router::new()
@@ -170,6 +192,10 @@ pub fn router(state: AppState) -> Router {
         .route("/me", get(auth_routes::me))
         .route("/workspaces", post(workspaces::create_workspace))
         .route("/pair", post(devices::pair))
+        // A shared catalogue, opened from its link without signing in (while the link is on).
+        .route("/public/catalogue/{token}", get(catalogue::public_catalogue))
+        .route("/public/catalogue/{token}/pdf", get(catalogue::public_pdf))
+        .route("/public/catalogue/{token}/photos/{iid}", get(catalogue::public_photo))
         .nest("/w/{ws}", ws)
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .nest("/connector", connector);

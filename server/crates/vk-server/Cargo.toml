@@ -33,6 +33,10 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 uuid = { version = "1.29.3", features = ["v7"] }
 vk-store = { version = "0.1.0", path = "../vk-store" }
 vk-tally = { path = "../vk-tally" }
+rust_xlsxwriter = { version = "0.105", default-features = false }
+calamine = "0.39"
+ttf-parser = "0.25"
+flate2 = "1.1"
 
 [dev-dependencies]
 vk-connector = { path = "../vk-connector" }

@@ -235,6 +235,25 @@ pub fn upsert_stock_items(
             s.closing_value,
             now
         ])?;
+        // Tally's own prices for this item, as read now.
+        tx.execute("DELETE FROM tally_item_price WHERE workspace_id = ?1 AND item_guid = ?2", params![ws, s.head.guid])?;
+        for p in &s.prices {
+            tx.execute(
+                "INSERT OR REPLACE INTO tally_item_price (workspace_id, item_guid, level, starts_on, from_qty, rate_paise, unit, discount_bp, synced_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    ws,
+                    s.head.guid,
+                    p.level.clone().unwrap_or_default(),
+                    p.date.clone().unwrap_or_else(|| "1900-01-01".into()),
+                    p.from_qty,
+                    p.rate,
+                    Some(p.unit.as_str()).filter(|u| !u.is_empty()),
+                    p.discount_bp,
+                    now
+                ],
+            )?;
+        }
     }
     Ok(list.len())
 }
@@ -510,6 +529,7 @@ pub fn clear(tx: &Transaction<'_>, ws: &str) -> R<()> {
         "tally_master",
         "tally_stock_item",
         "tally_godown_stock",
+        "tally_item_price",
     ] {
         tx.execute(&format!("DELETE FROM {t} WHERE workspace_id = ?1"), [ws])?;
     }

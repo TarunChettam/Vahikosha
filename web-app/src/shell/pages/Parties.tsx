@@ -5,6 +5,7 @@ import { Pager, SearchBox, useDebounced } from "../../ui/list";
 import { dmy, drCr, rupees } from "../../ui/money";
 import { useSession } from "../session";
 import { useLoad } from "../useLoad";
+import { PartyPricingCard, PartyProductsTab } from "./products/prices";
 import { FreshnessBadge, type Freshness } from "./Tally";
 import { EntryDialog, EntryView } from "./money/Entries";
 import {
@@ -167,7 +168,7 @@ function PartyList() {
 
 // ---------- one party ----------
 
-type Tab = "summary" | "bills" | "ledger" | "follow" | "activity";
+type Tab = "summary" | "bills" | "ledger" | "follow" | "activity" | "products" | "prices";
 
 function PartyPage({ id, onBack }: { id: string; onBack: () => void }) {
   const s = useSession();
@@ -195,6 +196,8 @@ function PartyPage({ id, onBack }: { id: string; onBack: () => void }) {
   const tabs: { id: Tab; label: string }[] = [
     { id: "summary", label: "Summary" },
     ...(money && d.tally.linked ? [{ id: "bills" as Tab, label: "Outstanding" }, { id: "ledger" as Tab, label: "Ledger" }] : []),
+    ...(s.can("inventory") && d.tally.linked ? [{ id: "products" as Tab, label: "Products" }] : []),
+    ...(s.can("prices") ? [{ id: "prices" as Tab, label: "Prices" }] : []),
     { id: "follow", label: "Follow-ups" },
     { id: "activity", label: "Activity" },
   ];
@@ -231,6 +234,8 @@ function PartyPage({ id, onBack }: { id: string; onBack: () => void }) {
       {tab === "summary" ? <Summary d={d} reload={() => void p.reload()} /> : null}
       {tab === "bills" ? <Bills rows={bills.data?.bills ?? null} error={bills.error} receivable={d.receivable} /> : null}
       {tab === "ledger" ? <LedgerTab id={id} /> : null}
+      {tab === "products" ? <PartyProductsTab partyId={id} /> : null}
+      {tab === "prices" ? <PartyPricingCard partyId={id} /> : null}
       {tab === "follow" ? <PartyFollowUps id={id} onAdd={canFollow ? (k) => setFollow(k) : undefined} /> : null}
       {tab === "activity" ? <Activity id={id} /> : null}
       <EntryDialog open={receiving} kind="receipt" party={{ id: d.id, name: d.name }} onClose={() => setReceiving(false)} onSaved={(e) => { void p.reload(); void bills.reload(); setViewing(e.id); }} />

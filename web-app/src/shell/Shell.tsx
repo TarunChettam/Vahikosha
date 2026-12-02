@@ -177,6 +177,37 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
     };
   }, [session, fieldWork, online]);
 
+  // Anyone who sees products: keep the catalogue, small photos and the prices they may see on the
+  // phone, so it opens with no signal. Refreshed every half hour while online.
+  const catalogueWork = !!session?.can("inventory");
+  useEffect(() => {
+    if (!session || !catalogueWork || !online) return;
+    let live = true;
+    const run = async () => {
+      if (!(await offline.isUnlocked())) return;
+      const cur = await offline.load();
+      let cat = cur.catalogue;
+      if (!cat || cat.workspace_id !== session.workspaceId || Date.now() - cat.made_at > 30 * 60_000) {
+        const pack = await bridge.api<Omit<offline.CataloguePack, "workspace_id">>("GET", session.ws("/catalogue/offline-pack"));
+        cat = { ...pack, workspace_id: session.workspaceId };
+        await offline.setCatalogue(cat);
+      }
+      // Photos a few at a time, only the ones not on the phone yet.
+      for (const p of cat.products) {
+        if (!live) return;
+        if (!p.image_id || (await offline.hasThumb(p.image_id))) continue;
+        const blob = await bridge.download(session.ws(`/product-photos/${p.image_id}?size=thumb`)).catch(() => null);
+        if (blob) await offline.putThumb(p.image_id, blob);
+      }
+    };
+    void run().catch(() => undefined);
+    const t = setInterval(() => void run().catch(() => undefined), 30 * 60_000);
+    return () => {
+      live = false;
+      clearInterval(t);
+    };
+  }, [session, catalogueWork, online]);
+
   if (error && !session) {
     return (
       <div className="page" style={{ maxWidth: 560, paddingTop: 80 }}>
@@ -279,7 +310,7 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
         <main id="main" className="content" onClick={() => menu && setMenu(false)}>
           {!online ? (
             <div className="content-banner">
-              <Banner tone="warning" title="Vahikosha not reachable" action={fieldWork && !offlineDesk ? <Button size="sm" icon="offline" onClick={() => setOfflineDesk(true)}>Work offline</Button> : undefined}>
+              <Banner tone="warning" title="Vahikosha not reachable" action={(fieldWork || catalogueWork) && !offlineDesk ? <Button size="sm" icon="offline" onClick={() => setOfflineDesk(true)}>Work offline</Button> : undefined}>
                 Check your internet connection. {fieldWork ? "You can still write receipts and notes offline; they are sent when you are back." : "Changes cannot be saved until it is back."}
               </Banner>
             </div>

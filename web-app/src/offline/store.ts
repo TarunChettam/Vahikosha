@@ -27,7 +27,20 @@ export type OutboxItem = {
   /** Why the server refused it (it stays until someone fixes or removes it). */
   error?: string;
 };
-export type OfflineData = { pack: Pack | null; outbox: OutboxItem[] };
+/** The product catalogue on the phone: products, stock state, and the prices this person may see
+ *  (never cost). Photos are kept separately, also encrypted. */
+export type CatProduct = {
+  id: string; name: string; unit: string | null; gst_rate_bp: number | null; brand: string | null; pack_size: string | null;
+  mrp_paise: number | null; description: string | null; category: string | null; group: string | null;
+  qty: number | null; stock: "ok" | "low" | "out" | "none"; image_id: string | null; barcode: string | null; other_names: string[];
+};
+export type CatPrice = { price_paise: number; gst_mode: "with" | "before" };
+export type CataloguePack = {
+  made_at: number; today: string; workspace_id: string; sees_prices: boolean; products: CatProduct[];
+  lists?: { id: string; name: string; gst_mode: "with" | "before"; is_default: boolean; prices: Record<string, CatPrice> }[];
+  parties?: { id: string; name: string; lists: string[]; own_prices: Record<string, CatPrice> }[];
+};
+export type OfflineData = { pack: Pack | null; outbox: OutboxItem[]; catalogue?: CataloguePack | null };
 
 type Meta = { salt: number[]; iv: number[]; check: number[] };
 type Blob_ = { iv: number[]; data: number[] };
@@ -62,6 +75,16 @@ async function del(key: string): Promise<void> {
   return new Promise((ok, fail) => {
     const t = d.transaction(STORE, "readwrite");
     t.objectStore(STORE).delete(key);
+    t.oncomplete = () => ok();
+    t.onerror = () => fail(t.error);
+  });
+}
+
+async function delPrefix(prefix: string): Promise<void> {
+  const d = await db();
+  return new Promise((ok, fail) => {
+    const t = d.transaction(STORE, "readwrite");
+    t.objectStore(STORE).delete(IDBKeyRange.bound(prefix, `${prefix}\uffff`));
     t.oncomplete = () => ok();
     t.onerror = () => fail(t.error);
   });
@@ -104,6 +127,7 @@ export async function prepare(login: string, password: string): Promise<void> {
         // The password changed since: the old offline copy cannot be read any more.
       }
       await del(`data:${l}`);
+      await delPrefix(`thumb:${l}:`);
     }
     const salt = crypto.getRandomValues(new Uint8Array(16));
     const key = await derive(password, salt);
@@ -184,6 +208,51 @@ export function update(f: (d: OfflineData) => OfflineData): Promise<OfflineData>
 }
 
 export const setPack = (pack: Pack) => update((d) => ({ ...d, pack }));
+export const setCatalogue = (catalogue: CataloguePack) => update((d) => ({ ...d, catalogue }));
+
+// Product photos (small ones), each sealed on its own so the catalogue stays quick to open.
+type SealedBytes = { iv: number[]; data: ArrayBuffer };
+export async function hasThumb(id: string): Promise<boolean> {
+  const c = await current();
+  return !!c && !!(await get(`thumb:${c.login}:${id}`).catch(() => undefined));
+}
+export async function putThumb(id: string, blob: Blob): Promise<void> {
+  const c = await current();
+  if (!c) return;
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const data = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, c.key, await blob.arrayBuffer());
+  await put(`thumb:${c.login}:${id}`, { iv: [...iv], data } satisfies SealedBytes);
+}
+export async function getThumb(id: string): Promise<Blob | null> {
+  const c = await current();
+  if (!c) return null;
+  const b = await get<SealedBytes>(`thumb:${c.login}:${id}`).catch(() => undefined);
+  if (!b) return null;
+  try {
+    const out = await crypto.subtle.decrypt({ name: "AES-GCM", iv: new Uint8Array(b.iv) }, c.key, b.data);
+    const head = new Uint8Array(out.slice(0, 12));
+    const type = head[0] === 0x89 ? "image/png" : head[8] === 0x57 && head[9] === 0x45 ? "image/webp" : "image/jpeg";
+    return new Blob([out], { type });
+  } catch {
+    return null;
+  }
+}
+
+/** The price a party pays offline, in the same order as the server: its own price, then its
+ *  lists (own, group, default). With no party, the default list. */
+export function offlinePrice(cat: CataloguePack, productId: string, partyId: string | null): (CatPrice & { from: string }) | null {
+  const lists = cat.lists ?? [];
+  const party = partyId ? cat.parties?.find((p) => p.id === partyId) : undefined;
+  const own = party?.own_prices[productId];
+  if (own) return { ...own, from: "Their own price" };
+  const order = party ? party.lists : lists.filter((l) => l.is_default).map((l) => l.id);
+  for (const id of order) {
+    const l = lists.find((x) => x.id === id);
+    const p = l?.prices[productId];
+    if (l && p) return { ...p, from: l.name };
+  }
+  return null;
+}
 export const addToOutbox = (item: OutboxItem) => update((d) => ({ ...d, outbox: [...d.outbox.filter((x) => x.id !== item.id), item] }));
 export const removeFromOutbox = (id: string) => update((d) => ({ ...d, outbox: d.outbox.filter((x) => x.id !== id) }));
 

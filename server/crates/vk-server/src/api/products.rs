@@ -100,13 +100,13 @@ pub fn refresh_from_tally(tx: &Transaction<'_>, ws: &str, now: i64) -> rusqlite:
 // ---------- what a person may see ----------
 
 #[derive(Debug, Clone, Copy)]
-struct Sees {
-    cost: bool,
-    prices: bool,
+pub(crate) struct Sees {
+    pub cost: bool,
+    pub prices: bool,
 }
 
 impl Sees {
-    fn of(ctx: &WsCtx) -> Self {
+    pub fn of(ctx: &WsCtx) -> Self {
         Self {
             cost: ctx.perms.allows("costs", "view"),
             prices: ctx.perms.allows("prices", "view"),
@@ -197,7 +197,7 @@ fn product_json(r: &rusqlite::Row<'_>, sees: Sees) -> rusqlite::Result<Value> {
     Ok(v)
 }
 
-fn load_product(c: &Connection, ws: &str, id: &str, sees: Sees) -> ApiResult<Value> {
+pub(crate) fn load_product(c: &Connection, ws: &str, id: &str, sees: Sees) -> ApiResult<Value> {
     c.query_row(&format!("SELECT {COLS} {FROM} WHERE p.workspace_id = ?1 AND p.id = ?2"), params![ws, id], |r| {
         product_json(r, sees)
     })
@@ -316,6 +316,9 @@ fn godown_status(c: &Connection, ws: &str) -> rusqlite::Result<Value> {
     .unwrap_or_else(|| json!({ "read_at": null, "error": null, "error_at": null })))
 }
 
+/// godown, batch, closing quantity, closing value, expiry, made on.
+type GodownRow = (String, String, i64, i64, Option<String>, Option<String>);
+
 pub async fn get_product(State(state): State<AppState>, ctx: WsCtx, Path((_ws, id)): Path<(String, String)>) -> ApiResult<Json<Value>> {
     ctx.require("inventory", "view")?;
     let sees = Sees::of(&ctx);
@@ -327,7 +330,7 @@ pub async fn get_product(State(state): State<AppState>, ctx: WsCtx, Path((_ws, i
                 let today = books::india_today(now_ms());
                 // Stock by godown and batch, read with the stock item's name (Tally's key on vouchers).
                 if let Some(item) = p["tally"]["item"].as_str().map(str::to_string) {
-                    let rows: Vec<(String, String, i64, i64, Option<String>, Option<String>)> = c
+                    let rows: Vec<GodownRow> = c
                         .prepare(
                             "SELECT godown, batch, closing_qty, closing_paise, expiry, made_on FROM tally_godown_stock
                              WHERE workspace_id = ?1 AND item = ?2 ORDER BY godown COLLATE NOCASE, (expiry IS NULL), expiry, batch",
@@ -394,7 +397,7 @@ pub async fn get_product(State(state): State<AppState>, ctx: WsCtx, Path((_ws, i
         .await
 }
 
-fn images(c: &Connection, product: &str) -> rusqlite::Result<Vec<Value>> {
+pub(crate) fn images(c: &Connection, product: &str) -> rusqlite::Result<Vec<Value>> {
     c.prepare(
         "SELECT id, mime, size_bytes, created_at FROM product_image
          WHERE product_id = ?1 AND removed_at IS NULL ORDER BY sort, created_at",

@@ -28,6 +28,8 @@ pub struct Master {
     pub opening_bill: Option<(String, String, String)>,
     /// Stock items: closing quantity as Tally writes it (" 10 Nos" when unset).
     pub qty: Option<String>,
+    /// Stock items: more XML inside the item, as Tally writes it (price lists, GST details).
+    pub extra: String,
     pub deleted: bool,
 }
 
@@ -114,6 +116,7 @@ impl Model {
             gstin: None,
             opening_bill: None,
             qty: None,
+            extra: String::new(),
             deleted: false,
         });
         self.masters.last_mut().unwrap()
@@ -520,7 +523,8 @@ fn master_xml(x: &Master, flavor: Flavor) -> String {
                 esc(qty.split_whitespace().nth(1).unwrap_or("Nos")),
                 qty,
                 debit(&x.closing)
-            ))
+            ));
+            s.push_str(&x.extra);
         }
         _ => {}
     }

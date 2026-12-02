@@ -91,6 +91,8 @@ impl MasterKind {
                     "CLOSINGBALANCE",
                     "CLOSINGVALUE",
                     "GSTDETAILS",
+                    "STANDARDPRICELIST",
+                    "FULLPRICELIST",
                 ]);
                 if product == Product::TallyPrime {
                     f.push("HSNDETAILS");

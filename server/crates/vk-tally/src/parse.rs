@@ -228,10 +228,45 @@ pub fn stock_items(root: &Node) -> Vec<StockItem> {
                 opening_value: money(n, "OPENINGVALUE"),
                 closing_qty,
                 closing_value: money(n, "CLOSINGVALUE"),
+                prices: item_prices(n),
             }
         })
         .filter(|s| !s.head.guid.is_empty())
         .collect()
+}
+
+/// Tally's standard selling prices and price-level prices of one stock item.
+///
+/// ```xml
+/// <STANDARDPRICELIST.LIST><DATE>20260401</DATE><RATE>120.00/Nos</RATE></STANDARDPRICELIST.LIST>
+/// <FULLPRICELIST.LIST><DATE>20260401</DATE><PRICELEVEL>Wholesale</PRICELEVEL>
+///   <PRICELEVELLIST.LIST><DATE>20260401</DATE><RATE>100.00/Nos</RATE><DISCOUNT>2</DISCOUNT>
+///     <STARTINGFROM> 10 Nos</STARTINGFROM><ENDINGAT> 50 Nos</ENDINGAT></PRICELEVELLIST.LIST>
+/// </FULLPRICELIST.LIST>
+/// ```
+pub fn item_prices(n: &Node) -> Vec<ItemPrice> {
+    let mut out = Vec::new();
+    for sp in n.all("STANDARDPRICELIST.LIST") {
+        if let Some((rate, unit)) = sp.text_of("RATE").and_then(rate).filter(|(r, _)| *r != 0) {
+            out.push(ItemPrice { level: None, date: date_field(sp, "DATE"), rate: rate.abs(), unit, from_qty: 0, discount_bp: None });
+        }
+    }
+    for fp in n.all("FULLPRICELIST.LIST") {
+        let Some(level) = fp.text_of("PRICELEVEL").map(str::trim).filter(|l| !l.is_empty()) else { continue };
+        let outer_date = date_field(fp, "DATE");
+        for pl in fp.all("PRICELEVELLIST.LIST") {
+            let Some((rate, unit)) = pl.text_of("RATE").and_then(rate).filter(|(r, _)| *r != 0) else { continue };
+            out.push(ItemPrice {
+                level: Some(level.to_string()),
+                date: date_field(pl, "DATE").or_else(|| outer_date.clone()),
+                rate: rate.abs(),
+                unit,
+                from_qty: pl.text_of("STARTINGFROM").and_then(quantity).map(|(q, _)| q.max(0)).unwrap_or(0),
+                discount_bp: pl.text_of("DISCOUNT").and_then(percent_bp).filter(|d| *d != 0),
+            });
+        }
+    }
+    out
 }
 
 /// A date field that may carry the date as text or in a `P` attribute ("1-Jan-2026").

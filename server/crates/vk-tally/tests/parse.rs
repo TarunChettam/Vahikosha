@@ -54,6 +54,18 @@ fn stock_items_get_hsn_and_the_integrated_gst_rate() {
     assert_eq!(s[1].hsn.as_deref(), Some("8539"));
     assert_eq!(s[1].gst_rate_bp, Some(1200));
     assert_eq!(s[1].closing_qty, 250_500);
+    assert!(s[1].prices.is_empty());
+}
+
+#[test]
+fn stock_item_prices_standard_and_price_levels() {
+    let s = parse::stock_items(&load("prime_stock_items.xml"));
+    let p = &s[0].prices;
+    assert_eq!(p.len(), 4);
+    assert_eq!((p[0].level.as_deref(), p[0].date.as_deref(), p[0].rate, p[0].unit.as_str()), (None, Some("2025-04-01"), 260_000, "Nos"));
+    assert_eq!((p[1].date.as_deref(), p[1].rate), (Some("2026-04-01"), 285_000));
+    assert_eq!((p[2].level.as_deref(), p[2].rate, p[2].from_qty, p[2].discount_bp), (Some("Dealer"), 245_000, 0, None));
+    assert_eq!((p[3].rate, p[3].from_qty, p[3].discount_bp), (240_000, 10_000, Some(200)));
 }
 
 #[test]

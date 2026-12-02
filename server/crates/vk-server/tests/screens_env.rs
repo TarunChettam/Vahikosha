@@ -11,6 +11,23 @@ use common::books_env::{Books, days_ago};
 use common::fake_tally::{Batch, Item, line};
 use serde_json::json;
 
+const GST18: &str = "<GSTDETAILS.LIST><APPLICABLEFROM TYPE=\"Date\">20230401</APPLICABLEFROM><STATEWISEDETAILS.LIST>\
+    <RATEDETAILS.LIST><GSTRATEDUTYHEAD TYPE=\"String\">IGST</GSTRATEDUTYHEAD><GSTRATE TYPE=\"Number\"> 18</GSTRATE></RATEDETAILS.LIST>\
+    </STATEWISEDETAILS.LIST></GSTDETAILS.LIST>";
+
+/// Tally's standard selling price, and a Dealer price level when given (before GST).
+fn tally_prices(from: &str, unit: &str, standard: &str, dealer: Option<&str>) -> String {
+    let mut x = format!("{GST18}<STANDARDPRICELIST.LIST><DATE TYPE=\"Date\">{from}</DATE><RATE TYPE=\"Rate\">{standard}/{unit}</RATE></STANDARDPRICELIST.LIST>");
+    if let Some(d) = dealer {
+        x.push_str(&format!(
+            "<FULLPRICELIST.LIST><DATE TYPE=\"Date\">{from}</DATE><PRICELEVEL TYPE=\"String\">Dealer</PRICELEVEL>\
+             <PRICELEVELLIST.LIST><DATE TYPE=\"Date\">{from}</DATE><RATE TYPE=\"Rate\">{d}/{unit}</RATE><STARTINGFROM TYPE=\"Quantity\"></STARTINGFROM></PRICELEVELLIST.LIST>\
+             </FULLPRICELIST.LIST>"
+        ));
+    }
+    x
+}
+
 #[tokio::test]
 #[ignore]
 async fn demo_business_for_screenshots() {
@@ -109,10 +126,22 @@ async fn demo_business_for_screenshots() {
         for g in ["Main Location", "Mysuru Godown", "Hunsur Branch"] {
             m.add_master("GODOWN", g, "&#4; Primary");
         }
+        let from = vk_tally::value::tally_date(&days_ago(300)).replace('-', "");
+        let prices = |name: &str| match name {
+            "Asian Royale Emulsion 4L" => tally_prices(&from, "Ltr", "1750.00", Some("1620.00")),
+            "Asian Royale Emulsion 20L" => tally_prices(&from, "Ltr", "8400.00", Some("7900.00")),
+            "GI Bolt M8 x 50" => tally_prices(&from, "Nos", "10.00", Some("9.00")),
+            "CPVC Pipe 1 inch 3m" => tally_prices(&from, "Nos", "340.00", Some("310.00")),
+            "Brass Gate Valve 15mm" => tally_prices(&from, "Nos", "560.00", None),
+            "Modular Switch 6A" => tally_prices(&from, "Nos", "95.00", None),
+            "Vitrified Tile 600x600" => tally_prices(&from, "Nos", "260.00", Some("240.00")),
+            _ => tally_prices(&from, "Bag", "850.00", None),
+        };
         for (name, group, q, v) in stock {
             let x = m.add_master("STOCKITEM", name, group);
             x.qty = Some(q.into());
             x.closing = v.into();
+            x.extra = prices(name);
         }
         let batch = |item: &str, godown: &str, batch: &str, qty: &str, value: &str, expiry: Option<&str>| Batch {
             item: item.into(), godown: godown.into(), batch: batch.into(), qty: qty.into(), value: value.into(), expiry: expiry.map(str::to_string),
@@ -138,6 +167,14 @@ async fn demo_business_for_screenshots() {
             (18, "Ganesh Agencies", "S-214", item("Asian Royale Emulsion 4L", "8 Ltr", "1700.00/Ltr", "13600.00"), "13600.00"),
             (9, "Sri Durga Hardware", "S-222", item("GI Bolt M8 x 50", "500 Nos", "9.50/Nos", "4750.00"), "4750.00"),
             (4, "Hampi Tiles", "S-229", item("Vitrified Tile 600x600", "120 Nos", "245.00/Nos", "29400.00"), "29400.00"),
+            (95, "Ganesh Agencies", "S-150", item("Asian Royale Emulsion 4L", "16 Ltr", "1600.00/Ltr", "25600.00"), "25600.00"),
+            (60, "Ganesh Agencies", "S-178", item("Asian Royale Emulsion 4L", "12 Ltr", "1650.00/Ltr", "19800.00"), "19800.00"),
+            (210, "Ganesh Agencies", "S-102", item("Wall Putty 40kg", "10 Bag", "780.00/Bag", "7800.00"), "7800.00"),
+            (180, "Ganesh Agencies", "S-118", item("Wall Putty 40kg", "8 Bag", "790.00/Bag", "6320.00"), "6320.00"),
+            (150, "Ganesh Agencies", "S-131", item("Wall Putty 40kg", "12 Bag", "800.00/Bag", "9600.00"), "9600.00"),
+            (25, "Ganesh Agencies", "S-210", item("CPVC Pipe 1 inch 3m", "30 Nos", "305.00/Nos", "9150.00"), "9150.00"),
+            (70, "Ganesh Agencies", "S-170", item("GI Bolt M8 x 50", "1000 Nos", "9.20/Nos", "9200.00"), "9200.00"),
+            (11, "Ganesh Agencies", "S-219", item("GI Bolt M8 x 50", "800 Nos", "9.00/Nos", "7200.00"), "7200.00"),
         ] {
             let d = days_ago(age);
             m.add_voucher(&d, "Sales", no, Some(party),
@@ -163,6 +200,7 @@ async fn demo_business_for_screenshots() {
         .post("/products", &b.owner, json!({ "name": "Weatherproof Exterior 10L", "unit": "Ltr", "hsn": "3209", "gst_rate_bp": 1800, "brand": "Asian Paints", "pack_size": "10 Ltr bucket", "mrp_paise": 640_000 }))
         .await;
     assert_eq!(st, StatusCode::OK, "{v}");
+    let weather = v["id"].as_str().unwrap().to_string();
     if let Ok(dir) = std::env::var("VK_SCREENS_PHOTOS") {
         use base64::Engine;
         let b64 = base64::engine::general_purpose::STANDARD;
@@ -181,10 +219,68 @@ async fn demo_business_for_screenshots() {
     let (_, sales_t) = b.member("meena", "Meena S", "salesperson").await;
     let product = pid("Asian Royale Emulsion 4L");
 
+    // Phase 4b: Tally's prices brought in once, a Dealer list for Ganesh, its own price on one
+    // product, a price rise starting next week, and a catalogue shared as a link.
+    let (st, v) = b.post("/prices/from-tally", &b.owner, json!({ "confirm": true })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (_, lists) = b.get("/price-lists", &b.owner).await;
+    let list_id = |name: &str| lists["lists"].as_array().unwrap().iter().find(|l| l["name"] == name).unwrap_or_else(|| panic!("{lists}"))["id"].as_str().unwrap().to_string();
+    let standard = list_id("Standard price (from Tally)");
+    let dealer = list_id("Dealer");
+    let version = lists["lists"].as_array().unwrap().iter().find(|l| l["id"] == standard.as_str()).unwrap()["version"].clone();
+    let (st, v) = b.patch(&format!("/price-lists/{standard}"), &b.owner, json!({ "name": "Retail", "note": "Counter and walk-in customers", "version": version })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (st, v) = b
+        .post("/price-lists", &b.owner, json!({ "name": "Project (with GST)", "gst_mode": "with", "note": "Builders and contractors, quoted with GST" }))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let project = v["id"].as_str().unwrap().to_string();
+    let (st, v) = b
+        .post(&format!("/price-lists/{project}/prices"), &b.owner, json!({ "items": [
+            { "product_id": pid("Vitrified Tile 600x600"), "price_paise": 27_500 },
+            { "product_id": pid("CPVC Pipe 1 inch 3m"), "price_paise": 38_000 },
+            { "product_id": pid("Asian Royale Emulsion 20L"), "price_paise": 980_000 },
+        ], "reason": "Project rates for this quarter" }))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (st, v) = b
+        .post(&format!("/price-lists/{standard}/prices"), &b.owner, json!({ "items": [
+            { "product_id": weather.clone(), "price_paise": 520_000 },
+        ], "reason": "New product" }))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let next_week = vk_server::api::books::add_days(&today, 7).unwrap();
+    let (st, v) = b
+        .post(&format!("/price-lists/{standard}/prices"), &b.owner, json!({ "items": [
+            { "product_id": pid("Asian Royale Emulsion 4L"), "price_paise": 185_000 },
+            { "product_id": pid("Asian Royale Emulsion 20L"), "price_paise": 880_000 },
+        ], "starts_on": next_week, "reason": "Asian Paints price rise" }))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (st, v) = b.put(&format!("/parties/{gid}/price-list"), &b.owner, json!({ "list_id": dealer })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (st, v) = b
+        .post(&format!("/parties/{gid}/prices"), &b.owner, json!({ "product_id": pid("GI Bolt M8 x 50"), "price_paise": 850, "gst_mode": "before", "reason": "Yearly deal on bolts" }))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (st, share) = b
+        .post("/catalogue-shares", &b.owner, json!({
+            "title": "Asian Paints and plumbing", "note": "Rates before GST. Call 98450 12345 to order.",
+            "product_ids": [pid("Asian Royale Emulsion 4L"), pid("Asian Royale Emulsion 20L"), weather.clone(), pid("CPVC Pipe 1 inch 3m"), pid("Brass Gate Valve 15mm"), pid("Vitrified Tile 600x600")],
+            "price_mode": "list", "list_id": standard, "show_stock": true,
+        }))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{share}");
+    let (st, v) = b
+        .post("/catalogue-shares", &b.owner, json!({ "title": "Tiles for Hampi site", "product_ids": [pid("Vitrified Tile 600x600")], "price_mode": "none" }))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    b.patch(&format!("/catalogue-shares/{}", v["id"].as_str().unwrap()), &b.owner, json!({ "link_on": false })).await;
+
     let app = vk_server::api::router(b.h.state.clone());
     let l = tokio::net::TcpListener::bind("127.0.0.1:8480").await.expect("port 8480 is free");
     let out = std::env::var("VK_SCREENS_OUT").unwrap_or_else(|_| "screens-env.json".into());
-    std::fs::write(&out, json!({ "ws": b.ws, "owner": b.owner, "collector": ravi_t, "party": gid, "sales": sales_t, "product": product }).to_string()).unwrap();
+    std::fs::write(&out, json!({ "ws": b.ws, "owner": b.owner, "collector": ravi_t, "party": gid, "sales": sales_t, "product": product, "token": share["token"], "dealer": dealer, "retail": standard }).to_string()).unwrap();
     println!("serving on 127.0.0.1:8480, tokens in {out}");
     let serve = axum::serve(l, app.into_make_service_with_connect_info::<std::net::SocketAddr>());
     let _ = tokio::time::timeout(std::time::Duration::from_secs(1200), serve).await;
