@@ -23,8 +23,10 @@ export type Session = {
   partyId: string | null;
   /** Open one party's page (null goes back to the list). */
   openParty: (id: string | null) => void;
-  /** Go to another section. */
-  go: (section: import("./nav").SectionId) => void;
+  /** Go to another section, optionally to one of its tabs. */
+  go: (section: import("./nav").SectionId, tab?: string) => void;
+  /** The tab asked for by the last go(), if any. */
+  tab: string | null;
   signOut: () => void;
 };
 

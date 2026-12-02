@@ -15,7 +15,7 @@ const MESSAGES: Record<string, string> = {
   network: "Cannot reach Vahikosha. Check your internet connection.",
 };
 
-export function SignIn({ status, onSignedIn, onPending, onForget }: { status: Status; onSignedIn: (o: LoginOutcome, loginId: string, password: string) => void; onPending: () => void; onForget: () => void }) {
+export function SignIn({ status, onSignedIn, onPending, onForget, onOffline }: { status: Status; onSignedIn: (o: LoginOutcome, loginId: string, password: string) => void; onPending: () => void; onForget: () => void; onOffline?: () => void }) {
   const [loginId, setLoginId] = useState(status.link?.last_login_id ?? "");
   const [password, setPassword] = useState("");
   const [appCode, setAppCode] = useState("");
@@ -89,6 +89,11 @@ export function SignIn({ status, onSignedIn, onPending, onForget }: { status: St
               />
             )}
           </Field>
+        ) : null}
+        {onOffline && error?.code === "network" ? (
+          <Banner tone="info" title="No connection" action={<Button size="sm" icon="offline" onClick={onOffline}>Work offline</Button>}>
+            You can still write receipts and notes for your parties on this phone. They are sent when you are back online.
+          </Banner>
         ) : null}
         <div className="panel-actions">
           <Button variant="ghost" onClick={() => setConfirmForget(true)}>Disconnect this device</Button>

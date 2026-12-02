@@ -80,6 +80,8 @@ export interface Bridge {
   signIn(loginId: string, password: string, appCode: string | null): Promise<LoginOutcome>;
   signOut(): Promise<void>;
   api<T = unknown>(method: Method, path: string, body?: unknown): Promise<T>;
+  /** A file from the API (needs the sign-in), for opening or saving. */
+  download(path: string): Promise<Blob>;
   /** Forget this browser's link to Vahikosha (a new pairing code is needed to use it again). */
   forgetDevice(): Promise<void>;
 }

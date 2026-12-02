@@ -270,6 +270,13 @@ export const webBridge: Bridge = {
     if (!getToken()) return Promise.reject(new BridgeError("not_signed_in", "Please sign in again."));
     return http(method, path, body);
   },
+  async download(path) {
+    const token = getToken();
+    if (!token) throw new BridgeError("not_signed_in", "Please sign in again.");
+    const resp = await fetch(`/api/v1${path}`, { headers: { authorization: `Bearer ${token}` }, credentials: "omit", cache: "no-store" });
+    if (!resp.ok) throw new BridgeError("error", "The file could not be opened.", resp.status);
+    return resp.blob();
+  },
   async forgetDevice() {
     setToken(null);
     setLink(null);

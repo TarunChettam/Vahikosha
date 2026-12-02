@@ -1,0 +1,210 @@
+// Offline work on a phone: the collector's parties and bills, and receipts and follow-up notes
+// written with no signal, kept until they reach the server.
+//
+// Everything is kept in this browser's IndexedDB, encrypted (AES-GCM) with a key made from the
+// person's password (PBKDF2, 310,000 rounds). The key is never stored on its own: while signed in,
+// a copy that cannot be exported is kept until sign-out; with no signal and no sign-in, the
+// password unlocks it again. Each entry carries an ID made on the phone, so sending it twice
+// still makes one entry.
+
+const DB = "vk-offline";
+const STORE = "kv";
+const ROUNDS = 310_000;
+const CHECK = "vahikosha-offline-v1";
+
+export type PackParty = { id: string; name: string; phone: string | null; bills: { bill: string; pending_paise: number; due_date: string | null; overdue_days: number }[] };
+export type Pack = {
+  made_at: number; today: string; workspace_id: string; workspace_name: string;
+  parties: PackParty[]; cash_bank_ledgers: string[]; expense_ledgers: string[]; default_cash_ledger: string | null;
+};
+export type OutboxItem = {
+  id: string;
+  type: "receipt" | "follow_up";
+  workspace_id: string;
+  party: { id: string; name: string };
+  body: Record<string, unknown>;
+  created_at: number;
+  /** Why the server refused it (it stays until someone fixes or removes it). */
+  error?: string;
+};
+export type OfflineData = { pack: Pack | null; outbox: OutboxItem[] };
+
+type Meta = { salt: number[]; iv: number[]; check: number[] };
+type Blob_ = { iv: number[]; data: number[] };
+
+function db(): Promise<IDBDatabase> {
+  return new Promise((ok, fail) => {
+    const r = indexedDB.open(DB, 1);
+    r.onupgradeneeded = () => r.result.createObjectStore(STORE);
+    r.onsuccess = () => ok(r.result);
+    r.onerror = () => fail(r.error);
+  });
+}
+async function get<T>(key: string): Promise<T | undefined> {
+  const d = await db();
+  return new Promise((ok, fail) => {
+    const r = d.transaction(STORE).objectStore(STORE).get(key);
+    r.onsuccess = () => ok(r.result as T | undefined);
+    r.onerror = () => fail(r.error);
+  });
+}
+async function put(key: string, v: unknown): Promise<void> {
+  const d = await db();
+  return new Promise((ok, fail) => {
+    const t = d.transaction(STORE, "readwrite");
+    t.objectStore(STORE).put(v, key);
+    t.oncomplete = () => ok();
+    t.onerror = () => fail(t.error);
+  });
+}
+async function del(key: string): Promise<void> {
+  const d = await db();
+  return new Promise((ok, fail) => {
+    const t = d.transaction(STORE, "readwrite");
+    t.objectStore(STORE).delete(key);
+    t.oncomplete = () => ok();
+    t.onerror = () => fail(t.error);
+  });
+}
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+const norm = (login: string) => login.trim().toLowerCase();
+
+async function derive(password: string, salt: Uint8Array): Promise<CryptoKey> {
+  const base = await crypto.subtle.importKey("raw", enc.encode(password), "PBKDF2", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey({ name: "PBKDF2", hash: "SHA-256", salt: salt as BufferSource, iterations: ROUNDS }, base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+}
+async function seal(key: CryptoKey, text: string): Promise<Blob_> {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const data = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, enc.encode(text)));
+  return { iv: [...iv], data: [...data] };
+}
+async function open_(key: CryptoKey, b: Blob_): Promise<string> {
+  const out = await crypto.subtle.decrypt({ name: "AES-GCM", iv: new Uint8Array(b.iv) }, key, new Uint8Array(b.data));
+  return dec.decode(out);
+}
+
+let live: { login: string; key: CryptoKey } | null = null;
+
+/** After a sign-in: make (or check) this person's offline key from their password. */
+export async function prepare(login: string, password: string): Promise<void> {
+  const l = norm(login);
+  try {
+    const meta = await get<Meta>(`meta:${l}`);
+    if (meta) {
+      const key = await derive(password, new Uint8Array(meta.salt));
+      try {
+        if ((await open_(key, { iv: meta.iv, data: meta.check })) === CHECK) {
+          live = { login: l, key };
+          await put("session", live);
+          return;
+        }
+      } catch {
+        // The password changed since: the old offline copy cannot be read any more.
+      }
+      await del(`data:${l}`);
+    }
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const key = await derive(password, salt);
+    const check = await seal(key, CHECK);
+    await put(`meta:${l}`, { salt: [...salt], iv: check.iv, check: check.data });
+    live = { login: l, key };
+    await put("session", live);
+  } catch {
+    live = null; // Offline work is a convenience; sign-in goes on without it.
+  }
+}
+
+/** With no signal: unlock with the password. */
+export async function unlock(login: string, password: string): Promise<boolean> {
+  const l = norm(login);
+  const meta = await get<Meta>(`meta:${l}`);
+  if (!meta) return false;
+  const key = await derive(password, new Uint8Array(meta.salt));
+  try {
+    if ((await open_(key, { iv: meta.iv, data: meta.check })) !== CHECK) return false;
+  } catch {
+    return false;
+  }
+  live = { login: l, key };
+  return true;
+}
+
+async function current(): Promise<{ login: string; key: CryptoKey } | null> {
+  if (live) return live;
+  const s = await get<{ login: string; key: CryptoKey }>("session").catch(() => undefined);
+  live = s ?? null;
+  return live;
+}
+
+export async function isUnlocked() {
+  return (await current()) !== null;
+}
+
+/** On sign-out the session copy of the key goes; the encrypted data stays for next time. */
+export async function lock() {
+  live = null;
+  await del("session").catch(() => undefined);
+}
+
+export async function hasData(login: string | null | undefined): Promise<boolean> {
+  if (!login) return false;
+  return !!(await get(`data:${norm(login)}`).catch(() => undefined));
+}
+
+export async function load(): Promise<OfflineData> {
+  const c = await current();
+  if (!c) return { pack: null, outbox: [] };
+  const b = await get<Blob_>(`data:${c.login}`);
+  if (!b) return { pack: null, outbox: [] };
+  try {
+    return JSON.parse(await open_(c.key, b)) as OfflineData;
+  } catch {
+    return { pack: null, outbox: [] };
+  }
+}
+
+async function save(d: OfflineData) {
+  const c = await current();
+  if (!c) throw new Error("Offline work is locked. Sign in again.");
+  await put(`data:${c.login}`, await seal(c.key, JSON.stringify(d)));
+}
+
+// One change at a time, so two quick saves never lose each other.
+let chain: Promise<unknown> = Promise.resolve();
+export function update(f: (d: OfflineData) => OfflineData): Promise<OfflineData> {
+  const next = chain.then(async () => {
+    const d = f(await load());
+    await save(d);
+    return d;
+  });
+  chain = next.catch(() => undefined);
+  return next;
+}
+
+export const setPack = (pack: Pack) => update((d) => ({ ...d, pack }));
+export const addToOutbox = (item: OutboxItem) => update((d) => ({ ...d, outbox: [...d.outbox.filter((x) => x.id !== item.id), item] }));
+export const removeFromOutbox = (id: string) => update((d) => ({ ...d, outbox: d.outbox.filter((x) => x.id !== id) }));
+
+/** Send what was written offline. Stops at the first network failure; a refusal is kept with
+ *  the server's reason. Returns how many went. */
+export async function flush(api: <T>(method: "POST", path: string, body: unknown) => Promise<T>, workspaceId: string): Promise<{ sent: number; refused: number }> {
+  const { outbox } = await load();
+  let sent = 0;
+  let refused = 0;
+  for (const it of outbox.filter((x) => x.workspace_id === workspaceId && !x.error)) {
+    const path = it.type === "receipt" ? `/w/${it.workspace_id}/money/entries` : `/w/${it.workspace_id}/follow-ups`;
+    try {
+      await api("POST", path, { ...it.body, id: it.id, offline: true });
+      await removeFromOutbox(it.id);
+      sent++;
+    } catch (e) {
+      const err = e as { code?: string; message?: string; status?: number };
+      if (err.code === "network" || !err.status || err.status >= 500) break;
+      refused++;
+      await update((d) => ({ ...d, outbox: d.outbox.map((x) => (x.id === it.id ? { ...x, error: err.message ?? "Refused" } : x)) }));
+    }
+  }
+  return { sent, refused };
+}

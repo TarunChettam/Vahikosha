@@ -16,6 +16,7 @@ export type Lists = { groups: { id: string; name: string; parties: number }[]; t
 export type BillRow = {
   ledger: string; bill: string; pending_paise: number; side: "receivable" | "payable"; bill_date: string | null; due_date: string | null;
   days_old: number | null; overdue_days: number; bucket: string; disputed: boolean; party: PartyRef | null;
+  received_not_in_tally_paise?: number;
 };
 
 export type FollowUp = {

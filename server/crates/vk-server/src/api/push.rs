@@ -20,6 +20,7 @@ use vk_tally::push::{VoucherDraft, voucher_import};
 use vk_tally::wire::{PushJob, PushResult};
 
 use super::connector::ConnectorCtx;
+use super::money;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use crate::tally::{self, load_link};
@@ -40,6 +41,11 @@ fn push_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "result_at": r.get::<_, Option<i64>>(7)?,
         "voucher_number": r.get::<_, Option<String>>(8)?,
         "error": r.get::<_, Option<String>>(9)?,
+        "explained": r.get::<_, Option<String>>(9)?.as_deref().map(vk_tally::push::explain_error),
+        "kind": r.get::<_, String>(10)?,
+        "lookup_name": r.get::<_, Option<String>>(11)?,
+        "depends_on": r.get::<_, Option<String>>(12)?,
+        "label": r.get::<_, Option<String>>(13)?,
     }))
 }
 
@@ -51,7 +57,11 @@ pub async fn list_pushes(State(state): State<AppState>, ctx: WsCtx) -> ApiResult
             let rows = s.store.read(|c| {
                 c.prepare(
                     "SELECT p.id, p.entry_type, p.entry_id, p.status, u.display_name, p.requested_at, p.attempts, p.result_at,
-                            p.voucher_number, p.error
+                            p.voucher_number, p.error, p.kind, p.lookup_name, p.depends_on,
+                            CASE WHEN p.entry_type = 'money_entry' THEN
+                                (SELECT CASE e.kind WHEN 'receipt' THEN 'R-' WHEN 'payment' THEN 'P-' ELSE 'E-' END || e.number
+                                        || IFNULL(' · ' || (SELECT name FROM party WHERE id = e.party_id), IFNULL(' · ' || e.expense_ledger, ''))
+                                 FROM money_entry e WHERE e.id = p.entry_id) END
                      FROM tally_push p LEFT JOIN app_user u ON u.id = p.requested_by
                      WHERE p.workspace_id = ?1 ORDER BY p.requested_at DESC LIMIT 200",
                 )?
@@ -169,10 +179,12 @@ pub async fn connector_jobs(
         .db(move |s| {
             Ok(Json(s.store.read(|c| {
                 c.prepare(
-                    "SELECT p.id, p.xml, p.status, p.remote_id FROM tally_push p JOIN tally_link l ON l.workspace_id = p.workspace_id
+                    "SELECT p.id, p.xml, p.status, p.remote_id, p.kind, p.lookup_name FROM tally_push p JOIN tally_link l ON l.workspace_id = p.workspace_id
                      WHERE p.workspace_id = ?1 AND l.push_enabled = 1
                        AND (p.status = 'queued' OR (p.status = 'sent' AND p.sent_at < ?2))
-                     ORDER BY p.requested_at LIMIT 20",
+                       -- A voucher for a new party waits until its ledger is created in Tally.
+                       AND (p.depends_on IS NULL OR EXISTS (SELECT 1 FROM tally_push d WHERE d.id = p.depends_on AND d.status = 'created'))
+                     ORDER BY p.kind = 'voucher', p.requested_at LIMIT 20",
                 )?
                 .query_map(params![ctx.workspace_id, now_ms() - SENT_TIMEOUT_MS], |r| {
                     Ok(PushJob {
@@ -180,6 +192,8 @@ pub async fn connector_jobs(
                         xml: r.get(1)?,
                         retry: r.get::<_, String>(2)? == "sent",
                         remote_id: r.get(3)?,
+                        kind: r.get(4)?,
+                        lookup_name: r.get(5)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()
@@ -232,6 +246,27 @@ pub async fn connector_result(
                 if n == 0 {
                     return Err(ApiError::Conflict("this push is already finished".into()));
                 }
+                let (entry_type, entry_id, kind): (String, String, String) =
+                    tx.query_row("SELECT entry_type, entry_id, kind FROM tally_push WHERE id = ?1", [&id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                if status == "created" && entry_type == money::ENTRY_TYPE {
+                    tx.execute(
+                        "UPDATE money_entry SET status = 'pushed', tally_voucher_number = ?3, tally_master_id = ?4, pushed_at = ?5,
+                            updated_at = ?5, version = version + 1
+                         WHERE id = ?1 AND workspace_id = ?2 AND status IN ('submitted', 'checked')",
+                        params![entry_id, ctx.workspace_id, number, master_id, now],
+                    )?;
+                }
+                if status == "refused" && kind == "ledger" {
+                    // Entries waiting for this party's ledger cannot go either.
+                    tx.execute(
+                        "UPDATE tally_push SET status = 'refused', result_at = ?3, error = ?4
+                         WHERE workspace_id = ?1 AND depends_on = ?2 AND status = 'queued'",
+                        params![
+                            ctx.workspace_id, id, now,
+                            format!("The party's ledger could not be created in Tally: {}", error.as_deref().unwrap_or_default())
+                        ],
+                    )?;
+                }
                 audit::append(
                     tx,
                     &AuditEntry {
@@ -245,6 +280,36 @@ pub async fn connector_result(
                     },
                 )?;
                 Ok(Json(json!({ "ok": true })))
+            })
+        })
+        .await
+}
+
+/// Take back a push that has not left for Tally yet. A party ledger taken back takes the entries
+/// waiting for it along.
+pub async fn cancel_push(State(state): State<AppState>, ctx: WsCtx, Path((_ws, id)): Path<(String, String)>) -> ApiResult<Json<Value>> {
+    ctx.require("tally", "approve")?;
+    state
+        .db(move |s| {
+            s.store.write(|tx| {
+                let now = now_ms();
+                let n = tx.execute(
+                    "UPDATE tally_push SET status = 'cancelled', cancelled_by = ?3, result_at = ?4
+                     WHERE id = ?1 AND workspace_id = ?2 AND status = 'queued'",
+                    params![id, ctx.workspace_id, ctx.auth.user_id, now],
+                )?;
+                if n == 0 {
+                    return Err(ApiError::Conflict(
+                        "this push has already gone to the Tally PC (or finished), so it cannot be taken back here".into(),
+                    ));
+                }
+                let also = tx.execute(
+                    "UPDATE tally_push SET status = 'cancelled', cancelled_by = ?3, result_at = ?4
+                     WHERE workspace_id = ?2 AND depends_on = ?1 AND status = 'queued'",
+                    params![id, ctx.workspace_id, ctx.auth.user_id, now],
+                )?;
+                ctx.audit(tx, "tally.push_taken_back", "tally_push", Some(&id), json!({ "with_waiting": also }))?;
+                Ok(Json(json!({ "ok": true, "also_taken_back": also })))
             })
         })
         .await

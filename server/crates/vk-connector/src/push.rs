@@ -18,6 +18,11 @@ pub async fn run(tally: &TallyClient, server: &Server) -> Result<usize, SyncErro
     let mut done = 0;
     for job in jobs {
         let company = company_of(&job.xml).unwrap_or_default();
+        if job.kind == "ledger" {
+            ledger(tally, server, &job, &company).await?;
+            done += 1;
+            continue;
+        }
         if job.retry
             && let Some((master_id, number)) =
                 tally.find_by_remote_id(&company, &job.remote_id).await?
@@ -57,6 +62,36 @@ pub async fn run(tally: &TallyClient, server: &Server) -> Result<usize, SyncErro
         done += 1;
     }
     Ok(done)
+}
+
+/// Create a new party's ledger. Before trying again after a lost answer, look for the ledger by
+/// name, so it is never created twice.
+async fn ledger(
+    tally: &TallyClient,
+    server: &Server,
+    job: &vk_tally::wire::PushJob,
+    company: &str,
+) -> Result<(), SyncError> {
+    let name = job.lookup_name.clone().unwrap_or_default();
+    if job.retry
+        && let Some((_, master_id)) = tally.find_ledger_by_name(company, &name).await?
+    {
+        let r = PushResult::Created { voucher_number: None, master_id: Some(master_id) };
+        server.push_result(&job.id, &r).await?;
+        return Ok(());
+    }
+    server.push_sent(&job.id).await?;
+    let r = tally.import(&job.xml).await?;
+    let result = if (r.created >= 1 || r.altered >= 1) && r.errors == 0 {
+        let found = tally.find_ledger_by_name(company, &name).await.ok().flatten();
+        PushResult::Created { voucher_number: None, master_id: found.map(|f| f.1) }
+    } else {
+        PushResult::Refused {
+            error: r.error_text.unwrap_or_else(|| "Tally did not create the ledger".into()),
+        }
+    };
+    server.push_result(&job.id, &result).await?;
+    Ok(())
 }
 
 /// The company an import request is for (from its SVCURRENTCOMPANY).

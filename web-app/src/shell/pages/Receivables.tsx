@@ -5,31 +5,34 @@ import { dmy, rupees } from "../../ui/money";
 import { useSession } from "../session";
 import { useLoad } from "../useLoad";
 import { FreshnessBadge, type Freshness } from "./Tally";
+import { CashTab, EntriesTab } from "./money/Entries";
 import { Ageing, AgeingBars, BillRow, Bucket, CloseFollowUpDialog, FollowUp, FollowUpRow, inr, Lists, PartyLink, PartyRef } from "./money/shared";
 
 // Payments and receivables: who owes what (and what we owe), by party or by bill, with ageing,
 // read from the Tally copy; and the follow-ups to chase it.
 
-type Tab = "receivable" | "payable" | "follow";
+type Tab = "receivable" | "payable" | "entries" | "cash" | "follow";
 type PartyRow = {
   ledger: string; party: (PartyRef & { collector?: string | null }) | null; bills: number;
-  pending_paise: number; overdue_paise: number; oldest_overdue_days: number; disputed: boolean; buckets: Bucket[];
+  pending_paise: number; overdue_paise: number; oldest_overdue_days: number; disputed: boolean; buckets: Bucket[]; received_not_in_tally_paise?: number;
 };
 type ListResp = { summary: Ageing; today: string; freshness: Freshness; total: number; parties?: PartyRow[]; bills?: BillRow[] };
 
 export function Receivables() {
   const s = useSession();
-  const tabs: { id: Tab; label: string; icon?: "receivables" | "wallet" | "follow-up" }[] = [
+  const tabs: { id: Tab; label: string; icon?: "receivables" | "wallet" | "follow-up" | "receipt" | "collections" }[] = [
     { id: "receivable", label: "To receive", icon: "receivables" },
     { id: "payable", label: "To pay", icon: "wallet" },
+    { id: "entries", label: "Receipts & payments", icon: "receipt" },
+    { id: "cash", label: "Cash with collectors", icon: "collections" },
     ...(s.can("parties") ? [{ id: "follow" as Tab, label: "Follow-ups", icon: "follow-up" as const }] : []),
   ];
-  const [tab, setTab] = useState<Tab>("receivable");
+  const [tab, setTab] = useState<Tab>(s.tab === "entries" || s.tab === "cash" || s.tab === "follow" ? s.tab : "receivable");
   return (
     <div className="page">
       <PageHeader title="Payments & Receivables" subtitle="Pending bills from your Tally copy, with their age and the follow-ups to collect them." />
       <Tabs tabs={tabs} value={tab} onChange={setTab} label="Receivables" />
-      {tab === "follow" ? <FollowUps /> : <Outstanding key={tab} side={tab} />}
+      {tab === "follow" ? <FollowUps /> : tab === "entries" ? <EntriesTab /> : tab === "cash" ? <CashTab /> : <Outstanding key={tab} side={tab} />}
     </div>
   );
 }
@@ -121,7 +124,7 @@ function Outstanding({ side }: { side: "receivable" | "payable" }) {
                   <tr key={p.ledger}>
                     <td>
                       <PartyLink party={p.party} fallback={p.ledger} />
-                      <div className="cell-sub">{p.party?.collector ? `Collector: ${p.party.collector}` : p.party?.phone ?? ""} {p.disputed ? <Badge tone="warning">Disputed bill</Badge> : null}</div>
+                      <div className="cell-sub">{p.party?.collector ? `Collector: ${p.party.collector}` : p.party?.phone ?? ""} {p.disputed ? <Badge tone="warning">Disputed bill</Badge> : null} {p.received_not_in_tally_paise ? <Badge tone="info">{inr(p.received_not_in_tally_paise)} received, not in Tally yet</Badge> : null}</div>
                     </td>
                     <td className="num num-col hide-sm">{p.bills}</td>
                     <td className="num num-col">{rupees(p.pending_paise)}</td>
@@ -145,7 +148,7 @@ function Outstanding({ side }: { side: "receivable" | "payable" }) {
                 {r.data.bills!.map((b) => (
                   <tr key={`${b.ledger}|${b.bill}`}>
                     <td><PartyLink party={b.party} fallback={b.ledger} /></td>
-                    <td className="mono">{b.bill || "On account"} {b.disputed ? <Badge tone="warning">Disputed</Badge> : null}</td>
+                    <td className="mono">{b.bill || "On account"} {b.disputed ? <Badge tone="warning">Disputed</Badge> : null} {b.received_not_in_tally_paise ? <Badge tone="info">{inr(b.received_not_in_tally_paise)} received in Vahikosha</Badge> : null}</td>
                     <td className="num hide-sm">{dmy(b.bill_date)}</td>
                     <td className="num">{dmy(b.due_date)} {b.overdue_days ? <Badge tone="danger">{b.overdue_days} days overdue</Badge> : null}</td>
                     <td className="num num-col">{rupees(b.pending_paise)}</td>
