@@ -14,9 +14,17 @@ export type Session = {
   workspace: Me["workspaces"][number];
   perms: Perm[];
   can: (module: string, action?: string) => boolean;
+  /** How far a permission reaches, or null when the person does not have it. */
+  scope: (module: string, action?: string) => Perm["scope"] | null;
   /** Path under the current workspace, e.g. ws("/members") -> /w/<id>/members */
   ws: (path: string) => string;
   refreshMe: () => Promise<void>;
+  /** The party open on the Parties page, if any. */
+  partyId: string | null;
+  /** Open one party's page (null goes back to the list). */
+  openParty: (id: string | null) => void;
+  /** Go to another section. */
+  go: (section: import("./nav").SectionId) => void;
   signOut: () => void;
 };
 

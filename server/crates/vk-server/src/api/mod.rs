@@ -2,10 +2,14 @@
 
 mod auth_routes;
 pub mod backups;
+pub mod books;
 pub mod connector;
 mod devices;
+pub mod followups;
 mod members;
+pub mod parties;
 pub mod push;
+pub mod receivables;
 pub mod setup;
 pub mod tally;
 mod workspaces;
@@ -92,7 +96,22 @@ pub fn router(state: AppState) -> Router {
             "/tally/pushes",
             get(push::list_pushes).post(push::create_push),
         )
-        .route("/tally/push", put(push::put_push_setting));
+        .route("/tally/push", put(push::put_push_setting))
+        .route("/parties", get(parties::list_parties).post(parties::create_party))
+        .route("/parties/{id}", get(parties::get_party).patch(parties::update_party))
+        .route("/parties/{id}/contacts", post(parties::add_contact))
+        .route("/parties/{id}/contacts/{cid}", patch(parties::update_contact))
+        .route("/parties/{id}/bills", get(parties::party_bills))
+        .route("/parties/{id}/ledger", get(parties::party_ledger))
+        .route("/parties/{id}/activity", get(parties::party_activity))
+        .route("/party-lists", get(parties::list_lists))
+        .route("/party-groups", post(parties::create_group))
+        .route("/territories", post(parties::create_territory))
+        .route("/search", get(parties::search))
+        .route("/follow-ups", get(followups::list).post(followups::create))
+        .route("/follow-ups/{id}/close", post(followups::close))
+        .route("/receivables", get(receivables::list))
+        .route("/dashboard", get(receivables::dashboard));
 
     // The Tally connector's own calls. Uploads of a month of vouchers can be several megabytes.
     let connector = Router::new()

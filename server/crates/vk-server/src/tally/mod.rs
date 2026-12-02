@@ -416,6 +416,10 @@ pub fn finish_run(
             if changed || was_full {
                 crate::api::tally::rebuild_outstanding(tx, ws)?;
             }
+            // Parties follow the ledgers: new debtors and creditors get a party, names follow Tally.
+            if run.counts.get("ledgers").and_then(Value::as_i64).unwrap_or(0) > 0 || was_full {
+                crate::api::parties::refresh_from_tally(tx, ws, now)?;
+            }
             // Keep the query planner's statistics current as the copy grows.
             let _ = tx.execute_batch("PRAGMA optimize;");
         }

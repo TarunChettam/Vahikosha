@@ -78,6 +78,16 @@
     "app-code": "shield-check",
     "refresh": "rotate-cw",
     "forward": "chevron-right",
-    "menu": "menu"
+    "menu": "menu",
+    "phone": "phone",
+    "follow-up": "calendar-clock",
+    "promise": "handshake",
+    "note": "notebook-pen",
+    "contact": "contact-round",
+    "party-group": "tags",
+    "territory": "map",
+    "whatsapp": "message-circle",
+    "wallet": "wallet",
+    "trend": "chart-no-axes-column"
   }
 }

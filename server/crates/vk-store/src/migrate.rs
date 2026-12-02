@@ -43,6 +43,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "browser_devices",
         sql: include_str!("../migrations/0005_browser_devices.sql"),
     },
+    Migration {
+        version: 6,
+        name: "parties",
+        sql: include_str!("../migrations/0006_parties.sql"),
+    },
 ];
 
 pub fn latest_version() -> i64 {

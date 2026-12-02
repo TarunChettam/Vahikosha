@@ -10,6 +10,10 @@ import { Account } from "./pages/Account";
 import { DataManagement } from "./pages/DataManagement";
 import { ComingSoon } from "./pages/ComingSoon";
 import { Tally, TallyChip } from "./pages/Tally";
+import { Parties } from "./pages/Parties";
+import { Receivables } from "./pages/Receivables";
+import { GlobalSearch } from "./GlobalSearch";
+import { PageBoundary } from "./PageBoundary";
 
 const WS_KEY = "vk-last-workspace";
 
@@ -33,6 +37,7 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
   const [wsId, setWsId] = useState<string | null>(null);
   const [perms, setPerms] = useState<Perm[] | null>(null);
   const [section, setSection] = useState<SectionId>("dashboard");
+  const [partyId, setPartyId] = useState<string | null>(null);
   const [health, setHealth] = useState<Health | null>(null);
   const [online, setOnline] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -57,6 +62,7 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
     if (!wsId) return;
     safeSet(WS_KEY, wsId);
     setPerms(null);
+    setPartyId(null);
     bridge
       .api<{ permissions: Perm[] }>("GET", `/w/${wsId}/me/permissions`)
       .then((p) => setPerms(p.permissions))
@@ -104,11 +110,27 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
       workspace,
       perms,
       can: (module, action = "view") => perms.some((p) => p.module === module && p.action === action),
+      scope: (module, action = "view") => {
+        const rank = { own: 0, branch: 1, workspace: 2 } as const;
+        let best: Perm["scope"] | null = null;
+        for (const p of perms) if (p.module === module && p.action === action && (!best || rank[p.scope] > rank[best])) best = p.scope;
+        return best;
+      },
+      partyId,
+      openParty: (id) => {
+        setPartyId(id);
+        if (id) setSection("parties");
+        window.scrollTo?.(0, 0);
+      },
+      go: (id) => {
+        setPartyId(null);
+        setSection(id);
+      },
       ws: (path) => `/w/${wsId}${path}`,
       refreshMe,
       signOut,
     };
-  }, [me, wsId, perms, refreshMe, signOut]);
+  }, [me, wsId, perms, refreshMe, signOut, partyId]);
 
   if (error && !session) {
     return (
@@ -156,10 +178,10 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
                 <div className="nav-group" key={g.label}>
                   <p className="nav-group-title">{g.label}</p>
                   {items.map((s) => (
-                    <button key={s.id} type="button" className="nav-item" aria-current={s.id === current ? "page" : undefined} onClick={() => (setSection(s.id), setNavOpen(false))}>
+                    <button key={s.id} type="button" className="nav-item" aria-current={s.id === current ? "page" : undefined} onClick={() => (setSection(s.id), setPartyId(null), setNavOpen(false))}>
                       <Icon name={s.icon} />
                       <span title={s.label}>{s.short}</span>
-                      {s.phase > 2 ? <span className="nav-soon" aria-label={`coming in phase ${s.phase}`}>Soon</span> : null}
+                      {s.phase > 3 ? <span className="nav-soon" aria-label={`coming in phase ${s.phase}`}>Soon</span> : null}
                     </button>
                   ))}
                 </div>
@@ -178,12 +200,7 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
               <option key={w.id} value={w.id}>{w.name}</option>
             ))}
           </Select>
-          <div className="search">
-            <Icon name="search" size={16} />
-            <label className="sr-only" htmlFor="global-search">Search</label>
-            <input id="global-search" ref={searchRef} className="input" placeholder="Search" disabled title="Search arrives with parties in Phase 3" />
-            <kbd>Ctrl K</kbd>
-          </div>
+          {session.can("parties") ? <GlobalSearch inputRef={searchRef} /> : null}
           <span className="topbar-spacer" />
           <span className={`chip ${online ? "chip-ok" : "chip-off"}`} title={health ? `Server ${health.version}` : undefined}>
             <Icon name={online ? "status-success" : "offline"} size={16} />
@@ -220,8 +237,9 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
               <Banner tone="warning" title="Vahikosha not reachable">Check your internet connection. Changes cannot be saved until it is back.</Banner>
             </div>
           ) : null}
+          <PageBoundary resetKey={`${current}|${partyId ?? ""}`}>
           {current === "dashboard" ? (
-            <Dashboard health={health} online={online} onGo={setSection} />
+            <Dashboard health={health} online={online} onGo={session.go} />
           ) : current === "administration" ? (
             <Administration />
           ) : current === "business" ? (
@@ -232,9 +250,14 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
             <DataManagement />
           ) : current === "tally" ? (
             <Tally />
+          ) : current === "parties" ? (
+            <Parties />
+          ) : current === "receivables" ? (
+            <Receivables />
           ) : (
             <ComingSoon section={sec} />
           )}
+          </PageBoundary>
         </main>
       </div>
     </SessionContext.Provider>

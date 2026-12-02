@@ -795,8 +795,8 @@ export function TallyChip({ onOpen }: { onOpen: () => void }) {
   }
   const title = d?.freshness.last_success_at ? `Last good sync ${formatDateTime(d.freshness.last_success_at)}` : undefined;
   return (
-    <button type="button" className={`chip ${tone}`} title={title} onClick={onOpen}>
-      <Icon name={icon} size={16} /> {text}
+    <button type="button" className={`chip ${tone}`} title={title} aria-label={text} onClick={onOpen}>
+      <Icon name={icon} size={16} /> <span className="chip-text">{text}</span>
     </button>
   );
 }

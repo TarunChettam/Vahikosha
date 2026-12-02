@@ -292,4 +292,5 @@ pub fn next_step_code(totp: &totp_rs::TOTP) -> String {
     totp.generate((now / 30 + 1) * 30)
 }
 
+pub mod books_env;
 pub mod fake_tally;
