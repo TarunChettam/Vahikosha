@@ -263,7 +263,8 @@ pub fn upsert_godown_stock(
             g.godown,
             g.batch.clone().unwrap_or_default(),
             g.closing_qty,
-            g.closing_value,
+            // Kept with the sign of the quantity (Tally writes stock value as a debit).
+            crate::api::products::stock_value(g.closing_qty, g.closing_value),
             g.expiry,
             g.made_on,
             run_id,

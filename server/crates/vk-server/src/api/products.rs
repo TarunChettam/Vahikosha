@@ -128,6 +128,12 @@ const FROM: &str = "FROM product p
     LEFT JOIN tally_stock_item i ON i.workspace_id = p.workspace_id AND i.guid = p.tally_item_guid
     LEFT JOIN product_category c ON c.id = p.category_id";
 
+/// Tally writes the value of stock as a debit (negative). Screens show it with the sign of the
+/// quantity: positive for stock held, negative only when stock has gone below zero.
+pub fn stock_value(qty: i64, tally_value: i64) -> i64 {
+    if qty < 0 { -tally_value.abs() } else { tally_value.abs() }
+}
+
 /// "out" (nothing in stock), "low" (below the minimum level), "ok", or "none" for a product with
 /// no stock figures (not in Tally).
 pub fn stock_state(closing: Option<i64>, min: Option<i64>) -> &'static str {
@@ -143,7 +149,7 @@ fn product_json(r: &rusqlite::Row<'_>, sees: Sees) -> rusqlite::Result<Value> {
     let guid: Option<String> = r.get(3)?;
     let item: Option<String> = r.get(4)?;
     let closing: Option<i64> = r.get(20)?;
-    let value: Option<i64> = r.get(21)?;
+    let value: Option<i64> = r.get::<_, Option<i64>>(21)?.map(|v| stock_value(closing.unwrap_or(0), v));
     let min: Option<i64> = r.get(18)?;
     let others: Option<String> = r.get(17)?;
     let mut v = json!({
@@ -271,7 +277,7 @@ fn summary(c: &Connection, ws: &str, sees: Sees) -> ApiResult<Value> {
                 SUM(CASE WHEN i.closing_qty > 0 AND p.min_stock_qty IS NOT NULL AND i.closing_qty < p.min_stock_qty THEN 1 ELSE 0 END),
                 SUM(CASE WHEN i.guid IS NOT NULL AND i.closing_qty <= 0 AND p.min_stock_qty IS NOT NULL THEN 1 ELSE 0 END),
                 SUM(CASE WHEN p.tally_item_guid IS NULL THEN 1 ELSE 0 END),
-                IFNULL(SUM(CASE WHEN i.closing_paise > 0 THEN i.closing_paise ELSE 0 END), 0)
+                IFNULL(SUM(CASE WHEN i.closing_qty > 0 THEN ABS(i.closing_paise) ELSE 0 END), 0)
          FROM product p LEFT JOIN tally_stock_item i ON i.workspace_id = p.workspace_id AND i.guid = p.tally_item_guid
          WHERE p.workspace_id = ?1 AND p.hidden_at IS NULL",
         [ws],

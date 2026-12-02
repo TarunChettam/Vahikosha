@@ -364,7 +364,7 @@ async fn export(
         for b in m.batches.iter().filter(|b| b.godown == godown) {
             out.push_str(&format!(
                 "<BATCH NAME=\"{}\"><PARENT TYPE=\"String\">{}</PARENT><GODOWNNAME TYPE=\"String\">{}</GODOWNNAME><CLOSINGBALANCE TYPE=\"Quantity\"> {}</CLOSINGBALANCE><CLOSINGVALUE TYPE=\"Amount\">{}</CLOSINGVALUE>{}</BATCH>",
-                esc(&b.batch), esc(&b.item), esc(&b.godown), b.qty, b.value,
+                esc(&b.batch), esc(&b.item), esc(&b.godown), b.qty, debit(&b.value),
                 b.expiry.as_deref().map(|e| format!("<EXPIRYPERIOD JD=\"1\" P=\"{e}\" TYPE=\"Due Date\">{e}</EXPIRYPERIOD>")).unwrap_or_default()
             ));
         }
@@ -519,7 +519,7 @@ fn master_xml(x: &Master, flavor: Flavor) -> String {
                 "<BASEUNITS TYPE=\"String\">{}</BASEUNITS><CLOSINGBALANCE TYPE=\"Quantity\">{}</CLOSINGBALANCE><CLOSINGVALUE TYPE=\"Amount\">{}</CLOSINGVALUE>",
                 esc(qty.split_whitespace().nth(1).unwrap_or("Nos")),
                 qty,
-                x.closing
+                debit(&x.closing)
             ))
         }
         _ => {}
@@ -594,4 +594,12 @@ fn voucher_xml(v: &Vch, flavor: Flavor, only_ids: bool) -> String {
     }
     s.push_str("</VOUCHER>");
     s
+}
+
+/// Tally writes the value of stock held as a debit: "51840.00" in a test is "-51840.00" on the wire.
+fn debit(v: &str) -> String {
+    match v.trim().strip_prefix('-') {
+        Some(rest) => rest.to_string(),
+        None => format!("-{}", v.trim()),
+    }
 }
