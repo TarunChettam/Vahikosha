@@ -8,6 +8,7 @@ mod devices;
 pub mod followups;
 mod members;
 pub mod parties;
+pub mod products;
 pub mod money;
 pub mod push;
 pub mod receivables;
@@ -126,7 +127,19 @@ pub fn router(state: AppState) -> Router {
         .route("/follow-ups", get(followups::list).post(followups::create))
         .route("/follow-ups/{id}/close", post(followups::close))
         .route("/receivables", get(receivables::list))
-        .route("/dashboard", get(receivables::dashboard));
+        .route("/dashboard", get(receivables::dashboard))
+        .route("/products", get(products::list_products).post(products::create_product))
+        .route("/products/{id}", get(products::get_product).patch(products::update_product))
+        .route("/products/{id}/movements", get(products::product_movements))
+        .route(
+            "/products/{id}/photos",
+            post(products::add_image).layer(DefaultBodyLimit::max(6 * 1024 * 1024)),
+        )
+        .route("/products/{id}/photos/{iid}/{action}", post(products::image_action))
+        .route("/product-photos/{iid}", get(products::get_image))
+        .route("/product-lists", get(products::product_lists))
+        .route("/product-categories", post(products::create_category))
+        .route("/stock/alerts", get(products::stock_alerts));
 
     // The Tally connector's own calls. Uploads of a month of vouchers can be several megabytes.
     let connector = Router::new()

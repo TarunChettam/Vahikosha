@@ -8,7 +8,7 @@ import { Role } from "./types";
 type Catalogue = { modules: { module: string; actions: string[] }[]; scopes: string[] };
 
 const MODULE_LABEL: Record<string, string> = {
-  dashboard: "Dashboard", parties: "Parties", receivables: "Payments & receivables", sales: "Sales & orders", inventory: "Inventory",
+  dashboard: "Dashboard", parties: "Parties", receivables: "Payments & receivables", sales: "Sales & orders", inventory: "Inventory", prices: "Prices", costs: "Cost & stock value",
   dispatch: "Dispatch", routes: "Routes & collections", service: "Service", communication: "Communication", reports: "Reports",
   tally: "Tally", users: "Users", roles: "Roles", devices: "Devices", workspace: "Businesses", branches: "Branches", audit: "Audit log",
   business: "Business profile", data: "Data & backups", licence: "Licence",

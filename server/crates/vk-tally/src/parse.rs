@@ -234,6 +234,44 @@ pub fn stock_items(root: &Node) -> Vec<StockItem> {
         .collect()
 }
 
+/// A date field that may carry the date as text or in a `P` attribute ("1-Jan-2026").
+fn date_field(n: &Node, tag: &str) -> Option<String> {
+    let c = n.child(tag)?;
+    Some(c.text.trim())
+        .filter(|t| !t.is_empty())
+        .and_then(date)
+        .or_else(|| c.attr("P").and_then(date))
+}
+
+/// The batches of one godown (a reply to `request::godown_batches`). Rows with nothing in
+/// stock are dropped. Tally's "Primary Batch" (batches not kept) becomes `batch: None`.
+pub fn godown_batches(root: &Node, godown: &str) -> Vec<GodownStock> {
+    records(root, "BATCH")
+        .into_iter()
+        .filter_map(|n| {
+            let item = text(n, "STOCKITEMNAME").or_else(|| text(n, "PARENT"))?;
+            let (closing_qty, _) = qty(n, "CLOSINGBALANCE");
+            let closing_value = money(n, "CLOSINGVALUE");
+            if closing_qty == 0 && closing_value == 0 {
+                return None;
+            }
+            let batch = name_of(n).filter(|b| {
+                let l = b.to_ascii_lowercase();
+                l != "primary batch" && !l.is_empty()
+            });
+            Some(GodownStock {
+                item,
+                godown: text(n, "GODOWNNAME").unwrap_or_else(|| godown.to_string()),
+                batch,
+                closing_qty,
+                closing_value,
+                expiry: date_field(n, "EXPIRYPERIOD"),
+                made_on: date_field(n, "MFDON"),
+            })
+        })
+        .collect()
+}
+
 fn ledger_line(n: &Node) -> Option<LedgerLine> {
     Some(LedgerLine {
         ledger: text(n, "LEDGERNAME")?,

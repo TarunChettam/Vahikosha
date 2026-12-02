@@ -8,7 +8,7 @@ mod common;
 
 use axum::http::StatusCode;
 use common::books_env::{Books, days_ago};
-use common::fake_tally::line;
+use common::fake_tally::{Batch, Item, line};
 use serde_json::json;
 
 #[tokio::test]
@@ -88,10 +88,103 @@ async fn demo_business_for_screenshots() {
     assert_eq!(st, StatusCode::OK, "{e}");
     assert_eq!(vk_connector::push::run(&b.pc.client, &b.pc.server).await.unwrap(), 1);
 
+    // Phase 4: products, godowns, batches with expiry, sales lines and photos.
+    let soon = vk_tally::value::tally_date(&vk_server::api::books::add_days(&today, 21).unwrap());
+    let later = vk_tally::value::tally_date(&vk_server::api::books::add_days(&today, 240).unwrap());
+    let gone = vk_tally::value::tally_date(&days_ago(12));
+    let stock = [
+        ("Asian Royale Emulsion 4L", "Paints", " 36 Ltr", "51840.00"),
+        ("Asian Royale Emulsion 20L", "Paints", " 8 Ltr", "46400.00"),
+        ("GI Bolt M8 x 50", "Fasteners", " 2400 Nos", "14400.00"),
+        ("CPVC Pipe 1 inch 3m", "Plumbing", " 140 Nos", "39200.00"),
+        ("Brass Gate Valve 15mm", "Plumbing", " 6 Nos", "2700.00"),
+        ("Modular Switch 6A", "Electricals", " 0 Nos", "0.00"),
+        ("Vitrified Tile 600x600", "Tiles", " 950 Nos", "171000.00"),
+        ("Wall Putty 40kg", "Paints", " 22 Bag", "15400.00"),
+    ];
+    b.tally.with(|m| {
+        for g in ["Paints", "Fasteners", "Plumbing", "Electricals", "Tiles"] {
+            m.add_master("STOCKGROUP", g, "&#4; Primary");
+        }
+        for g in ["Main Location", "Mysuru Godown", "Hunsur Branch"] {
+            m.add_master("GODOWN", g, "&#4; Primary");
+        }
+        for (name, group, q, v) in stock {
+            let x = m.add_master("STOCKITEM", name, group);
+            x.qty = Some(q.into());
+            x.closing = v.into();
+        }
+        let batch = |item: &str, godown: &str, batch: &str, qty: &str, value: &str, expiry: Option<&str>| Batch {
+            item: item.into(), godown: godown.into(), batch: batch.into(), qty: qty.into(), value: value.into(), expiry: expiry.map(str::to_string),
+        };
+        m.batches = vec![
+            batch("Asian Royale Emulsion 4L", "Main Location", "AR-2411", "20 Ltr", "28800.00", Some(&later)),
+            batch("Asian Royale Emulsion 4L", "Mysuru Godown", "AR-2405", "16 Ltr", "23040.00", Some(&soon)),
+            batch("Asian Royale Emulsion 20L", "Main Location", "AR20-2410", "8 Ltr", "46400.00", Some(&later)),
+            batch("GI Bolt M8 x 50", "Main Location", "Primary Batch", "1800 Nos", "10800.00", None),
+            batch("GI Bolt M8 x 50", "Hunsur Branch", "Primary Batch", "600 Nos", "3600.00", None),
+            batch("CPVC Pipe 1 inch 3m", "Mysuru Godown", "Primary Batch", "140 Nos", "39200.00", None),
+            batch("Brass Gate Valve 15mm", "Main Location", "Primary Batch", "6 Nos", "2700.00", None),
+            batch("Vitrified Tile 600x600", "Main Location", "Primary Batch", "700 Nos", "126000.00", None),
+            batch("Vitrified Tile 600x600", "Hunsur Branch", "Primary Batch", "250 Nos", "45000.00", None),
+            batch("Wall Putty 40kg", "Main Location", "WP-2403", "4 Bag", "2800.00", Some(&gone)),
+            batch("Wall Putty 40kg", "Main Location", "WP-2409", "18 Bag", "12600.00", Some(&later)),
+        ];
+        let item = |name: &str, q: &str, rate: &str, amount: &str| Item {
+            item: name.into(), qty: q.into(), rate: rate.into(), amount: amount.into(), sales_ledger: "Sales".into(),
+        };
+        for (age, party, no, it, total) in [
+            (40, "Kaveri Paints", "S-201", item("Asian Royale Emulsion 4L", "12 Ltr", "1650.00/Ltr", "19800.00"), "19800.00"),
+            (18, "Ganesh Agencies", "S-214", item("Asian Royale Emulsion 4L", "8 Ltr", "1700.00/Ltr", "13600.00"), "13600.00"),
+            (9, "Sri Durga Hardware", "S-222", item("GI Bolt M8 x 50", "500 Nos", "9.50/Nos", "4750.00"), "4750.00"),
+            (4, "Hampi Tiles", "S-229", item("Vitrified Tile 600x600", "120 Nos", "245.00/Nos", "29400.00"), "29400.00"),
+        ] {
+            let d = days_ago(age);
+            m.add_voucher(&d, "Sales", no, Some(party),
+                vec![line(party, &format!("-{total}"), Some((no, "New Ref"))), line("Sales", total, None)], vec![it]);
+        }
+    });
+    let run = b.sync().await;
+    assert_eq!(run["status"], "ok", "{run}");
+    let (_, list) = b.get("/products?limit=100", &b.owner).await;
+    let pid = |name: &str| list["products"].as_array().unwrap().iter().find(|p| p["name"] == name).unwrap()["id"].as_str().unwrap().to_string();
+    let (_, cat) = b.post("/product-categories", &b.owner, json!({ "name": "Interior paints" })).await;
+    for (name, body) in [
+        ("Asian Royale Emulsion 4L", json!({ "brand": "Asian Paints", "category_id": cat["id"], "pack_size": "4 Ltr tin", "mrp_paise": 245_000, "min_stock_qty": 40_000, "other_names": ["Royale 4", "Royale bili"], "description": "Interior emulsion, smooth finish. Shade card at the counter." })),
+        ("Asian Royale Emulsion 20L", json!({ "brand": "Asian Paints", "category_id": cat["id"], "pack_size": "20 Ltr bucket", "mrp_paise": 1_120_000 })),
+        ("Brass Gate Valve 15mm", json!({ "brand": "Zoloto", "min_stock_qty": 10_000, "mrp_paise": 78_000 })),
+        ("Modular Switch 6A", json!({ "brand": "Anchor", "min_stock_qty": 50_000, "pack_size": "Box of 20" })),
+        ("GI Bolt M8 x 50", json!({ "pack_size": "Box of 100", "barcode": "8904001200508" })),
+    ] {
+        let (st, v) = b.patch(&format!("/products/{}", pid(name)), &b.owner, body).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+    }
+    let (st, v) = b
+        .post("/products", &b.owner, json!({ "name": "Weatherproof Exterior 10L", "unit": "Ltr", "hsn": "3209", "gst_rate_bp": 1800, "brand": "Asian Paints", "pack_size": "10 Ltr bucket", "mrp_paise": 640_000 }))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    if let Ok(dir) = std::env::var("VK_SCREENS_PHOTOS") {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        for (name, file) in [
+            ("Asian Royale Emulsion 4L", "paint"), ("Asian Royale Emulsion 20L", "paint"), ("GI Bolt M8 x 50", "bolt"),
+            ("CPVC Pipe 1 inch 3m", "pipe"), ("Brass Gate Valve 15mm", "valve"), ("Modular Switch 6A", "switch"), ("Vitrified Tile 600x600", "tile"),
+        ] {
+            let big = std::fs::read(format!("{dir}/{file}.jpg")).unwrap();
+            let small = std::fs::read(format!("{dir}/{file}_t.jpg")).unwrap();
+            let (st, v) = b
+                .post(&format!("/products/{}/photos", pid(name)), &b.owner, json!({ "mime": "image/jpeg", "data": b64.encode(big), "thumb": b64.encode(small) }))
+                .await;
+            assert_eq!(st, StatusCode::OK, "{v}");
+        }
+    }
+    let (_, sales_t) = b.member("meena", "Meena S", "salesperson").await;
+    let product = pid("Asian Royale Emulsion 4L");
+
     let app = vk_server::api::router(b.h.state.clone());
     let l = tokio::net::TcpListener::bind("127.0.0.1:8480").await.expect("port 8480 is free");
     let out = std::env::var("VK_SCREENS_OUT").unwrap_or_else(|_| "screens-env.json".into());
-    std::fs::write(&out, json!({ "ws": b.ws, "owner": b.owner, "collector": ravi_t, "party": gid }).to_string()).unwrap();
+    std::fs::write(&out, json!({ "ws": b.ws, "owner": b.owner, "collector": ravi_t, "party": gid, "sales": sales_t, "product": product }).to_string()).unwrap();
     println!("serving on 127.0.0.1:8480, tokens in {out}");
     let serve = axum::serve(l, app.into_make_service_with_connect_info::<std::net::SocketAddr>());
     let _ = tokio::time::timeout(std::time::Duration::from_secs(1200), serve).await;

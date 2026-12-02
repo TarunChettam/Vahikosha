@@ -53,6 +53,8 @@ pub struct Outcome {
     pub masters: usize,
     pub vouchers: usize,
     pub marked_deleted: usize,
+    /// Rows of stock by godown and batch sent in this run.
+    pub godown_rows: usize,
 }
 
 /// Today's date on this PC ("YYYY-MM-DD"); India Standard Time if the PC's offset is unknown.
@@ -219,6 +221,7 @@ async fn body(
         masters: 0,
         vouchers: 0,
         marked_deleted: 0,
+        godown_rows: 0,
     };
 
     // Masters, in an order where parents arrive before children.
@@ -270,6 +273,15 @@ async fn body(
         out.vouchers += chunked!(server, run, list, Rows::Vouchers);
     }
 
+    // Stock by godown and batch, when anything may have changed it. Tally works the figures
+    // out; a company whose Tally cannot give them keeps its earlier figures and says why.
+    if full
+        || company.alter_master_id > orders.master_alter_id
+        || company.alter_voucher_id > orders.voucher_alter_id
+    {
+        out.godown_rows = godown_stock(tally, server, run, name).await?;
+    }
+
     // Deletions: only a full read can see them.
     if full {
         for mk in MasterKind::ALL {
@@ -300,6 +312,48 @@ async fn body(
         }
     }
     Ok(out)
+}
+
+/// Read every godown's batches and send them. Errors from Tally are reported to the server
+/// (and the sync carries on); errors talking to the server stop the sync as usual.
+async fn godown_stock(
+    tally: &TallyClient,
+    server: &Server,
+    run: &str,
+    company: &str,
+) -> Result<usize, SyncError> {
+    let mut rows = Vec::new();
+    let read = async {
+        for g in tally.master_heads(MasterKind::Godown, company).await? {
+            rows.extend(tally.godown_batches(company, &g.name).await?);
+        }
+        Ok::<_, TallyError>(())
+    }
+    .await;
+    match read {
+        Ok(()) => {
+            let n = chunked!(server, run, rows, Rows::GodownStock);
+            server
+                .present(run, &Present::GodownStock { error: None })
+                .await?;
+            Ok(n)
+        }
+        // Tally itself is gone: the whole sync fails as it would anywhere else.
+        Err(e @ (TallyError::NotRunning(_) | TallyError::CompanyNotLoaded(_))) => {
+            Err(e.into())
+        }
+        Err(e) => {
+            server
+                .present(
+                    run,
+                    &Present::GodownStock {
+                        error: Some(e.to_string()),
+                    },
+                )
+                .await?;
+            Ok(0)
+        }
+    }
 }
 
 #[cfg(test)]

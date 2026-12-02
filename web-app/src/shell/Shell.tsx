@@ -12,6 +12,7 @@ import { ComingSoon } from "./pages/ComingSoon";
 import { Tally, TallyChip } from "./pages/Tally";
 import { Parties } from "./pages/Parties";
 import { Receivables } from "./pages/Receivables";
+import { Inventory } from "./pages/Inventory";
 import { GlobalSearch } from "./GlobalSearch";
 import { PageBoundary } from "./PageBoundary";
 import * as offline from "../offline/store";
@@ -40,6 +41,7 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
   const [perms, setPerms] = useState<Perm[] | null>(null);
   const [section, setSection] = useState<SectionId>("dashboard");
   const [partyId, setPartyId] = useState<string | null>(null);
+  const [productId, setProductId] = useState<string | null>(null);
   const [tab, setTab] = useState<{ t: string | null; n: number }>({ t: null, n: 0 });
   const [health, setHealth] = useState<Health | null>(null);
   const [online, setOnline] = useState(true);
@@ -68,6 +70,7 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
     safeSet(WS_KEY, wsId);
     setPerms(null);
     setPartyId(null);
+    setProductId(null);
     bridge
       .api<{ permissions: Perm[] }>("GET", `/w/${wsId}/me/permissions`)
       .then((p) => setPerms(p.permissions))
@@ -131,11 +134,18 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
       partyId,
       openParty: (id) => {
         setPartyId(id);
-        if (id) setSection("parties");
+        if (id) (setProductId(null), setSection("parties"));
+        window.scrollTo?.(0, 0);
+      },
+      productId,
+      openProduct: (id) => {
+        setProductId(id);
+        if (id) (setPartyId(null), setSection("inventory"));
         window.scrollTo?.(0, 0);
       },
       go: (id, t) => {
         setPartyId(null);
+        setProductId(null);
         setSection(id);
         setTab((x) => ({ t: t ?? null, n: x.n + 1 }));
       },
@@ -144,7 +154,7 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
       refreshMe,
       signOut,
     };
-  }, [me, wsId, perms, refreshMe, signOut, partyId, tab]);
+  }, [me, wsId, perms, refreshMe, signOut, partyId, productId, tab]);
 
   // Field staff: keep their parties and bills on the phone for offline work, and send what was
   // written offline as soon as the server answers.
@@ -213,10 +223,10 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
                 <div className="nav-group" key={g.label}>
                   <p className="nav-group-title">{g.label}</p>
                   {items.map((s) => (
-                    <button key={s.id} type="button" className="nav-item" aria-current={s.id === current ? "page" : undefined} onClick={() => (setSection(s.id), setPartyId(null), setTab((x) => ({ t: null, n: x.n + 1 })), setNavOpen(false))}>
+                    <button key={s.id} type="button" className="nav-item" aria-current={s.id === current ? "page" : undefined} onClick={() => (setSection(s.id), setPartyId(null), setProductId(null), setTab((x) => ({ t: null, n: x.n + 1 })), setNavOpen(false))}>
                       <Icon name={s.icon} />
                       <span title={s.label}>{s.short}</span>
-                      {s.phase > 3 ? <span className="nav-soon" aria-label={`coming in phase ${s.phase}`}>Soon</span> : null}
+                      {s.phase > 4 ? <span className="nav-soon" aria-label={`coming in phase ${s.phase}`}>Soon</span> : null}
                     </button>
                   ))}
                 </div>
@@ -235,7 +245,7 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
               <option key={w.id} value={w.id}>{w.name}</option>
             ))}
           </Select>
-          {session.can("parties") ? <GlobalSearch inputRef={searchRef} /> : null}
+          {session.can("parties") || session.can("inventory") ? <GlobalSearch inputRef={searchRef} /> : null}
           <span className="topbar-spacer" />
           <span className={`chip ${online ? "chip-ok" : "chip-off"}`} title={health ? `Server ${health.version}` : undefined}>
             <Icon name={online ? "status-success" : "offline"} size={16} />
@@ -276,7 +286,7 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
           ) : null}
           {sentNote ? <div className="content-banner"><Banner tone="success" action={<Button size="sm" variant="ghost" onClick={() => setSentNote(null)}>Close</Button>}>{sentNote}</Banner></div> : null}
           {offlineDesk ? <OfflineDesk onBack={() => setOfflineDesk(false)} backLabel={online ? "Back to Vahikosha" : "Back"} /> : null}
-          <PageBoundary resetKey={`${current}|${partyId ?? ""}`}>
+          <PageBoundary resetKey={`${current}|${partyId ?? ""}|${productId ?? ""}`}>
           <div key={`${current}|${tab.n}`} className="contents" hidden={offlineDesk || undefined}>
           {current === "dashboard" ? (
             <Dashboard health={health} online={online} onGo={session.go} />
@@ -294,6 +304,8 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
             <Parties />
           ) : current === "receivables" ? (
             <Receivables />
+          ) : current === "inventory" ? (
+            <Inventory />
           ) : (
             <ComingSoon section={sec} />
           )}

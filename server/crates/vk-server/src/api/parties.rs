@@ -690,14 +690,21 @@ pub struct SearchQuery {
 
 /// The top bar's search (Ctrl K): parties by name, GSTIN, phone or contact.
 pub async fn search(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<SearchQuery>) -> ApiResult<Json<Value>> {
-    let Ok(sc) = ctx.require("parties", "view") else {
-        return Ok(Json(json!({ "parties": [] })));
-    };
-    let scope = PartyScope::new(&ctx, sc);
+    let products = ctx.perms.allows("inventory", "view");
     let term = q.q.trim().replace(['%', '_'], "");
     if term.chars().count() < 2 {
-        return Ok(Json(json!({ "parties": [] })));
+        return Ok(Json(json!({ "parties": [], "products": [] })));
     }
+    let Ok(sc) = ctx.require("parties", "view") else {
+        if !products {
+            return Ok(Json(json!({ "parties": [], "products": [] })));
+        }
+        let ws = ctx.workspace_id.clone();
+        return state
+            .db(move |s| s.store.read(|c| Ok(Json(json!({ "parties": [], "products": super::products::search(c, &ws, &term)? })))))
+            .await;
+    };
+    let scope = PartyScope::new(&ctx, sc);
     let ws = ctx.workspace_id.clone();
     state
         .db(move |s| {
@@ -720,7 +727,8 @@ pub async fn search(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<S
                         }))
                     })?
                     .collect::<rusqlite::Result<_>>()?;
-                Ok(Json(json!({ "parties": rows })))
+                let found = if products { super::products::search(c, &ws, &term)? } else { Vec::new() };
+                Ok(Json(json!({ "parties": rows, "products": found })))
             })
         })
         .await

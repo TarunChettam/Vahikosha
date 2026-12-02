@@ -194,6 +194,35 @@ pub fn master_ids(kind: MasterKind, company: &str) -> String {
     )
 }
 
+/// Fields asked for on each batch row of a godown.
+pub const BATCH_FETCH: &[&str] = &[
+    "NAME",
+    "PARENT",
+    "STOCKITEMNAME",
+    "GODOWNNAME",
+    "CLOSINGBALANCE",
+    "CLOSINGVALUE",
+    "EXPIRYPERIOD",
+    "MFDON",
+];
+
+/// The batches held in one godown, with Tally's own closing quantity and value for each
+/// (Tally's "Batch : Godown" collection, a child of that godown). Without batches switched on,
+/// Tally still keeps one "Primary Batch" per item and godown, so this gives godown-wise stock
+/// for every company.
+pub fn godown_batches(company: &str, godown: &str) -> String {
+    let id = "VkGodownBatches";
+    format!(
+        "<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST><TYPE>Collection</TYPE><ID>{id}</ID></HEADER>\
+<BODY><DESC><STATICVARIABLES><SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT><SVCURRENTCOMPANY>{}</SVCURRENTCOMPANY></STATICVARIABLES>\
+<TDL><TDLMESSAGE><COLLECTION NAME=\"{id}\" ISMODIFY=\"No\"><TYPE>Batch : Godown</TYPE><CHILDOF>{}</CHILDOF><FETCH>{}</FETCH></COLLECTION>\
+</TDLMESSAGE></TDL></DESC></BODY></ENVELOPE>",
+        escape(company),
+        escape(godown),
+        BATCH_FETCH.join(", ")
+    )
+}
+
 fn envelope(
     id: &str,
     tally_type: &str,
@@ -252,6 +281,9 @@ mod tests {
         assert!(!r.contains("LEDGSTREGDETAILS") && r.contains("PARTYGSTIN"));
         assert!(!r.contains("FILTER"));
         let v = vouchers("X", "2024-04-01", "2025-03-31", None);
+        let b = godown_batches("A & B", "Main <Store>");
+        assert!(b.contains("<TYPE>Batch : Godown</TYPE><CHILDOF>Main &lt;Store&gt;</CHILDOF>"));
+        assert!(b.contains("CLOSINGBALANCE") && b.contains("EXPIRYPERIOD"));
         assert!(v.contains("<SVFROMDATE TYPE=\"Date\">1-Apr-2024</SVFROMDATE>"));
     }
 }

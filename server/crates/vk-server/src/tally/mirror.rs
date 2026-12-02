@@ -239,6 +239,72 @@ pub fn upsert_stock_items(
     Ok(list.len())
 }
 
+/// Stock by godown and batch from one run. Rows for the same item, godown and batch in the same
+/// run are added together; a row from an older run is replaced.
+pub fn upsert_godown_stock(
+    tx: &Transaction<'_>,
+    ws: &str,
+    run_id: &str,
+    list: &[GodownStock],
+    now: i64,
+) -> R<usize> {
+    let mut st = tx.prepare_cached(
+        "INSERT INTO tally_godown_stock (workspace_id, item, godown, batch, closing_qty, closing_paise, expiry, made_on, run_id, synced_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT (workspace_id, item, godown, batch) DO UPDATE SET
+           closing_qty = CASE WHEN run_id = excluded.run_id THEN closing_qty + excluded.closing_qty ELSE excluded.closing_qty END,
+           closing_paise = CASE WHEN run_id = excluded.run_id THEN closing_paise + excluded.closing_paise ELSE excluded.closing_paise END,
+           expiry = excluded.expiry, made_on = excluded.made_on, run_id = excluded.run_id, synced_at = excluded.synced_at",
+    )?;
+    for g in list {
+        st.execute(params![
+            ws,
+            g.item,
+            g.godown,
+            g.batch.clone().unwrap_or_default(),
+            g.closing_qty,
+            g.closing_value,
+            g.expiry,
+            g.made_on,
+            run_id,
+            now
+        ])?;
+    }
+    Ok(list.len())
+}
+
+/// A godown read finished: rows it did not send are figures from an older read, and go.
+/// With an error, the older figures stay and the error is kept to show.
+pub fn finish_godown_stock(
+    tx: &Transaction<'_>,
+    ws: &str,
+    run_id: &str,
+    error: Option<&str>,
+    now: i64,
+) -> R<usize> {
+    match error {
+        None => {
+            let n = tx.execute(
+                "DELETE FROM tally_godown_stock WHERE workspace_id = ?1 AND run_id <> ?2",
+                params![ws, run_id],
+            )?;
+            tx.execute(
+                "UPDATE tally_link SET godown_read_at = ?2, godown_error = NULL, godown_error_at = NULL WHERE workspace_id = ?1",
+                params![ws, now],
+            )?;
+            Ok(n)
+        }
+        Some(e) => {
+            let e: String = e.chars().take(500).collect();
+            tx.execute(
+                "UPDATE tally_link SET godown_error = ?2, godown_error_at = ?3 WHERE workspace_id = ?1",
+                params![ws, e, now],
+            )?;
+            Ok(0)
+        }
+    }
+}
+
 pub fn upsert_plain(
     tx: &Transaction<'_>,
     ws: &str,
@@ -442,6 +508,7 @@ pub fn clear(tx: &Transaction<'_>, ws: &str) -> R<()> {
         "tally_unit",
         "tally_master",
         "tally_stock_item",
+        "tally_godown_stock",
     ] {
         tx.execute(&format!("DELETE FROM {t} WHERE workspace_id = ?1"), [ws])?;
     }

@@ -23,6 +23,10 @@ export type Session = {
   partyId: string | null;
   /** Open one party's page (null goes back to the list). */
   openParty: (id: string | null) => void;
+  /** The product open on the Inventory page, if any. */
+  productId: string | null;
+  /** Open one product's page (null goes back to the catalogue). */
+  openProduct: (id: string | null) => void;
   /** Go to another section, optionally to one of its tabs. */
   go: (section: import("./nav").SectionId, tab?: string) => void;
   /** The tab asked for by the last go(), if any. */

@@ -195,6 +195,22 @@ impl TallyClient {
             .collect())
     }
 
+    /// Name and GUID of every master of a kind.
+    pub async fn master_heads(&self, kind: MasterKind, company: &str) -> Result<Vec<MasterHead>> {
+        let root = self
+            .send(&request::master_ids(kind, company), Some(company))
+            .await?;
+        Ok(parse::heads(&root, &kind.tally_type().to_ascii_uppercase()))
+    }
+
+    /// Stock in one godown, by item and batch, as Tally works it out.
+    pub async fn godown_batches(&self, company: &str, godown: &str) -> Result<Vec<GodownStock>> {
+        let root = self
+            .send(&request::godown_batches(company, godown), Some(company))
+            .await?;
+        Ok(parse::godown_batches(&root, godown))
+    }
+
     /// Send an import ("Push to Tally"). Tally's refusals come back in the result, not as errors.
     pub async fn import(&self, body: &str) -> Result<crate::push::ImportResult> {
         let bytes = encode(body);
