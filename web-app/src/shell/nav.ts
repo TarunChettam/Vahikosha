@@ -34,7 +34,7 @@ export const GROUPS: { label: string; sections: Section[] }[] = [
   {
     label: "Stock and dispatch",
     sections: [
-      { id: "inventory", short: "Inventory", label: "Inventory & Stock", icon: "inventory", module: "inventory", phase: 4, summary: "Product catalogue, stock levels and price lists.", items: ["Product catalogue", "Stock by godown", "Price lists", "Low stock alerts"] },
+      { id: "inventory", short: "Inventory", label: "Inventory & Stock", icon: "inventory", module: "inventory", phase: 4, summary: "Product catalogue with photos, stock by godown and batch, and expiry.", items: ["Product catalogue", "Stock by godown", "Price lists", "Low stock and expiry alerts"] },
       { id: "dispatch", short: "Dispatch", label: "Dispatch & Delivery", icon: "dispatch", module: "dispatch", phase: 5, summary: "Plan dispatches, assign transporters and keep proof of delivery.", items: ["Dispatch planning", "Transporters", "Proof of delivery with photos"] },
     ],
   },

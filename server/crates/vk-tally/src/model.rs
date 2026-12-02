@@ -85,6 +85,24 @@ pub struct StockItem {
     pub closing_value: i64,
 }
 
+/// Stock of one item (and batch, when the company keeps batches) in one godown, as Tally works
+/// it out. Read per godown from Tally's own batch figures, never recomputed from vouchers.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct GodownStock {
+    pub item: String,
+    pub godown: String,
+    /// The batch name, or None for Tally's "Primary Batch" (batches not kept for this item).
+    pub batch: Option<String>,
+    /// Thousandths of the item's unit.
+    pub closing_qty: i64,
+    /// Paise.
+    pub closing_value: i64,
+    /// ISO date the batch expires, when Tally has one.
+    pub expiry: Option<String>,
+    /// ISO date the batch was made, when Tally has one.
+    pub made_on: Option<String>,
+}
+
 /// Groups of stock items, godowns and voucher types are plain named masters with a parent.
 pub type StockGroup = MasterHead;
 pub type Godown = MasterHead;

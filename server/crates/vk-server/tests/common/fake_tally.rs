@@ -26,7 +26,20 @@ pub struct Master {
     pub closing: String,
     pub gstin: Option<String>,
     pub opening_bill: Option<(String, String, String)>,
+    /// Stock items: closing quantity as Tally writes it (" 10 Nos" when unset).
+    pub qty: Option<String>,
     pub deleted: bool,
+}
+
+/// Stock of one item and batch in one godown ("Batch : Godown" rows).
+#[derive(Clone)]
+pub struct Batch {
+    pub item: String,
+    pub godown: String,
+    pub batch: String,
+    pub qty: String,
+    pub value: String,
+    pub expiry: Option<String>,
 }
 
 #[derive(Clone)]
@@ -76,6 +89,9 @@ pub struct Model {
     pub down: bool,
     /// Save an imported voucher but lose the answer (the connection drops).
     pub lose_import_reply: bool,
+    pub batches: Vec<Batch>,
+    /// Answer godown batch requests with an error, like a Tally that cannot give them.
+    pub batch_error: bool,
 }
 
 impl Model {
@@ -97,6 +113,7 @@ impl Model {
             closing: String::new(),
             gstin: None,
             opening_bill: None,
+            qty: None,
             deleted: false,
         });
         self.masters.last_mut().unwrap()
@@ -223,6 +240,8 @@ impl FakeTally {
             requests: Vec::new(),
             down: false,
             lose_import_reply: false,
+            batches: Vec::new(),
+            batch_error: false,
         }));
         let app = Router::new()
             .route("/", get(ping).post(export))
@@ -335,6 +354,18 @@ async fn export(
             out.push_str(&format!(
                 "<VOUCHER REMOTEID=\"{}\"><MASTERID> {}</MASTERID><VOUCHERNUMBER>{}</VOUCHERNUMBER></VOUCHER>",
                 esc(&want), v.master_id, esc(&v.number)
+            ));
+        }
+    } else if id == "VkGodownBatches" {
+        if m.batch_error {
+            return Ok("<ENVELOPE><BODY><DATA><LINEERROR>Unknown type 'Batch : Godown'</LINEERROR></DATA></BODY></ENVELOPE>".into());
+        }
+        let godown = between(&req, "<CHILDOF>", "</CHILDOF>").unwrap_or("").replace("&amp;", "&");
+        for b in m.batches.iter().filter(|b| b.godown == godown) {
+            out.push_str(&format!(
+                "<BATCH NAME=\"{}\"><PARENT TYPE=\"String\">{}</PARENT><GODOWNNAME TYPE=\"String\">{}</GODOWNNAME><CLOSINGBALANCE TYPE=\"Quantity\"> {}</CLOSINGBALANCE><CLOSINGVALUE TYPE=\"Amount\">{}</CLOSINGVALUE>{}</BATCH>",
+                esc(&b.batch), esc(&b.item), esc(&b.godown), b.qty, debit(&b.value),
+                b.expiry.as_deref().map(|e| format!("<EXPIRYPERIOD JD=\"1\" P=\"{e}\" TYPE=\"Due Date\">{e}</EXPIRYPERIOD>")).unwrap_or_default()
             ));
         }
     } else if id == "VkCompanies" {
@@ -482,10 +513,15 @@ fn master_xml(x: &Master, flavor: Flavor) -> String {
                 ));
             }
         }
-        "STOCKITEM" => s.push_str(&format!(
-            "<BASEUNITS TYPE=\"String\">Nos</BASEUNITS><CLOSINGBALANCE TYPE=\"Quantity\"> 10 Nos</CLOSINGBALANCE><CLOSINGVALUE TYPE=\"Amount\">{}</CLOSINGVALUE>",
-            x.closing
-        )),
+        "STOCKITEM" => {
+            let qty = x.qty.as_deref().unwrap_or(" 10 Nos");
+            s.push_str(&format!(
+                "<BASEUNITS TYPE=\"String\">{}</BASEUNITS><CLOSINGBALANCE TYPE=\"Quantity\">{}</CLOSINGBALANCE><CLOSINGVALUE TYPE=\"Amount\">{}</CLOSINGVALUE>",
+                esc(qty.split_whitespace().nth(1).unwrap_or("Nos")),
+                qty,
+                debit(&x.closing)
+            ))
+        }
         _ => {}
     }
     s.push_str(&format!("</{}>", x.tag));
@@ -558,4 +594,12 @@ fn voucher_xml(v: &Vch, flavor: Flavor, only_ids: bool) -> String {
     }
     s.push_str("</VOUCHER>");
     s
+}
+
+/// Tally writes the value of stock held as a debit: "51840.00" in a test is "-51840.00" on the wire.
+fn debit(v: &str) -> String {
+    match v.trim().strip_prefix('-') {
+        Some(rest) => rest.to_string(),
+        None => format!("-{}", v.trim()),
+    }
 }

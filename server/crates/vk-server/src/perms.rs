@@ -58,6 +58,10 @@ pub const MODULES: &[(&str, &[&str])] = &[
         "inventory",
         &["view", "create", "edit", "delete", "export", "print"],
     ),
+    // Price lists: see (view), change (edit), export. Phase 4.
+    ("prices", &["view", "edit", "export"]),
+    // Purchase cost and stock value. Phase 4.
+    ("costs", &["view"]),
     (
         "dispatch",
         &[
@@ -167,6 +171,8 @@ pub const ROLE_TEMPLATES: &[RoleTemplate] = &[
                     Workspace,
                 ),
                 grant("inventory", &["view", "edit", "export", "print"], Workspace),
+                grant("prices", &["view", "export"], Workspace),
+                grant("costs", &["view"], Workspace),
                 grant("dispatch", &["view", "export"], Workspace),
                 grant("reports", &["view", "export", "print"], Workspace),
                 grant("tally", &["view", "approve"], Workspace),
@@ -188,6 +194,7 @@ pub const ROLE_TEMPLATES: &[RoleTemplate] = &[
                 grant("receivables", &["view"], Own),
                 grant("sales", &["view", "create", "edit"], Own),
                 grant("inventory", &["view"], Workspace),
+                grant("prices", &["view"], Workspace),
                 grant("routes", &["view"], Own),
                 grant("communication", &["view", "create"], Own),
             ]
@@ -248,6 +255,7 @@ pub const ROLE_TEMPLATES: &[RoleTemplate] = &[
                 "parties",
                 "sales",
                 "inventory",
+                "prices",
                 "dispatch",
                 "routes",
                 "service",
@@ -267,6 +275,7 @@ pub const ROLE_TEMPLATES: &[RoleTemplate] = &[
                 grant("receivables", &["view", "export", "print"], Workspace),
                 grant("sales", &["view", "export", "print"], Workspace),
                 grant("inventory", &["view", "export"], Workspace),
+                grant("prices", &["view", "export"], Workspace),
                 grant("parties", &["view", "export"], Workspace),
                 grant("reports", &["view", "export", "print"], Workspace),
                 grant("tally", &["view"], Workspace),
@@ -340,6 +349,24 @@ mod tests {
             10,
             "8 business roles + Outside CA + Support"
         );
+    }
+
+    #[test]
+    fn only_owner_and_administrator_change_prices_and_salespeople_never_see_cost() {
+        let has = |code: &str, m: &str, a: &str| {
+            let t = ROLE_TEMPLATES.iter().find(|t| t.code == code).unwrap();
+            (t.grants)().iter().any(|(mm, aa, _)| *mm == m && *aa == a)
+        };
+        for code in ["owner", "administrator"] {
+            assert!(has(code, "prices", "edit"), "{code} changes prices");
+            assert!(has(code, "costs", "view"), "{code} sees cost");
+        }
+        assert!(has("accountant", "costs", "view") && !has("accountant", "prices", "edit"));
+        for code in ["salesperson", "collection_executive", "warehouse_staff", "service_technician", "viewer", "outside_ca"] {
+            assert!(!has(code, "prices", "edit"), "{code} must not change prices");
+            assert!(!has(code, "costs", "view"), "{code} must not see cost");
+        }
+        assert!(has("salesperson", "prices", "view"));
     }
 
     #[test]

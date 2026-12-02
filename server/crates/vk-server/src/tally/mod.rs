@@ -344,6 +344,7 @@ pub fn apply_rows(
         Rows::StockItems(v) => mirror::upsert_stock_items(tx, ws, v, now)?,
         Rows::Plain(kind, v) => mirror::upsert_plain(tx, ws, *kind, v, now)?,
         Rows::Vouchers(v) => mirror::upsert_vouchers(tx, ws, v, now)?,
+        Rows::GodownStock(v) => mirror::upsert_godown_stock(tx, ws, run_id, v, now)?,
     };
     add(&mut run.counts, rows.count_key(), n);
     save_counts(tx, run_id, run.counts, now)?;
@@ -359,6 +360,13 @@ pub fn apply_present(
     now: i64,
 ) -> ApiResult<usize> {
     let mut run = running(tx, ws, run_id)?;
+    // Godown stock is read whenever anything changed, in quick runs too.
+    if let Present::GodownStock { error } = &p {
+        mirror::finish_godown_stock(tx, ws, run_id, error.as_deref(), now)?;
+        add(&mut run.counts, "godown_reads", 1);
+        save_counts(tx, run_id, run.counts, now)?;
+        return Ok(0);
+    }
     if run.kind == "quick" {
         return Err(ApiError::BadRequest(
             "the deletion check belongs to a full sync".into(),
@@ -376,6 +384,7 @@ pub fn apply_present(
             let set: HashSet<String> = guids.into_iter().collect();
             mirror::mark_missing_vouchers(tx, ws, &from, &to, &set)?
         }
+        Present::GodownStock { .. } => 0,
     };
     add(&mut run.counts, "marked_deleted", n);
     save_counts(tx, run_id, run.counts, now)?;
@@ -419,6 +428,10 @@ pub fn finish_run(
             // Parties follow the ledgers: new debtors and creditors get a party, names follow Tally.
             if run.counts.get("ledgers").and_then(Value::as_i64).unwrap_or(0) > 0 || was_full {
                 crate::api::parties::refresh_from_tally(tx, ws, now)?;
+            }
+            // Products follow the stock items: new items get a product, names follow Tally.
+            if run.counts.get("stock_items").and_then(Value::as_i64).unwrap_or(0) > 0 || was_full {
+                crate::api::products::refresh_from_tally(tx, ws, now)?;
             }
             // Keep the query planner's statistics current as the copy grows.
             let _ = tx.execute_batch("PRAGMA optimize;");

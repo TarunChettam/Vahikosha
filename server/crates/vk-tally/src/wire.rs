@@ -146,6 +146,9 @@ pub enum Rows {
     /// Stock groups, godowns and voucher types.
     Plain(MasterKind, Vec<MasterHead>),
     Vouchers(Vec<Voucher>),
+    /// Stock by godown and batch. A run that sends these finishes them with
+    /// `Present::GodownStock`, which makes them replace the earlier figures.
+    GodownStock(Vec<GodownStock>),
 }
 
 impl Rows {
@@ -157,6 +160,7 @@ impl Rows {
             Rows::StockItems(v) => v.len(),
             Rows::Plain(_, v) => v.len(),
             Rows::Vouchers(v) => v.len(),
+            Rows::GodownStock(v) => v.len(),
         }
     }
     pub fn is_empty(&self) -> bool {
@@ -171,6 +175,7 @@ impl Rows {
             Rows::StockItems(_) => MasterKind::StockItem.key(),
             Rows::Plain(k, _) => k.key(),
             Rows::Vouchers(_) => "vouchers",
+            Rows::GodownStock(_) => "godown_stock",
         }
     }
 }
@@ -188,6 +193,13 @@ pub enum Present {
         from: String,
         to: String,
         guids: Vec<String>,
+    },
+    /// Godown stock was read again in this run. With no error, the rows sent in this run are the
+    /// whole picture and replace the earlier ones. With an error (Tally could not give godown
+    /// figures), the earlier figures are kept and the error is shown.
+    GodownStock {
+        #[serde(default)]
+        error: Option<String>,
     },
 }
 

@@ -88,6 +88,11 @@
     "territory": "map",
     "whatsapp": "message-circle",
     "wallet": "wallet",
-    "trend": "chart-no-axes-column"
+    "trend": "chart-no-axes-column",
+    "godown": "warehouse",
+    "barcode": "barcode",
+    "expiry": "calendar-x-2",
+    "photo": "image",
+    "low-stock": "package-minus"
   }
 }
