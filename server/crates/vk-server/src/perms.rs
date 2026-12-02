@@ -128,14 +128,17 @@ pub const ROLE_TEMPLATES: &[RoleTemplate] = &[
     RoleTemplate {
         code: "administrator",
         name: "Administrator",
-        description: "Runs the system day to day. Cannot approve devices, manage the licence or restore data unless the Owner allows it.",
+        description: "Runs the system day to day. Cannot approve devices, manage the licence, restore data or push to Tally unless the Owner allows it.",
         grants: || {
             all(Workspace)
                 .into_iter()
                 .filter(|(m, a, _)| {
                     !matches!(
                         (*m, *a),
-                        ("devices", "approve") | ("licence", "manage") | ("data", "manage")
+                        ("devices", "approve")
+                            | ("licence", "manage")
+                            | ("data", "manage")
+                            | ("tally", "approve")
                     )
                 })
                 .collect()
