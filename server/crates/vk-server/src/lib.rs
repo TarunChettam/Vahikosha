@@ -1,4 +1,4 @@
-//! Vahikosha Server: runs on the office PC, owns the database, serves the Local API.
+//! Vahikosha Server: runs online, owns the database, serves the API and the web app.
 
 pub mod api;
 pub mod auth;
@@ -8,7 +8,9 @@ pub mod keys;
 pub mod net;
 pub mod perms;
 pub mod state;
+pub mod tally;
 pub mod tls;
+pub mod web;
 pub mod ws;
 
 use std::path::{Path, PathBuf};

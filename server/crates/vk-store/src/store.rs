@@ -94,7 +94,12 @@ impl Store {
                 "could not switch to WAL mode (got {mode})"
             )));
         }
-        migrate::run(&mut writer)?;
+        // Migrations may change table definitions in place; open the writer again so it reads
+        // the schema fresh.
+        if !migrate::run(&mut writer)?.is_empty() {
+            drop(writer);
+            writer = open_conn(&path, key, &opts, false)?;
+        }
 
         let mut readers = Vec::with_capacity(opts.readers.max(1));
         for _ in 0..opts.readers.max(1) {

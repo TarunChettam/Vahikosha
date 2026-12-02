@@ -1,0 +1,143 @@
+#!/bin/bash
+# Install or update Vahikosha on an Oracle Cloud Ubuntu 24.04 VM (Ampere A1 or AMD).
+#
+#   git clone https://github.com/TarunChettam/Vahikosha.git && cd Vahikosha
+#   sudo deploy/oracle/install.sh --domain app.vahikosha.in --root-domain vahikosha.in --email you@example.com
+#
+# Run it again after `git pull` to update: it rebuilds, keeps all data and the key, and restarts.
+# Nothing here deletes business data.
+set -euo pipefail
+
+DOMAIN="" ROOT_DOMAIN="" EMAIL=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --domain) DOMAIN="$2"; shift 2 ;;
+    --root-domain) ROOT_DOMAIN="$2"; shift 2 ;;
+    --email) EMAIL="$2"; shift 2 ;;
+    *) echo "unknown option $1" >&2; exit 2 ;;
+  esac
+done
+[ "$(id -u)" -eq 0 ] || { echo "run with sudo" >&2; exit 1; }
+[ -n "$DOMAIN" ] && [ -n "$EMAIL" ] || { echo "usage: install.sh --domain app.vahikosha.in [--root-domain vahikosha.in] --email you@example.com" >&2; exit 2; }
+ROOT_DOMAIN="${ROOT_DOMAIN:-$DOMAIN}"
+
+REPO="$(cd "$(dirname "$0")/../.." && pwd)"
+KIT="$REPO/deploy/oracle"
+BUILD_USER="${SUDO_USER:-ubuntu}"
+step() { printf '\n== %s\n' "$*"; }
+
+step "System packages"
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -q
+apt-get install -y -q build-essential pkg-config perl git curl ca-certificates gnupg \
+  debian-keyring debian-archive-keyring apt-transport-https rclone netfilter-persistent iptables-persistent
+
+# Caddy (HTTPS in front), from the Caddy project's own signed repository.
+if ! command -v caddy >/dev/null; then
+  curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/gpg.key | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+  curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt > /etc/apt/sources.list.d/caddy-stable.list
+  apt-get update -q && apt-get install -y -q caddy
+fi
+
+# Node.js 22 (to build the web app), from NodeSource's signed repository.
+if ! command -v node >/dev/null || [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 20 ]; then
+  curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor -o /usr/share/keyrings/nodesource.gpg
+  echo "deb [signed-by=/usr/share/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main" > /etc/apt/sources.list.d/nodesource.list
+  apt-get update -q && apt-get install -y -q nodejs
+fi
+
+# Rust, for the building user only.
+if ! sudo -u "$BUILD_USER" -H bash -lc 'command -v cargo' >/dev/null 2>&1; then
+  sudo -u "$BUILD_USER" -H bash -c 'curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal'
+fi
+
+step "Build"
+sudo -u "$BUILD_USER" -H bash -lc "cd '$REPO' && cargo build --release -p vk-server --bin vahikosha-server"
+sudo -u "$BUILD_USER" -H bash -lc "cd '$REPO/web-app' && npm ci --no-audit --no-fund && npm run build"
+
+step "Install the program"
+id vahikosha >/dev/null 2>&1 || useradd --system --home-dir /var/lib/vahikosha --shell /usr/sbin/nologin vahikosha
+install -d -m 0755 /opt/vahikosha /opt/vahikosha/web
+install -m 0755 "$REPO/target/release/vahikosha-server" /opt/vahikosha/vahikosha-server.new
+mv -f /opt/vahikosha/vahikosha-server.new /opt/vahikosha/vahikosha-server
+# Keep connector downloads that the operator placed in web/downloads.
+replace_web() {
+  local tmp; tmp="$(mktemp -d /opt/vahikosha/web.new.XXXX)"
+  cp -a "$REPO/web-app/dist/." "$tmp/"
+  [ -d /opt/vahikosha/web/downloads ] && cp -a /opt/vahikosha/web/downloads "$tmp/"
+  chmod -R a+rX "$tmp"
+  rm -rf /opt/vahikosha/web.old && mv /opt/vahikosha/web /opt/vahikosha/web.old && mv "$tmp" /opt/vahikosha/web
+}
+replace_web
+install -m 0755 "$KIT/offsite.sh" /opt/vahikosha/offsite.sh
+
+step "Database key"
+install -d -m 0700 /etc/credstore.encrypted
+if [ ! -f /etc/credstore.encrypted/vk-db-key ]; then
+  # A new random key, written to RAM only, then sealed with this machine's systemd key.
+  # Backups do not depend on it: they open with the Owner's recovery code.
+  plain="$(mktemp -p /dev/shm vk-key.XXXXXX)"; rm -f "$plain"
+  /opt/vahikosha/vahikosha-server make-key --out "$plain" >/dev/null
+  systemd-creds encrypt --name=vk-db-key "$plain" /etc/credstore.encrypted/vk-db-key
+  shred -u "$plain"
+  chmod 0600 /etc/credstore.encrypted/vk-db-key
+  echo "New database key sealed in /etc/credstore.encrypted/vk-db-key"
+else
+  echo "Keeping the existing database key"
+fi
+
+step "Services"
+install -m 0644 "$KIT/vahikosha.service" /etc/systemd/system/vahikosha.service
+install -m 0644 "$KIT/vahikosha-offsite.service" /etc/systemd/system/vahikosha-offsite.service
+install -m 0644 "$KIT/vahikosha-offsite.timer" /etc/systemd/system/vahikosha-offsite.timer
+install -d -m 0750 -g vahikosha /etc/vahikosha
+if [ ! -f /etc/vahikosha/offsite.env ]; then
+  install -m 0640 -g vahikosha /dev/null /etc/vahikosha/offsite.env
+  cat > /etc/vahikosha/offsite.env <<'ENV'
+# Off-site backup copies (Oracle Object Storage, S3-compatible). Fill these in, then run:
+#   sudo systemctl enable --now vahikosha-offsite.timer
+VK_S3_BUCKET=
+VK_S3_ENDPOINT=https://<namespace>.compat.objectstorage.ap-mumbai-1.oraclecloud.com
+VK_S3_REGION=ap-mumbai-1
+VK_S3_ACCESS_KEY=
+VK_S3_SECRET_KEY=
+ENV
+fi
+
+install -m 0644 "$KIT/Caddyfile" /etc/caddy/Caddyfile
+install -d /etc/systemd/system/caddy.service.d /var/log/caddy
+chown caddy:caddy /var/log/caddy
+cat > /etc/systemd/system/caddy.service.d/vahikosha.conf <<CONF
+[Service]
+Environment=VK_DOMAIN=$DOMAIN
+Environment=VK_ROOT_DOMAIN=$ROOT_DOMAIN
+Environment=VK_ADMIN_EMAIL=$EMAIL
+CONF
+if [ "$ROOT_DOMAIN" = "$DOMAIN" ]; then
+  # No separate bare domain: drop the redirect block.
+  sed -i '/^# Bare domain/,$d' /etc/caddy/Caddyfile
+fi
+
+step "Firewall (Oracle Ubuntu images reject everything except SSH by default)"
+for port in 80 443; do
+  iptables -C INPUT -p tcp --dport "$port" -m state --state NEW -j ACCEPT 2>/dev/null ||
+    iptables -I INPUT 5 -p tcp --dport "$port" -m state --state NEW -j ACCEPT
+done
+netfilter-persistent save >/dev/null
+
+systemctl daemon-reload
+systemctl enable --now vahikosha.service
+systemctl restart vahikosha.service
+systemctl enable caddy.service
+systemctl restart caddy.service
+
+step "Done"
+sleep 3
+systemctl --no-pager --lines=0 status vahikosha.service | head -3
+code="$(journalctl -u vahikosha.service --no-pager -o cat | grep -o 'first-run setup code: [A-Z0-9-]*' | tail -1 | awk '{print $4}')"
+if [ -n "$code" ]; then
+  echo
+  echo "Open https://$DOMAIN and choose \"Set up Vahikosha\". Setup code: $code"
+  echo "(It works once. A new one: sudo -u vahikosha /opt/vahikosha/vahikosha-server setup-code --data-dir /var/lib/vahikosha)"
+fi
+echo "Off-site backups: fill in /etc/vahikosha/offsite.env, then: sudo systemctl enable --now vahikosha-offsite.timer"

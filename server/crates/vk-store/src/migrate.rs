@@ -17,11 +17,33 @@ pub struct Migration {
     pub sql: &'static str,
 }
 
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "foundation",
-    sql: include_str!("../migrations/0001_foundation.sql"),
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "foundation",
+        sql: include_str!("../migrations/0001_foundation.sql"),
+    },
+    Migration {
+        version: 2,
+        name: "tally",
+        sql: include_str!("../migrations/0002_tally.sql"),
+    },
+    Migration {
+        version: 3,
+        name: "tally_speed",
+        sql: include_str!("../migrations/0003_tally_speed.sql"),
+    },
+    Migration {
+        version: 4,
+        name: "tally_push",
+        sql: include_str!("../migrations/0004_tally_push.sql"),
+    },
+    Migration {
+        version: 5,
+        name: "browser_devices",
+        sql: include_str!("../migrations/0005_browser_devices.sql"),
+    },
+];
 
 pub fn latest_version() -> i64 {
     MIGRATIONS.last().map(|m| m.version).unwrap_or(0)

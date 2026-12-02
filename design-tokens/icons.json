@@ -77,6 +77,7 @@
     "help": "circle-help",
     "app-code": "shield-check",
     "refresh": "rotate-cw",
-    "forward": "chevron-right"
+    "forward": "chevron-right",
+    "menu": "menu"
   }
 }

@@ -130,7 +130,7 @@ async fn backup_then_restore_on_a_new_pc() {
     let pc2 = tempfile::tempdir().unwrap();
     let wrong = "0000000000000000000000000000000000";
     assert!(matches!(
-        backup::restore(&folder, pc2.path(), wrong, true),
+        backup::restore(&folder, pc2.path(), wrong, true, None),
         Err(backup::BackupError::WrongRecoveryCode)
     ));
     assert!(!vk_server::db_path(pc2.path()).exists());
@@ -144,12 +144,12 @@ async fn backup_then_restore_on_a_new_pc() {
     bytes[n] ^= 1;
     std::fs::write(&db, bytes).unwrap();
     assert!(matches!(
-        backup::restore(tampered.path(), pc2.path(), &code, true),
+        backup::restore(tampered.path(), pc2.path(), &code, true, None),
         Err(backup::BackupError::Checksum(_))
     ));
 
     // Right code: restored, same certificate (paired devices keep working), owner can sign in.
-    let r = backup::restore(&folder, pc2.path(), &code.to_lowercase(), true).unwrap();
+    let r = backup::restore(&folder, pc2.path(), &code.to_lowercase(), true, None).unwrap();
     assert_eq!(r.backup_id, m2.id);
     assert!(r.previous_moved_to.is_none());
     let (app2, fp2) = app_for(pc2.path());
@@ -161,13 +161,50 @@ async fn backup_then_restore_on_a_new_pc() {
     drop(app2);
     let again = tempfile::tempdir().unwrap();
     copy_dir(pc2.path(), again.path());
-    let r2 = backup::restore(&folder, again.path(), &code, true).unwrap();
+    let r2 = backup::restore(&folder, again.path(), &code, true, None).unwrap();
     let aside = r2.previous_moved_to.expect("old data moved aside");
     assert!(
         std::path::Path::new(&aside)
             .join("db")
             .join("office.vkdb")
             .exists()
+    );
+
+    // Online server (key kept in a systemd credential): the restored key is written to a file
+    // only this account can read, and nothing is put into the data folder's key store.
+    let online = tempfile::tempdir().unwrap();
+    let key_file = online.path().join("restored.key");
+    backup::restore(
+        &folder,
+        &online.path().join("data"),
+        &code,
+        true,
+        Some(&key_file),
+    )
+    .unwrap();
+    let hex_key = std::fs::read_to_string(&key_file).unwrap();
+    assert_eq!(hex_key.len(), 64);
+    assert!(!online.path().join("data/keys/db.key").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&key_file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0);
+    }
+    // It will not overwrite a key file that is already there.
+    assert!(
+        backup::restore(
+            &folder,
+            &online.path().join("data2"),
+            &code,
+            true,
+            Some(&key_file)
+        )
+        .is_err()
+    );
+    assert!(
+        !online.path().join("data2").exists(),
+        "refused before touching anything"
     );
 }
 

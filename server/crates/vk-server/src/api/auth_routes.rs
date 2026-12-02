@@ -57,6 +57,35 @@ pub async fn login(
             "sign-in took too long; try again".into(),
         ));
     }
+    // The device first: it must be registered and prove it holds its key (a signature over this
+    // one-time challenge). Only then is the password looked at, so someone on the internet without
+    // an approved device can neither guess passwords nor lock a person out with wrong ones.
+    {
+        let (device_id, nonce, sig) = (
+            req.device_id.clone(),
+            req.nonce.clone(),
+            req.signature.clone(),
+        );
+        let device_ok = state
+            .db(move |s| {
+                let pk: Option<Vec<u8>> = s.store.read(|c| {
+                    c.query_row(
+                        "SELECT public_key FROM device WHERE id = ?1",
+                        [&device_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                })?;
+                Ok(pk.is_some_and(|pk| verify_device_signature(&pk, &login_message(&nonce), &sig)))
+            })
+            .await?;
+        if !device_ok {
+            return Err(ApiError::Denied(
+                "device_not_recognised",
+                "this device is not registered or its key does not match".into(),
+            ));
+        }
+    }
     let login_id = req.login_id.trim().to_lowercase();
     type UserRow = (
         String,
@@ -154,19 +183,12 @@ pub async fn login(
         ));
     }
 
-    // Device: must exist, prove it holds its key, and be approved for this person.
-    let (device_id, nonce, sig) = (
-        req.device_id.clone(),
-        req.nonce.clone(),
-        req.signature.clone(),
-    );
+    // Device (its key was checked above): it must be approved for this person.
+    let device_id = req.device_id.clone();
     let uid = user_id.clone();
-    let (device_ok, statuses, needs_app_code): (bool, Vec<String>, bool) = state
+    let (statuses, needs_app_code): (Vec<String>, bool) = state
         .db(move |s| {
             s.store.read(|c| {
-                let pk: Option<Vec<u8>> =
-                    c.query_row("SELECT public_key FROM device WHERE id = ?1", [&device_id], |r| r.get(0)).optional()?;
-                let device_ok = pk.is_some_and(|pk| verify_device_signature(&pk, &login_message(&nonce), &sig));
                 let mut stmt = c.prepare("SELECT status FROM device_attachment WHERE device_id = ?1 AND user_id = ?2")?;
                 let statuses = stmt.query_map(params![device_id, uid], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?;
                 let admin: i64 = c.query_row(
@@ -175,16 +197,10 @@ pub async fn login(
                     [&uid],
                     |r| r.get(0),
                 )?;
-                Ok::<_, ApiError>((device_ok, statuses, admin > 0))
+                Ok::<_, ApiError>((statuses, admin > 0))
             })
         })
         .await?;
-    if !device_ok {
-        return Err(ApiError::Denied(
-            "device_not_recognised",
-            "this device is not registered or its key does not match".into(),
-        ));
-    }
     if !statuses.iter().any(|s| s == "active") {
         let (code, msg) = if statuses.iter().any(|s| s == "pending") {
             (
