@@ -8,6 +8,8 @@ import { useLoad } from "../useLoad";
 import { FreshnessBadge, type Freshness } from "./Tally";
 import { inr, toPaise } from "./money/shared";
 import { makePhoto, Photo } from "./products/photos";
+import { PriceCheck, PriceLists, ProductPricesTab } from "./products/prices";
+import { Shares } from "./products/shares";
 
 // Inventory and stock: one product catalogue, made from the Tally stock items, with photos and
 // the details Tally does not hold; stock by godown and batch with expiry, as Tally works it out.
@@ -46,11 +48,12 @@ export function Inventory() {
   return <Catalogue />;
 }
 
-type Tab = "products" | "alerts";
+type Tab = "products" | "alerts" | "prices" | "check" | "share";
+const TABS: Tab[] = ["products", "alerts", "prices", "check", "share"];
 
 function Catalogue() {
   const s = useSession();
-  const [tab, setTab] = useState<Tab>(s.tab === "alerts" ? "alerts" : "products");
+  const [tab, setTab] = useState<Tab>(TABS.includes(s.tab as Tab) ? (s.tab as Tab) : "products");
   const [creating, setCreating] = useState(false);
   return (
     <div className="page">
@@ -59,8 +62,21 @@ function Catalogue() {
         subtitle="Your products with photos and stock from Tally. Stock items in Tally appear here on their own after each sync."
         actions={s.can("inventory", "create") ? <Button variant="primary" icon="add" onClick={() => setCreating(true)}>New product</Button> : null}
       />
-      <Tabs tabs={[{ id: "products", label: "Products", icon: "inventory" }, { id: "alerts", label: "Stock alerts", icon: "low-stock" }]} value={tab} onChange={setTab} label="Inventory" />
-      {tab === "products" ? <ProductList /> : <Alerts />}
+      <Tabs
+        tabs={[
+          { id: "products", label: "Products", icon: "inventory" },
+          { id: "alerts", label: "Stock alerts", icon: "low-stock" },
+          ...(s.can("prices") ? [{ id: "prices" as Tab, label: "Prices", icon: "price-list" as const }] : []),
+          { id: "check", label: "Price check", icon: "price-check" },
+          ...(s.can("inventory", "export") ? [{ id: "share" as Tab, label: "Share", icon: "share" as const }] : []),
+        ]}
+        value={tab} onChange={setTab} label="Inventory"
+      />
+      {tab === "products" ? <ProductList /> : null}
+      {tab === "alerts" ? <Alerts /> : null}
+      {tab === "prices" ? <PriceLists /> : null}
+      {tab === "check" ? <PriceCheck /> : null}
+      {tab === "share" ? <Shares /> : null}
       <ProductDialog open={creating} onClose={() => setCreating(false)} onSaved={(p) => { setCreating(false); s.openProduct(p.id); }} />
     </div>
   );
@@ -254,7 +270,7 @@ function ExpiryBadge({ date, days }: { date: string | null; days: number | null 
 
 // ---------- one product ----------
 
-type PTab = "summary" | "stock" | "movements";
+type PTab = "summary" | "stock" | "movements" | "prices";
 
 function ProductPage({ id, onBack }: { id: string; onBack: () => void }) {
   const s = useSession();
@@ -288,10 +304,11 @@ function ProductPage({ id, onBack }: { id: string; onBack: () => void }) {
         {d.mrp_paise != null ? <Card><div className="stat"><span className="stat-head"><Icon name="price-list" size={16} /> MRP</span><span className="stat-value num">{inr(d.mrp_paise)}</span><span className="cell-sub">With GST, per {d.unit ?? "unit"}</span></div></Card> : null}
         <Card><div className="stat"><span className="stat-head"><Icon name="tally" size={16} /> Tally copy</span><FreshnessBadge f={d.freshness} /></div></Card>
       </div>
-      <Tabs tabs={[{ id: "summary", label: "Summary" }, ...(d.tally.linked ? [{ id: "stock" as PTab, label: "Stock by godown" }, { id: "movements" as PTab, label: "Movements" }] : [])]} value={tab} onChange={setTab} label="Product" />
+      <Tabs tabs={[{ id: "summary", label: "Summary" }, ...(d.tally.linked ? [{ id: "stock" as PTab, label: "Stock by godown" }, { id: "movements" as PTab, label: "Movements" }] : []), ...(s.can("prices") ? [{ id: "prices" as PTab, label: "Prices" }] : [])]} value={tab} onChange={setTab} label="Product" />
       {tab === "summary" ? <ProductSummary d={d} reload={() => void p.reload()} /> : null}
       {tab === "stock" ? <StockTab d={d} /> : null}
       {tab === "movements" ? <Movements id={id} unit={d.unit} /> : null}
+      {tab === "prices" ? <ProductPricesTab productId={id} /> : null}
       <ProductDialog open={editing} product={d} onClose={() => setEditing(false)} onSaved={() => { setEditing(false); void p.reload(); }} />
     </div>
   );

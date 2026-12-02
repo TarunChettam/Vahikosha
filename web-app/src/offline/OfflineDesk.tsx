@@ -1,19 +1,21 @@
-// Working with no signal: write receipts and follow-up notes for your own parties. They are kept
-// encrypted on this phone and sent the next time it reaches Vahikosha.
+// Working with no signal: write receipts and follow-up notes for your own parties, and look up
+// products, stock and prices. Everything is kept encrypted on this phone; what is written here is
+// sent the next time it reaches Vahikosha.
 
 import { FormEvent, useEffect, useMemo, useState } from "react";
-import { Badge, Banner, Button, Card, EmptyState, Field, Icon, Loading, PageHeader, Select, TextInput } from "../ui/kit";
-import { SearchBox } from "../ui/list";
-import { dmy, rupees } from "../ui/money";
+import { Badge, Banner, Button, Card, EmptyState, Field, Icon, Loading, PageHeader, Select, Tabs, TextInput } from "../ui/kit";
+import { SearchBox, useDebounced } from "../ui/list";
+import { dmy, qty, rupees } from "../ui/money";
 import { autoAllocate } from "../shell/pages/money/Entries";
 import { inr, toPaise, todayIso } from "../shell/pages/money/shared";
-import { addToOutbox, load, OfflineData, PackParty, removeFromOutbox } from "./store";
+import { addToOutbox, CataloguePack, CatProduct, getThumb, load, OfflineData, offlinePrice, PackParty, removeFromOutbox } from "./store";
 
 export function OfflineDesk({ onBack, backLabel }: { onBack?: () => void; backLabel?: string }) {
   const [data, setData] = useState<OfflineData | null>(null);
   const [q, setQ] = useState("");
   const [party, setParty] = useState<PackParty | null>(null);
   const [mode, setMode] = useState<"receipt" | "note">("receipt");
+  const [view, setView] = useState<"parties" | "catalogue">("parties");
   const reload = () => load().then(setData);
   useEffect(() => void reload(), []);
 
@@ -24,18 +26,23 @@ export function OfflineDesk({ onBack, backLabel }: { onBack?: () => void; backLa
 
   if (!data) return <Loading label="Opening offline work" />;
   const pack = data.pack;
+  const cat = data.catalogue ?? null;
+  const showCatalogue = !!cat && (view === "catalogue" || !pack);
   return (
     <div className="page">
       <PageHeader
         title="Working offline"
-        subtitle={pack ? `${pack.workspace_name} · parties and bills as of ${new Intl.DateTimeFormat("en-IN", { dateStyle: "medium", timeStyle: "short" }).format(pack.made_at)}` : undefined}
+        subtitle={pack ? `${pack.workspace_name} · parties and bills as of ${when(pack.made_at)}` : cat ? `Products and prices as of ${when(cat.made_at)}` : undefined}
         actions={onBack ? <Button icon="back" onClick={onBack}>{backLabel ?? "Back"}</Button> : undefined}
       />
       <Banner tone="info" title="No signal needed">
         What you write here is kept on this phone, locked with your password, and sent to Vahikosha as soon as the phone is back online and you are signed in. Nothing goes to Tally from here.
       </Banner>
       {data.outbox.length ? <Outbox data={data} onChange={reload} /> : null}
-      {!pack ? (
+      {pack && cat ? <Tabs tabs={[{ id: "parties", label: "My parties", icon: "parties" }, { id: "catalogue", label: "Products and prices", icon: "inventory" }]} value={view} onChange={setView} label="Offline" /> : null}
+      {showCatalogue ? (
+        <OfflineCatalogue cat={cat} />
+      ) : !pack ? (
         <EmptyState icon="offline" title="Nothing saved for offline work yet">
           <p>Open Vahikosha once while online and signed in. Your parties and their bills are then kept on this phone.</p>
         </EmptyState>
@@ -75,6 +82,84 @@ export function OfflineDesk({ onBack, backLabel }: { onBack?: () => void; backLa
       )}
     </div>
   );
+}
+
+const when = (ms: number) => new Intl.DateTimeFormat("en-IN", { dateStyle: "medium", timeStyle: "short" }).format(ms);
+
+const STOCK_WORD: Record<CatProduct["stock"], string> = { ok: "In stock", low: "Low stock", out: "Out of stock", none: "Not in Tally" };
+
+/** Products, stock and prices with no signal. The price shown is for the party picked, worked
+ *  out the same way as online; stock is as of the time shown. */
+function OfflineCatalogue({ cat }: { cat: CataloguePack }) {
+  const [q, setQ] = useState("");
+  const dq = useDebounced(q, 150);
+  const [partyId, setPartyId] = useState("");
+  const shown = useMemo(() => {
+    const t = dq.trim().toLowerCase();
+    return cat.products
+      .filter((p) => !t || [p.name, p.brand, p.category, p.barcode, ...p.other_names].some((x) => x?.toLowerCase().includes(t)))
+      .slice(0, 80);
+  }, [cat, dq]);
+  return (
+    <div className="stack">
+      <div className="toolbar">
+        <SearchBox value={q} onChange={setQ} placeholder="Find a product, other name or barcode" />
+        {cat.sees_prices && cat.parties?.length ? (
+          <label className="inline-field">
+            Price for
+            <select className="input" value={partyId} onChange={(e) => setPartyId(e.target.value)}>
+              <option value="">Default price list</option>
+              {cat.parties.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+            </select>
+          </label>
+        ) : null}
+      </div>
+      <p className="cell-sub">{cat.products.length} products · stock as of {when(cat.made_at)}. Check stock again before promising a delivery.</p>
+      <ul className="cat-list">
+        {shown.map((p) => {
+          const price = cat.sees_prices ? offlinePrice(cat, p.id, partyId || null) : null;
+          return (
+            <li key={p.id} className="cat-row">
+              <Thumb id={p.image_id} />
+              <div className="cat-main">
+                <span className="cell-main">{p.name}</span>
+                <span className="cell-sub">{[p.brand, p.pack_size, p.mrp_paise != null ? `MRP ${inr(p.mrp_paise)}` : null].filter(Boolean).join(" · ")}</span>
+                <span className="cell-sub">
+                  <Badge tone={p.stock === "out" ? "danger" : p.stock === "low" ? "warning" : p.stock === "ok" ? "success" : undefined}>{STOCK_WORD[p.stock]}</Badge>
+                  {p.qty != null && p.stock !== "none" ? <span className="num"> {qty(p.qty, p.unit)}</span> : null}
+                </span>
+              </div>
+              {cat.sees_prices ? (
+                <div className="cat-price">
+                  {price ? <><span className="num cell-main">{inr(price.price_paise)}</span><span className="cell-sub">{price.gst_mode === "with" ? "with GST" : "+ GST"} · {price.from}</span></> : <span className="cell-sub">No price</span>}
+                </div>
+              ) : null}
+            </li>
+          );
+        })}
+      </ul>
+      {shown.length === 80 ? <p className="cell-sub">Showing the first 80. Type more to narrow it.</p> : null}
+    </div>
+  );
+}
+
+function Thumb({ id }: { id: string | null }) {
+  const [url, setUrl] = useState<string | null>(null);
+  useEffect(() => {
+    if (!id) return;
+    let u: string | null = null;
+    let live = true;
+    void getThumb(id).then((b) => {
+      if (!b || !live) return;
+      u = URL.createObjectURL(b);
+      setUrl(u);
+    });
+    return () => {
+      live = false;
+      if (u) URL.revokeObjectURL(u);
+    };
+  }, [id]);
+  return <span className="cat-thumb">{url ? <img src={url} alt="" /> : <Icon name="inventory" size={20} />}</span>;
 }
 
 function Outbox({ data, onChange }: { data: OfflineData; onChange: () => void }) {

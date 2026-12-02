@@ -193,7 +193,8 @@ pub const ROLE_TEMPLATES: &[RoleTemplate] = &[
                 grant("parties", &["view", "create", "edit"], Own),
                 grant("receivables", &["view"], Own),
                 grant("sales", &["view", "create", "edit"], Own),
-                grant("inventory", &["view"], Workspace),
+                // Export: share the catalogue with their parties as a link or a PDF.
+                grant("inventory", &["view", "export"], Workspace),
                 grant("prices", &["view"], Workspace),
                 grant("routes", &["view"], Own),
                 grant("communication", &["view", "create"], Own),

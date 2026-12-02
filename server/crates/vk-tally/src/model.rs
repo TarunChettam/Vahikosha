@@ -83,6 +83,26 @@ pub struct StockItem {
     pub opening_value: i64,
     pub closing_qty: i64,
     pub closing_value: i64,
+    /// Tally's own selling prices: the standard selling price and each price level. Read so the
+    /// business can bring them into Vahikosha's price lists once; never written back.
+    #[serde(default)]
+    pub prices: Vec<ItemPrice>,
+}
+
+/// One dated price of a stock item in Tally.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ItemPrice {
+    /// The price level ("Wholesale"), or None for the standard selling price.
+    pub level: Option<String>,
+    /// The date the price applies from (YYYY-MM-DD), when Tally gives one.
+    pub date: Option<String>,
+    /// Paise per unit, before any discount. Tally's price lists are before GST.
+    pub rate: i64,
+    pub unit: String,
+    /// Quantity slab start in thousandths of the unit (0 = from the first piece).
+    pub from_qty: i64,
+    /// Discount on this slab in basis points, when Tally has one.
+    pub discount_bp: Option<i32>,
 }
 
 /// Stock of one item (and batch, when the company keeps batches) in one godown, as Tally works

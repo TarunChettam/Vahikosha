@@ -93,6 +93,12 @@
     "barcode": "barcode",
     "expiry": "calendar-x-2",
     "photo": "image",
-    "low-stock": "package-minus"
+    "low-stock": "package-minus",
+    "share": "share-2",
+    "link": "link",
+    "link-off": "link-2-off",
+    "price-check": "badge-indian-rupee",
+    "history": "history",
+    "upload": "upload"
   }
 }
