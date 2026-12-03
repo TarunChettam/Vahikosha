@@ -11,3 +11,6 @@ CREATE TABLE tally_join (
     connector_id         TEXT REFERENCES tally_connector(id)
 );
 CREATE INDEX ix_tally_join_source ON tally_join (source_connector_id) WHERE done_at IS NULL;
+
+-- Every alias a Tally ledger has (JSON list), so setting the party code keeps the others.
+ALTER TABLE tally_ledger ADD COLUMN aliases TEXT NOT NULL DEFAULT '[]';

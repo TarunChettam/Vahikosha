@@ -148,12 +148,7 @@ pub fn voucher_import(
         v.push_str("</ALLLEDGERENTRIES.LIST>");
     }
     v.push_str("</VOUCHER>");
-    Ok(format!(
-        "<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>Import</TALLYREQUEST><TYPE>Data</TYPE><ID>Vouchers</ID></HEADER>\
-<BODY><DESC><STATICVARIABLES><SVCURRENTCOMPANY>{}</SVCURRENTCOMPANY></STATICVARIABLES></DESC>\
-<DATA><TALLYMESSAGE xmlns:UDF=\"TallyUDF\">{v}</TALLYMESSAGE></DATA></BODY></ENVELOPE>",
-        escape(company)
-    ))
+    Ok(import("Vouchers", company, &v))
 }
 
 /// A party ledger to create in Tally (a party first made in Vahikosha), on a press only.
@@ -174,26 +169,45 @@ pub struct LedgerDraft {
     pub alias: Option<String>,
 }
 
-/// The ledger's names: its name, and its alias when it has one.
-fn names(name: &str, alias: Option<&str>) -> String {
-    let alias = alias.map(str::trim).filter(|a| !a.is_empty() && *a != name.trim());
+/// The ledger's names: its name first, then its aliases, in the shape Tally keeps them (the
+/// same shape the Chittam Windows app has used with real Tally to set aliases).
+fn names(name: &str, aliases: &[&str]) -> String {
     let mut x = format!("<NAME>{}</NAME>", escape(name.trim()));
-    if let Some(a) = alias {
-        x.push_str(&format!("<NAME>{}</NAME>", escape(a)));
+    let mut seen: Vec<&str> = vec![name.trim()];
+    for a in aliases.iter().map(|a| a.trim()) {
+        if !a.is_empty() && !seen.contains(&a) {
+            x.push_str(&format!("<NAME>{}</NAME>", escape(a)));
+            seen.push(a);
+        }
     }
-    format!("<LANGUAGENAME.LIST><NAME.LIST TYPE=\"String\">{x}</NAME.LIST></LANGUAGENAME.LIST>")
+    format!("<LANGUAGENAME.LIST><NAME.LIST TYPE=\"String\">{x}</NAME.LIST><LANGUAGEID> 1033</LANGUAGEID></LANGUAGENAME.LIST>")
 }
 
-/// The import request that sets an existing ledger's alias to the party code (on a press only).
-/// The language list is replaced whole, so an older code does not stay behind as a second alias.
-pub fn ledger_alias_alter(company: &str, name: &str, alias: &str) -> String {
+/// An import request in Tally's classic shape ("Import Data"), which both TallyPrime and
+/// Tally.ERP 9 accept.
+fn import(report: &str, company: &str, message: &str) -> String {
     format!(
-        "<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>Import</TALLYREQUEST><TYPE>Data</TYPE><ID>All Masters</ID></HEADER>\
-<BODY><DESC><STATICVARIABLES><SVCURRENTCOMPANY>{company}</SVCURRENTCOMPANY></STATICVARIABLES></DESC>\
-<DATA><TALLYMESSAGE xmlns:UDF=\"TallyUDF\"><LEDGER NAME=\"{n}\" ACTION=\"Alter\">{names}</LEDGER></TALLYMESSAGE></DATA></BODY></ENVELOPE>",
-        company = escape(company),
-        n = escape(name.trim()),
-        names = names(name, Some(alias)).replacen("<LANGUAGENAME.LIST>", "<LANGUAGENAME.LIST ACTION=\"Replace\">", 1),
+        "<ENVELOPE><HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER><BODY><IMPORTDATA><REQUESTDESC>\
+<REPORTNAME>{report}</REPORTNAME><STATICVARIABLES><SVCURRENTCOMPANY>{}</SVCURRENTCOMPANY></STATICVARIABLES></REQUESTDESC>\
+<REQUESTDATA><TALLYMESSAGE xmlns:UDF=\"TallyUDF\">{message}</TALLYMESSAGE></REQUESTDATA></IMPORTDATA></BODY></ENVELOPE>",
+        escape(company)
+    )
+}
+
+/// The import request that sets an existing ledger's party code (on a press only). Tally takes
+/// the language list whole, so it is sent whole: the new code first, then the ledger's other
+/// aliases (`keep`), so aliases typed in Tally stay. The old code is simply left out of `keep`.
+pub fn ledger_alias_alter(company: &str, name: &str, code: &str, keep: &[String]) -> String {
+    let mut list: Vec<&str> = vec![code];
+    list.extend(keep.iter().map(String::as_str));
+    import(
+        "All Masters",
+        company,
+        &format!(
+            "<LEDGER NAME=\"{}\" ACTION=\"Alter\">{}</LEDGER>",
+            escape(name.trim()),
+            names(name, &list)
+        ),
     )
 }
 
@@ -229,20 +243,19 @@ pub fn ledger_import(company: &str, l: &LedgerDraft) -> String {
         .filter(|d| *d > 0)
         .map(|d| format!("<BILLCREDITPERIOD>{d} Days</BILLCREDITPERIOD>"))
         .unwrap_or_default();
-    format!(
-        "<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>Import</TALLYREQUEST><TYPE>Data</TYPE><ID>All Masters</ID></HEADER>\
-<BODY><DESC><STATICVARIABLES><SVCURRENTCOMPANY>{company}</SVCURRENTCOMPANY></STATICVARIABLES></DESC>\
-<DATA><TALLYMESSAGE xmlns:UDF=\"TallyUDF\"><LEDGER NAME=\"{name}\" ACTION=\"Create\">{names}\
-<PARENT>{parent}</PARENT><ISBILLWISEON>Yes</ISBILLWISEON>{credit}{address}{state}{pincode}{mobile}{email}{gst}</LEDGER></TALLYMESSAGE></DATA></BODY></ENVELOPE>",
-        company = escape(company),
+    let alias: Vec<&str> = l.alias.as_deref().into_iter().collect();
+    let message = format!(
+        "<LEDGER NAME=\"{name}\" ACTION=\"Create\">{names}\
+<PARENT>{parent}</PARENT><ISBILLWISEON>Yes</ISBILLWISEON>{credit}{address}{state}{pincode}{mobile}{email}{gst}</LEDGER>",
         name = escape(l.name.trim()),
-        names = names(&l.name, l.alias.as_deref()),
+        names = names(&l.name, &alias),
         parent = escape(&l.parent),
         state = opt("LEDSTATENAME", &l.state),
         pincode = opt("PINCODE", &l.pincode),
         mobile = opt("LEDGERMOBILE", &l.mobile),
         email = opt("EMAIL", &l.email),
-    )
+    );
+    import("All Masters", company, &message)
 }
 
 /// Look for a ledger by its exact name (did an earlier "create ledger" already reach Tally?).
@@ -372,7 +385,7 @@ mod tests {
     #[test]
     fn builds_a_balanced_voucher_with_its_remote_id() {
         let x = voucher_import("My Co", &draft(), "vk-123").unwrap();
-        assert!(x.contains("<TALLYREQUEST>Import</TALLYREQUEST>"));
+        assert!(x.contains("<TALLYREQUEST>Import Data</TALLYREQUEST>") && x.contains("<REPORTNAME>Vouchers</REPORTNAME>"));
         assert!(x.contains("REMOTEID=\"vk-123\""));
         assert!(x.contains("<DATE>20261201</DATE>"));
         assert!(x.contains("<AMOUNT>-1500.50</AMOUNT>"));
@@ -410,10 +423,12 @@ mod tests {
                 alias: Some("R1-MYSURU-001".into()),
             },
         );
-        assert!(x.contains("<ID>All Masters</ID>"));
-        assert!(x.contains("<NAME>New &amp; Co</NAME><NAME>R1-MYSURU-001</NAME>"), "{x}");
-        let a = ledger_alias_alter("My Co", "New & Co", "R1-MYSURU-002");
-        assert!(a.contains("ACTION=\"Alter\"") && a.contains("<LANGUAGENAME.LIST ACTION=\"Replace\">"), "{a}");
+        assert!(x.contains("<REPORTNAME>All Masters</REPORTNAME>"));
+        assert!(x.contains("<NAME.LIST TYPE=\"String\"><NAME>New &amp; Co</NAME><NAME>R1-MYSURU-001</NAME></NAME.LIST><LANGUAGEID> 1033</LANGUAGEID>"), "{x}");
+        // A new code: the ledger's other aliases stay, the old code is left out by the caller.
+        let a = ledger_alias_alter("My Co", "New & Co", "R1-MYSURU-002", &["NEWCO".into(), "New & Co".into()]);
+        assert!(a.contains("<LEDGER NAME=\"New &amp; Co\" ACTION=\"Alter\">"), "{a}");
+        assert!(a.contains("<NAME>New &amp; Co</NAME><NAME>R1-MYSURU-002</NAME><NAME>NEWCO</NAME></NAME.LIST>"), "{a}");
         assert!(x.contains("<LEDGER NAME=\"New &amp; Co\" ACTION=\"Create\">"));
         assert!(x.contains("<ISBILLWISEON>Yes</ISBILLWISEON>"));
         assert!(x.contains("<ADDRESS>Mysuru</ADDRESS>"));

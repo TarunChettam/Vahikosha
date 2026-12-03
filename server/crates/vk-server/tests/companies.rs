@@ -344,21 +344,38 @@ async fn party_code_new_party_in_two_companies_and_ledger_with_alias() {
     assert_eq!(p["code"], "R1-MYSURU-001");
     assert_eq!(p["code_in_tally"], "R1-MYSURU-001");
 
-    // An existing Tally party gets a code, and Push to Tally rewrites its ledger's alias.
+    // An existing Tally party gets a code, and Push to Tally sets it as its ledger's alias. An
+    // alias typed in Tally stays.
+    b.tally.with(|m| {
+        let a = m.bump();
+        let g = m.masters.iter_mut().find(|x| x.name == "Ganesh Agencies").unwrap();
+        g.alias = Some("GANESH AGY".into());
+        g.alter_id = a;
+    });
+    assert_eq!(b.sync().await["status"], "ok");
     let ganesh = b.party("Ganesh Agencies").await;
     let gid = ganesh["id"].as_str().unwrap();
     let (st, v) = b.patch(&format!("/parties/{gid}"), &b.owner, json!({ "version": ganesh["version"], "route_code": "R2", "city": "Mysuru", "code": "R2-MYSURU-001" })).await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    assert!(b.tally.with(|m| m.masters.iter().any(|x| x.name == "Ganesh Agencies" && x.alias.is_none())), "nothing goes to Tally without a press");
+    assert!(b.tally.with(|m| m.masters.iter().any(|x| x.name == "Ganesh Agencies" && x.alias.as_deref() == Some("GANESH AGY"))), "nothing goes to Tally without a press");
     let (st, v) = b.post(&format!("/parties/{gid}/push-ledger"), &b.owner, json!({})).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(v["what"], "code");
     assert_eq!(vk_connector::push::run(&b.pc.client, &b.pc.server).await.unwrap(), 1);
-    assert!(b.tally.with(|m| m.masters.iter().any(|x| x.name == "Ganesh Agencies" && x.alias.as_deref() == Some("R2-MYSURU-001"))));
+    let names = |b: &Books| b.tally.with(|m| m.masters.iter().find(|x| x.name == "Ganesh Agencies").map(|x| (x.alias.clone(), x.more_aliases.clone())).unwrap());
+    assert_eq!(names(b), (Some("R2-MYSURU-001".into()), vec!["GANESH AGY".to_string()]));
     assert_eq!(b.sync().await["status"], "ok");
     assert_eq!(b.party("Ganesh Agencies").await["code_in_tally"], "R2-MYSURU-001");
     let (st, _) = b.post(&format!("/parties/{gid}/push-ledger"), &b.owner, json!({})).await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "already in Tally");
+    // Rewriting the code replaces the old code only.
+    let ganesh = b.party("Ganesh Agencies").await;
+    let (st, v) = b.patch(&format!("/parties/{gid}"), &b.owner, json!({ "version": ganesh["version"], "code": "R3-MYSURU-001" })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (st, v) = b.post(&format!("/parties/{gid}/push-ledger"), &b.owner, json!({})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(vk_connector::push::run(&b.pc.client, &b.pc.server).await.unwrap(), 1);
+    assert_eq!(names(b), (Some("R3-MYSURU-001".into()), vec!["GANESH AGY".to_string()]));
 }
 
 #[tokio::test]

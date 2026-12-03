@@ -80,7 +80,7 @@ pub const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 13,
-        name: "tally join",
+        name: "tally join and ledger aliases",
         sql: include_str!("../migrations/0013_tally_join.sql"),
     },
 ];

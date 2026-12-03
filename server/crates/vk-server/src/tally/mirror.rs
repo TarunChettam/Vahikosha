@@ -120,14 +120,14 @@ pub fn upsert_groups(tx: &Transaction<'_>, ws: &str, list: &[Group], now: i64) -
 pub fn upsert_ledgers(tx: &Transaction<'_>, ws: &str, list: &[Ledger], now: i64) -> R<usize> {
     let mut st = tx.prepare_cached(
         "INSERT INTO tally_ledger (workspace_id, guid, name, parent, master_id, alter_id, gstin, state, address, pincode,
-            phone, mobile, email, opening_paise, closing_paise, is_billwise, credit_period, synced_at, deleted_in_tally, alias)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 0, ?19)
+            phone, mobile, email, opening_paise, closing_paise, is_billwise, credit_period, synced_at, deleted_in_tally, alias, aliases)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 0, ?19, ?20)
          ON CONFLICT (workspace_id, guid) DO UPDATE SET name = excluded.name, parent = excluded.parent,
            master_id = excluded.master_id, alter_id = excluded.alter_id, gstin = excluded.gstin, state = excluded.state,
            address = excluded.address, pincode = excluded.pincode, phone = excluded.phone, mobile = excluded.mobile,
            email = excluded.email, opening_paise = excluded.opening_paise, closing_paise = excluded.closing_paise,
            is_billwise = excluded.is_billwise, credit_period = excluded.credit_period, synced_at = excluded.synced_at,
-           deleted_in_tally = 0, alias = excluded.alias",
+           deleted_in_tally = 0, alias = excluded.alias, aliases = excluded.aliases",
     )?;
     let mut del_bills = tx.prepare_cached(
         "DELETE FROM tally_bill WHERE workspace_id = ?1 AND source = 'opening' AND source_guid = ?2",
@@ -157,7 +157,8 @@ pub fn upsert_ledgers(tx: &Transaction<'_>, ws: &str, list: &[Ledger], now: i64)
             l.is_billwise,
             l.credit_period,
             now,
-            l.alias
+            l.alias,
+            serde_json::to_string(&l.aliases).unwrap_or_else(|_| "[]".into())
         ])?;
         del_bills.execute(params![ws, l.head.guid])?;
         for (i, b) in l.opening_bills.iter().enumerate() {

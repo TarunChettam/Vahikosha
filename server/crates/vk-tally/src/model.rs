@@ -67,6 +67,9 @@ pub struct Ledger {
     /// party code here, on a press of Push to Tally only.
     #[serde(default)]
     pub alias: Option<String>,
+    /// Every alias the ledger has in Tally, first one first. An alias change keeps the others.
+    #[serde(default)]
+    pub aliases: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
