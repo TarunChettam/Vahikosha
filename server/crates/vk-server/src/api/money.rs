@@ -10,7 +10,7 @@
 //! receivables.edit (payments made, other people's entries, cash handovers),
 //! receivables.approve (the optional check), tally.approve (push).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -1240,9 +1240,16 @@ pub async fn offline_pack(State(state): State<AppState>, ctx: WsCtx) -> ApiResul
                     .query_map([&ws], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))?
                     .collect::<rusqlite::Result<Vec<_>>>()?
                     .into_iter()
+                    .collect::<Vec<_>>();
+                // What the same party owes, or is owed, in the other companies (kept apart).
+                let ids: HashSet<String> = parties.iter().map(|p| p.0.clone()).collect();
+                let mut others = super::companies::other_companies(c, &ctx, &ids)?;
+                let parties = parties
+                    .into_iter()
                     .map(|(id, name, phone)| {
                         let b = by.remove(&id).unwrap_or_default();
-                        json!({ "id": id, "name": name, "phone": phone, "bills": b })
+                        let o = others.remove(&id).unwrap_or_default();
+                        json!({ "id": id, "name": name, "phone": phone, "bills": b, "other_companies": o })
                     })
                     .collect::<Vec<_>>();
                 let st = settings(c, &ws)?;

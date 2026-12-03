@@ -495,7 +495,7 @@ pub async fn me(State(state): State<AppState>, ctx: AuthCtx) -> ApiResult<Json<V
                 )?;
                 // Only workspaces this device is approved for are offered for switching.
                 let mut stmt = c.prepare(
-                    "SELECT w.id, w.name, r.code, r.name
+                    "SELECT w.id, w.name, r.code, r.name, w.organisation_id
                      FROM workspace_member m
                      JOIN workspace w ON w.id = m.workspace_id AND w.deleted_at IS NULL
                      JOIN role r ON r.id = m.role_id
@@ -507,7 +507,8 @@ pub async fn me(State(state): State<AppState>, ctx: AuthCtx) -> ApiResult<Json<V
                 let workspaces = stmt
                     .query_map(params![ctx.user_id, ctx.device_id], |r| {
                         Ok(json!({ "id": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?,
-                                   "role_code": r.get::<_, String>(2)?, "role_name": r.get::<_, String>(3)? }))
+                                   "role_code": r.get::<_, String>(2)?, "role_name": r.get::<_, String>(3)?,
+                                   "organisation_id": r.get::<_, String>(4)? }))
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok::<_, ApiError>(Json(json!({

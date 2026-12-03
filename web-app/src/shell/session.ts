@@ -3,7 +3,7 @@ import { createContext, useContext } from "react";
 export type Me = {
   user: { id: string; login_id: string; display_name: string; email: string | null; mobile: string | null; app_code_enabled: boolean; must_change_password: boolean };
   device_id: string;
-  workspaces: { id: string; name: string; role_code: string; role_name: string }[];
+  workspaces: { id: string; name: string; role_code: string; role_name: string; organisation_id?: string }[];
 };
 
 export type Perm = { module: string; action: string; scope: "own" | "branch" | "workspace" };
@@ -31,6 +31,10 @@ export type Session = {
   go: (section: import("./nav").SectionId, tab?: string) => void;
   /** The tab asked for by the last go(), if any. */
   tab: string | null;
+  /** Switch to another business and open a section there (and a party or product in it). */
+  openCompany: (workspaceId: string, section: import("./nav").SectionId, open?: { party?: string; product?: string }) => void;
+  /** Businesses of the same organisation as the current one (two or more show "All companies"). */
+  sameOrg: Me["workspaces"];
   signOut: () => void;
 };
 
