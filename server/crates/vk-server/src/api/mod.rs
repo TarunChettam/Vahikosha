@@ -125,7 +125,7 @@ pub fn router(state: AppState) -> Router {
         .route("/parties", get(parties::list_parties).post(parties::create_party))
         .route("/parties/{id}", get(parties::get_party).patch(parties::update_party))
         .route("/parties/in-companies", post(parties::create_in_companies))
-        .route("/parties/{id}/push-ledger", post(parties::push_ledger))
+        .route("/parties/{id}/push-ledger", get(parties::push_ledger_preview).post(parties::push_ledger))
         .route("/party-code", get(parties::suggest_code))
         .route("/parties/{id}/contacts", post(parties::add_contact))
         .route("/parties/{id}/contacts/{cid}", patch(parties::update_contact))

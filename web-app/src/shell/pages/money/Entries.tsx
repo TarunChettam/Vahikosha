@@ -346,9 +346,11 @@ export function EntryView({ id, onClose, onChanged }: { id: string | null; onClo
   const [reason, setReason] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const [confirming, setConfirming] = useState(false);
   const cfg = useLoad<MoneySettings>(id ? s.ws("/money/settings") : null);
+  const tally = useLoad<{ link: { company_name: string | null } | null }>(confirming ? s.ws("/tally") : null);
   const fileRef = useRef<HTMLInputElement>(null);
-  useEffect(() => (setError(null), setCancelling(false), setReason("")), [id]);
+  useEffect(() => (setError(null), setCancelling(false), setReason(""), setConfirming(false)), [id]);
   const d = e.data && e.data.id === id ? e.data : null;
 
   async function act(name: string, path: string, body: unknown = {}) {
@@ -387,7 +389,7 @@ export function EntryView({ id, onClose, onChanged }: { id: string | null; onClo
             {d.status === "draft" && (mine || office) ? <Button busy={busy === "submit"} onClick={() => act("submit", `/money/entries/${d.id}/submit`)}>Send</Button> : null}
             {canCheck ? <Button icon="approve" busy={busy === "check"} onClick={() => act("check", `/money/entries/${d.id}/check`)}>Mark checked</Button> : null}
             {live && d.push?.status === "queued" && s.can("tally", "approve") ? <Button busy={busy === "back"} onClick={() => act("back", `/tally/pushes/${d.push!.id}/cancel`)}>Take back</Button> : null}
-            {canPush ? <Button variant="primary" icon="tally" busy={busy === "push"} onClick={() => act("push", `/money/entries/${d.id}/push`)}>{d.push?.status === "refused" ? "Push again" : "Push to Tally"}</Button> : null}
+            {canPush ? <Button variant="primary" icon="tally" busy={busy === "push"} onClick={() => setConfirming(true)}>{d.push?.status === "refused" ? "Push again" : "Push to Tally"}</Button> : null}
           </>
         ) : undefined}>
         {e.error ? <Banner tone="danger">{e.error}</Banner> : !d ? <Loading /> : (
@@ -452,6 +454,26 @@ export function EntryView({ id, onClose, onChanged }: { id: string | null; onClo
           </div>
         )}
       </Dialog>
+      {d && canPush ? (
+        <Dialog open={confirming} title="Send this entry to Tally?" onClose={() => setConfirming(false)}
+          footer={<><Button variant="ghost" onClick={() => setConfirming(false)}>Cancel</Button><Button variant="primary" icon="tally" busy={busy === "push"} onClick={async () => { if (await act("push", `/money/entries/${d.id}/push`)) setConfirming(false); }}>Send to Tally</Button></>}>
+          <div className="form">
+            {error ? <Banner tone="danger">{error}</Banner> : null}
+            <p>This is written in Tally exactly as below. Nothing is sent until you press Send to Tally.</p>
+            <dl className="kv">
+              <dt>Tally company</dt><dd>{tally.data ? (tally.data.link?.company_name ?? s.workspace.name) : <Loading />}</dd>
+              <dt>Voucher type</dt><dd>{KIND_NAME[d.kind]}</dd>
+              <dt>Date</dt><dd className="num">{dmy(d.entry_date)}</dd>
+              {d.party ? <><dt>Party</dt><dd>{d.party.name}</dd></> : null}
+              {d.expense_ledger ? <><dt>Expense ledger</dt><dd>{d.expense_ledger}</dd></> : null}
+              <dt>Amount</dt><dd className="num">{inr(d.amount_paise)}</dd>
+              <dt>{d.kind === "receipt" ? "Into" : "From"}</dt><dd>{d.cash_bank_ledger ?? <span className="muted">Not chosen yet</span>}</dd>
+              <dt>Bills</dt><dd>{d.allocations?.length ? d.allocations.map((a) => `${a.bill} ${inr(a.amount_paise)}`).join(", ") : <span className="muted">On account (no bill)</span>}</dd>
+              {d.narration ? <><dt>Narration</dt><dd>{d.narration}</dd></> : null}
+            </dl>
+          </div>
+        </Dialog>
+      ) : null}
       <EntryDialog open={editing} entry={d} onClose={() => setEditing(false)} onSaved={(x) => { e.setData(x); onChanged(); }} />
     </>
   );

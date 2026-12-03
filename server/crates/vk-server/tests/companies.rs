@@ -505,3 +505,52 @@ async fn demo_three_companies_for_screenshots() {
     let serve = axum::serve(l, app.into_make_service_with_connect_info::<std::net::SocketAddr>());
     let _ = tokio::time::timeout(std::time::Duration::from_secs(1200), serve).await;
 }
+
+#[tokio::test]
+async fn one_push_sends_a_ledger_to_several_companies_after_the_confirm_window() {
+    let t = three().await;
+    let b = &t.b;
+    for ws in [&b.ws, &t.vamana, &t.cash] {
+        let (st, v) = b.h.call(axum::http::Method::PUT, &format!("/w/{ws}/tally/push"), Some(&b.owner), Some(json!({ "enabled": true }))).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+    }
+    let (st, v) = b.post("/parties", &b.owner, json!({ "name": "Hosa Angadi", "code": "R9-MANDYA-001", "gstin": "27AAPFU0939F1ZV", "phone": "9876543210" })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let pid = v["id"].as_str().unwrap().to_string();
+
+    // The confirm window: what is written, and what happens in each company. Nothing is queued yet.
+    let (st, p) = b.get(&format!("/parties/{pid}/push-ledger"), &b.owner).await;
+    assert_eq!(st, StatusCode::OK, "{p}");
+    assert_eq!(p["what"]["name"], "Hosa Angadi");
+    assert_eq!(p["what"]["alias"], "R9-MANDYA-001");
+    assert_eq!(p["what"]["gstin"], "27AAPFU0939F1ZV");
+    assert_eq!(p["what"]["mobile"], "9876543210");
+    let cos = p["companies"].as_array().unwrap();
+    assert_eq!(cos.len(), 3, "{p}");
+    let state_of = |id: &str| cos.iter().find(|c| c["id"] == id).unwrap()["state"].clone();
+    assert_eq!(state_of(&b.ws), "create");
+    assert_eq!(state_of(&t.vamana), "copy");
+    assert_eq!(cos.iter().find(|c| c["id"] == b.ws.as_str()).unwrap()["here"], true);
+    let (_, q) = b.get("/tally/pushes", &b.owner).await;
+    assert_eq!(q["pushes"].as_array().unwrap().len(), 0, "the window sends nothing: {q}");
+
+    // Send to Tally with two companies ticked: the party is made in Vamana too, and each company's
+    // PC creates its own ledger.
+    let (st, v) = b.post(&format!("/parties/{pid}/push-ledger"), &b.owner, json!({ "companies": [b.ws, t.vamana] })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["results"].as_array().unwrap().len(), 2, "{v}");
+    assert_eq!(vk_connector::push::run(&b.pc.client, &b.pc.server).await.unwrap(), 1);
+    assert_eq!(vk_connector::push::run(&t._pc2.client, &t._pc2.server).await.unwrap(), 1);
+    for tally in [&b.tally, &t._t2] {
+        assert!(tally.with(|m| m.masters.iter().any(|x| x.name == "Hosa Angadi" && x.alias.as_deref() == Some("R9-MANDYA-001"))));
+    }
+    assert!(!t._t3.with(|m| m.masters.iter().any(|x| x.name == "Hosa Angadi")), "Cash was not ticked");
+    party_in(b, &t.vamana, "Hosa Angadi").await;
+    let (_, p) = b.get(&format!("/parties/{pid}/push-ledger"), &b.owner).await;
+    let cos = p["companies"].as_array().unwrap();
+    assert_eq!(cos.iter().find(|c| c["id"] == t.vamana.as_str()).unwrap()["state"], "create", "linked copy now, its ledger on its way: {p}");
+
+    // A company the person cannot push to is refused.
+    let (st, _) = b.post(&format!("/parties/{pid}/push-ledger"), &b.owner, json!({ "companies": ["nope"] })).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+}
