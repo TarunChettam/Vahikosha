@@ -363,18 +363,8 @@ mod tests {
             assert!(has(code, "costs", "view"), "{code} sees cost");
         }
         assert!(has("accountant", "costs", "view") && !has("accountant", "prices", "edit"));
-        for code in [
-            "salesperson",
-            "collection_executive",
-            "warehouse_staff",
-            "service_technician",
-            "viewer",
-            "outside_ca",
-        ] {
-            assert!(
-                !has(code, "prices", "edit"),
-                "{code} must not change prices"
-            );
+        for code in ["salesperson", "collection_executive", "warehouse_staff", "service_technician", "viewer", "outside_ca"] {
+            assert!(!has(code, "prices", "edit"), "{code} must not change prices");
             assert!(!has(code, "costs", "view"), "{code} must not see cost");
         }
         assert!(has("salesperson", "prices", "view"));

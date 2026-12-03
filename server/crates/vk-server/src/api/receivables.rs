@@ -43,29 +43,16 @@ fn keep(b: &OpenBill, q: &Q) -> bool {
         || b.ledger.to_lowercase().contains(&term)
         || b.bill.to_lowercase().contains(&term)
         || p.is_some_and(|p| p.name.to_lowercase().contains(&term)))
-        && q.group_id
-            .as_deref()
-            .is_none_or(|g| g.is_empty() || p.and_then(|p| p.group_id.as_deref()) == Some(g))
-        && q.territory_id
-            .as_deref()
-            .is_none_or(|t| t.is_empty() || p.and_then(|p| p.territory_id.as_deref()) == Some(t))
+        && q.group_id.as_deref().is_none_or(|g| g.is_empty() || p.and_then(|p| p.group_id.as_deref()) == Some(g))
+        && q.territory_id.as_deref().is_none_or(|t| t.is_empty() || p.and_then(|p| p.territory_id.as_deref()) == Some(t))
         && q.person.as_deref().is_none_or(|u| {
-            u.is_empty()
-                || p.is_some_and(|p| {
-                    p.collector_id.as_deref() == Some(u) || p.salesperson_id.as_deref() == Some(u)
-                })
+            u.is_empty() || p.is_some_and(|p| p.collector_id.as_deref() == Some(u) || p.salesperson_id.as_deref() == Some(u))
         })
-        && q.bucket
-            .as_deref()
-            .is_none_or(|k| k.is_empty() || b.bucket() == k)
+        && q.bucket.as_deref().is_none_or(|k| k.is_empty() || b.bucket() == k)
         && (!q.overdue || b.overdue_days > 0)
 }
 
-pub async fn list(
-    State(state): State<AppState>,
-    ctx: WsCtx,
-    Query(q): Query<Q>,
-) -> ApiResult<Json<Value>> {
+pub async fn list(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<Q>) -> ApiResult<Json<Value>> {
     let scope = PartyScope::new(&ctx, ctx.require("receivables", "view")?);
     let ws = ctx.workspace_id.clone();
     state
@@ -141,20 +128,8 @@ pub async fn list(
 }
 
 /// Follow-up counts for a person (or everyone): due today or earlier, promises due, broken.
-fn follow_up_counts(
-    c: &Connection,
-    ws: &str,
-    scope: &PartyScope,
-    me: Option<&str>,
-    today: &str,
-) -> rusqlite::Result<Value> {
-    let mine = me
-        .map(|u| {
-            format!(
-                " AND (f.assigned_to = '{u}' OR (f.assigned_to IS NULL AND f.created_by = '{u}'))"
-            )
-        })
-        .unwrap_or_default();
+fn follow_up_counts(c: &Connection, ws: &str, scope: &PartyScope, me: Option<&str>, today: &str) -> rusqlite::Result<Value> {
+    let mine = me.map(|u| format!(" AND (f.assigned_to = '{u}' OR (f.assigned_to IS NULL AND f.created_by = '{u}'))")).unwrap_or_default();
     let (due, promises_due, promises_broken): (i64, i64, i64) = c.query_row(
         &format!(
             "SELECT COUNT(*) FILTER (WHERE f.kind IN ('call', 'visit', 'note') AND f.next_date <= ?2),
@@ -172,9 +147,7 @@ fn follow_up_counts(
         [ws],
         |r| r.get(0),
     )?;
-    Ok(
-        json!({ "due_today": due, "promises_due_today": promises_due, "promises_broken": promises_broken, "open_disputes": disputes }),
-    )
+    Ok(json!({ "due_today": due, "promises_due_today": promises_due, "promises_broken": promises_broken, "open_disputes": disputes }))
 }
 
 /// The dashboard's numbers. What a person sees follows their role and scope: the Owner sees the

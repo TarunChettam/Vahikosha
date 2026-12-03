@@ -52,21 +52,14 @@ impl Company {
         json!({ "id": self.ctx.workspace_id, "name": self.name })
     }
     fn party_scope(&self, module: &str) -> Option<PartyScope> {
-        self.ctx
-            .perms
-            .scope(module, "view")
-            .map(|s| PartyScope::new(&self.ctx, s))
+        self.ctx.perms.scope(module, "view").map(|s| PartyScope::new(&self.ctx, s))
     }
 }
 
 /// The organisation of the business the person is in, and every business of it the person can
 /// open on this device (the current one first is not promised; sorted by name).
 pub fn companies(c: &Connection, anchor: &WsCtx) -> ApiResult<(String, Vec<Company>)> {
-    let org: String = c.query_row(
-        "SELECT organisation_id FROM workspace WHERE id = ?1",
-        [&anchor.workspace_id],
-        |r| r.get(0),
-    )?;
+    let org: String = c.query_row("SELECT organisation_id FROM workspace WHERE id = ?1", [&anchor.workspace_id], |r| r.get(0))?;
     let rows: Vec<(String, String, bool)> = c
         .prepare(
             "SELECT w.id, w.name, w.in_all_companies FROM workspace w
@@ -87,11 +80,7 @@ pub fn companies(c: &Connection, anchor: &WsCtx) -> ApiResult<(String, Vec<Compa
                 Err(_) => continue,
             }
         };
-        out.push(Company {
-            ctx,
-            name,
-            included,
-        });
+        out.push(Company { ctx, name, included });
     }
     Ok((org, out))
 }
@@ -117,10 +106,7 @@ pub struct Rec {
 /// Lower case, letters and digits only, single spaces; "M/s." and trailing punctuation dropped.
 pub fn norm_name(s: &str) -> String {
     let lower = s.to_lowercase();
-    let cleaned: String = lower
-        .chars()
-        .map(|ch| if ch.is_alphanumeric() { ch } else { ' ' })
-        .collect();
+    let cleaned: String = lower.chars().map(|ch| if ch.is_alphanumeric() { ch } else { ' ' }).collect();
     let words: Vec<&str> = cleaned.split_whitespace().collect();
     let words = match words.as_slice() {
         ["m", "s", rest @ ..] | ["ms", rest @ ..] if !rest.is_empty() => rest.to_vec(),
@@ -136,33 +122,20 @@ pub fn mobiles(s: &str) -> Vec<String> {
         .filter_map(|part| {
             let d: String = part.chars().filter(char::is_ascii_digit).collect();
             let last = d.get(d.len().saturating_sub(10)..)?;
-            (last.len() == 10 && matches!(last.as_bytes()[0], b'6'..=b'9'))
-                .then(|| last.to_string())
+            (last.len() == 10 && matches!(last.as_bytes()[0], b'6'..=b'9')).then(|| last.to_string())
         })
         .collect()
 }
 
 fn pair(a: &str, b: &str) -> (String, String) {
-    if a < b {
-        (a.to_string(), b.to_string())
-    } else {
-        (b.to_string(), a.to_string())
-    }
+    if a < b { (a.to_string(), b.to_string()) } else { (b.to_string(), a.to_string()) }
 }
 
 /// Decisions people made: (smaller id, larger id) -> true for "same", false for "different".
-fn decisions(
-    c: &Connection,
-    org: &str,
-    kind: &str,
-) -> rusqlite::Result<HashMap<(String, String), bool>> {
-    c.prepare(
-        "SELECT a_id, b_id, decision FROM cross_link WHERE organisation_id = ?1 AND kind = ?2",
-    )?
-    .query_map(params![org, kind], |r| {
-        Ok(((r.get(0)?, r.get(1)?), r.get::<_, String>(2)? == "same"))
-    })?
-    .collect()
+fn decisions(c: &Connection, org: &str, kind: &str) -> rusqlite::Result<HashMap<(String, String), bool>> {
+    c.prepare("SELECT a_id, b_id, decision FROM cross_link WHERE organisation_id = ?1 AND kind = ?2")?
+        .query_map(params![org, kind], |r| Ok(((r.get(0)?, r.get(1)?), r.get::<_, String>(2)? == "same")))?
+        .collect()
 }
 
 struct Uf(Vec<usize>);
@@ -196,11 +169,7 @@ impl Links {
     pub fn build(recs: Vec<Rec>, decided: &HashMap<(String, String), bool>) -> Links {
         let n = recs.len();
         let mut uf = Uf((0..n).collect());
-        let index: HashMap<&str, usize> = recs
-            .iter()
-            .enumerate()
-            .map(|(i, r)| (r.id.as_str(), i))
-            .collect();
+        let index: HashMap<&str, usize> = recs.iter().enumerate().map(|(i, r)| (r.id.as_str(), i)).collect();
         let bucket = |hints: bool| {
             let mut m: HashMap<&str, Vec<usize>> = HashMap::new();
             for (i, r) in recs.iter().enumerate() {
@@ -220,18 +189,14 @@ impl Links {
             }
             for (x, &a) in list.iter().enumerate() {
                 for &b in &list[x + 1..] {
-                    if recs[a].company != recs[b].company
-                        && decided.get(&pair(&recs[a].id, &recs[b].id)) != Some(&false)
-                    {
+                    if recs[a].company != recs[b].company && decided.get(&pair(&recs[a].id, &recs[b].id)) != Some(&false) {
                         uf.join(a, b);
                     }
                 }
             }
         }
         for ((a, b), same) in decided {
-            if let (true, Some(&a), Some(&b)) =
-                (*same, index.get(a.as_str()), index.get(b.as_str()))
-            {
+            if let (true, Some(&a), Some(&b)) = (*same, index.get(a.as_str()), index.get(b.as_str())) {
                 uf.join(a, b);
             }
         }
@@ -255,17 +220,8 @@ impl Links {
                 }
             }
         }
-        suggestions.sort_by(|x, y| {
-            recs[x.0]
-                .name
-                .to_lowercase()
-                .cmp(&recs[y.0].name.to_lowercase())
-        });
-        Links {
-            recs,
-            group,
-            suggestions,
-        }
+        suggestions.sort_by(|x, y| recs[x.0].name.to_lowercase().cmp(&recs[y.0].name.to_lowercase()));
+        Links { recs, group, suggestions }
     }
 
     /// Records in each group, groups in the order of their first record.
@@ -283,11 +239,7 @@ impl Links {
 }
 
 /// Every party of these companies (all of them, so links do not change with who is looking).
-fn party_recs(
-    c: &Connection,
-    list: &[&Company],
-    index_of: impl Fn(&Company) -> usize,
-) -> rusqlite::Result<Vec<Rec>> {
+fn party_recs(c: &Connection, list: &[&Company], index_of: impl Fn(&Company) -> usize) -> rusqlite::Result<Vec<Rec>> {
     let mut out = Vec::new();
     for co in list {
         let ws = co.id();
@@ -305,14 +257,7 @@ fn party_recs(
              FROM party p LEFT JOIN tally_ledger l ON l.workspace_id = p.workspace_id AND l.guid = p.tally_ledger_guid
              WHERE p.workspace_id = ?1 AND p.archived_at IS NULL",
         )?;
-        let rows = st.query_map([ws], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        })?;
+        let rows = st.query_map([ws], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?;
         for row in rows {
             let (id, name, gstin, phones) = row?;
             let mut keys = Vec::new();
@@ -323,40 +268,19 @@ fn party_recs(
             ms.extend(contacts.remove(&id).unwrap_or_default());
             keys.extend(ms.into_iter().map(|m| format!("m:{m}")));
             let n = norm_name(&name);
-            let hints = if n.is_empty() {
-                vec![]
-            } else {
-                vec![format!("n:{n}")]
-            };
-            out.push(Rec {
-                company: index_of(co),
-                id,
-                name,
-                keys,
-                hints,
-            });
+            let hints = if n.is_empty() { vec![] } else { vec![format!("n:{n}")] };
+            out.push(Rec { company: index_of(co), id, name, keys, hints });
         }
     }
     Ok(out)
 }
 
 /// Every product (not hidden) of these companies.
-fn product_recs(
-    c: &Connection,
-    list: &[&Company],
-    index_of: impl Fn(&Company) -> usize,
-) -> rusqlite::Result<Vec<Rec>> {
+fn product_recs(c: &Connection, list: &[&Company], index_of: impl Fn(&Company) -> usize) -> rusqlite::Result<Vec<Rec>> {
     let mut out = Vec::new();
     for co in list {
         let mut st = c.prepare("SELECT id, name, IFNULL(barcode, ''), IFNULL(other_names, '') FROM product WHERE workspace_id = ?1 AND hidden_at IS NULL")?;
-        let rows = st.query_map([co.id()], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        })?;
+        let rows = st.query_map([co.id()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?;
         for row in rows {
             let (id, name, barcode, others) = row?;
             let mut keys: Vec<String> = std::iter::once(name.as_str())
@@ -368,13 +292,7 @@ fn product_recs(
             if !barcode.trim().is_empty() {
                 keys.push(format!("b:{}", barcode.trim()));
             }
-            out.push(Rec {
-                company: index_of(co),
-                id,
-                name,
-                keys,
-                hints: vec![],
-            });
+            out.push(Rec { company: index_of(co), id, name, keys, hints: vec![] });
         }
     }
     Ok(out)
@@ -444,11 +362,7 @@ pub struct Choice {
 }
 
 /// The Owner picks which businesses count. Only businesses where the person is Owner change.
-pub async fn choose(
-    State(state): State<AppState>,
-    ctx: WsCtx,
-    Json(b): Json<Choice>,
-) -> ApiResult<Json<Value>> {
+pub async fn choose(State(state): State<AppState>, ctx: WsCtx, Json(b): Json<Choice>) -> ApiResult<Json<Value>> {
     state
         .db(move |s| {
             s.store.write(|tx| {
@@ -572,17 +486,10 @@ pub async fn overview(State(state): State<AppState>, ctx: WsCtx) -> ApiResult<Js
         .await
 }
 
-fn visible_party_ids(
-    c: &Connection,
-    ws: &str,
-    scope: &PartyScope,
-) -> rusqlite::Result<Vec<String>> {
-    c.prepare(&format!(
-        "SELECT p.id FROM party p WHERE p.workspace_id = ?1 AND p.archived_at IS NULL AND {}",
-        scope.sql()
-    ))?
-    .query_map([ws], |r| r.get(0))?
-    .collect()
+fn visible_party_ids(c: &Connection, ws: &str, scope: &PartyScope) -> rusqlite::Result<Vec<String>> {
+    c.prepare(&format!("SELECT p.id FROM party p WHERE p.workspace_id = ?1 AND p.archived_at IS NULL AND {}", scope.sql()))?
+        .query_map([ws], |r| r.get(0))?
+        .collect()
 }
 
 // ---------- combined balances, by party ----------
@@ -609,11 +516,7 @@ struct Part {
 
 /// To receive (or to pay), one row per party across the companies: what each company is owed
 /// (or owes), and the total. A party in several companies is one row.
-pub async fn balances(
-    State(state): State<AppState>,
-    ctx: WsCtx,
-    Query(q): Query<BalanceQ>,
-) -> ApiResult<Json<Value>> {
+pub async fn balances(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<BalanceQ>) -> ApiResult<Json<Value>> {
     let receivable = q.side.as_deref() != Some("payable");
     state
         .db(move |s| {
@@ -716,11 +619,7 @@ pub async fn balances(
 /// A party and its linked parties in the other companies: for each company, what they owe and
 /// what is owed to them (kept apart), with the pending bills. Only companies and parties the
 /// person may see are shown; a party they may not see is left out without a word.
-pub async fn party(
-    State(state): State<AppState>,
-    ctx: WsCtx,
-    Path((_, id)): Path<(String, String)>,
-) -> ApiResult<Json<Value>> {
+pub async fn party(State(state): State<AppState>, ctx: WsCtx, Path((_, id)): Path<(String, String)>) -> ApiResult<Json<Value>> {
     state
         .db(move |s| {
             s.store.read(|c| {
@@ -747,13 +646,7 @@ pub fn party_view(c: &Connection, org: &str, all: &[Company], id: &str) -> ApiRe
     let ids: Vec<(usize, String)> = match links.find(id) {
         Some(i) => {
             let g = links.group[i];
-            let mut v: Vec<(usize, String)> = links
-                .members()
-                .remove(&g)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|j| (links.recs[j].company, links.recs[j].id.clone()))
-                .collect();
+            let mut v: Vec<(usize, String)> = links.members().remove(&g).unwrap_or_default().into_iter().map(|j| (links.recs[j].company, links.recs[j].id.clone())).collect();
             v.sort_by_key(|(ci, _)| all[*ci].name.to_lowercase());
             v
         }
@@ -766,10 +659,7 @@ pub fn party_view(c: &Connection, org: &str, all: &[Company], id: &str) -> ApiRe
         let co = &all[ci];
         let parties_scope = co.party_scope("parties");
         let money_scope = co.party_scope("receivables");
-        let sees = |sc: &Option<PartyScope>| {
-            sc.as_ref()
-                .is_some_and(|s| s.allows_party(c, co.id(), &pid).unwrap_or(false))
-        };
+        let sees = |sc: &Option<PartyScope>| sc.as_ref().is_some_and(|s| s.allows_party(c, co.id(), &pid).unwrap_or(false));
         if !sees(&parties_scope) && !sees(&money_scope) {
             continue;
         }
@@ -785,31 +675,15 @@ pub fn party_view(c: &Connection, org: &str, all: &[Company], id: &str) -> ApiRe
             "party": { "id": pid, "name": name, "gstin": gstin, "phone": phone },
             "sees_balances": sees(&money_scope),
         });
-        if let (true, Some(scope), Some(ledger)) =
-            (sees(&money_scope), money_scope.as_ref(), ledger.as_deref())
-        {
+        if let (true, Some(scope), Some(ledger)) = (sees(&money_scope), money_scope.as_ref(), ledger.as_deref()) {
             let bills = books::open_bills(c, co.id(), scope, None, Some(ledger), &today)?;
-            let r: i64 = bills
-                .iter()
-                .filter(|b| b.receivable)
-                .map(|b| b.pending)
-                .sum();
-            let p: i64 = bills
-                .iter()
-                .filter(|b| !b.receivable)
-                .map(|b| b.pending)
-                .sum();
+            let r: i64 = bills.iter().filter(|b| b.receivable).map(|b| b.pending).sum();
+            let p: i64 = bills.iter().filter(|b| !b.receivable).map(|b| b.pending).sum();
             to_receive += r;
             to_pay += p;
             m["receivable_paise"] = json!(r);
             m["payable_paise"] = json!(p);
-            m["overdue_paise"] = json!(
-                bills
-                    .iter()
-                    .filter(|b| b.receivable && b.overdue_days > 0)
-                    .map(|b| b.pending)
-                    .sum::<i64>()
-            );
+            m["overdue_paise"] = json!(bills.iter().filter(|b| b.receivable && b.overdue_days > 0).map(|b| b.pending).sum::<i64>());
             m["bills"] = json!(bills.iter().map(OpenBill::json).collect::<Vec<_>>());
         } else if sees(&money_scope) {
             m["receivable_paise"] = json!(0);
@@ -879,19 +753,12 @@ fn stock_rows(c: &Connection, co: &Company) -> rusqlite::Result<Vec<StockRow>> {
 
 fn same_unit(units: &[Option<&str>]) -> Option<String> {
     let first = units.first().copied().flatten()?;
-    units
-        .iter()
-        .all(|u| u.is_some_and(|u| u.eq_ignore_ascii_case(first)))
-        .then(|| first.to_string())
+    units.iter().all(|u| u.is_some_and(|u| u.eq_ignore_ascii_case(first))).then(|| first.to_string())
 }
 
 /// Stock, one row per product across the companies: each company's quantity and the total when
 /// every company counts it in the same unit.
-pub async fn stock(
-    State(state): State<AppState>,
-    ctx: WsCtx,
-    Query(q): Query<StockQ>,
-) -> ApiResult<Json<Value>> {
+pub async fn stock(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<StockQ>) -> ApiResult<Json<Value>> {
     state
         .db(move |s| {
             s.store.read(|c| {
@@ -971,11 +838,7 @@ pub async fn stock(
 }
 
 /// One product across the companies, with stock by godown in each.
-pub async fn product(
-    State(state): State<AppState>,
-    ctx: WsCtx,
-    Path((_, id)): Path<(String, String)>,
-) -> ApiResult<Json<Value>> {
+pub async fn product(State(state): State<AppState>, ctx: WsCtx, Path((_, id)): Path<(String, String)>) -> ApiResult<Json<Value>> {
     state
         .db(move |s| {
             s.store.read(|c| {
@@ -1058,11 +921,7 @@ fn kind_of(k: Option<&str>) -> ApiResult<(&'static str, &'static str)> {
 }
 
 /// Linked groups (records in more than one company) and same-name suggestions to confirm.
-pub async fn links(
-    State(state): State<AppState>,
-    ctx: WsCtx,
-    Query(q): Query<LinksQ>,
-) -> ApiResult<Json<Value>> {
+pub async fn links(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<LinksQ>) -> ApiResult<Json<Value>> {
     let (kind, module) = kind_of(q.kind.as_deref())?;
     state
         .db(move |s| {
@@ -1145,11 +1004,7 @@ pub struct Decide {
 
 /// Link two records, keep them apart, or take one record out of its group. Needs edit rights
 /// (parties.edit or inventory.edit) in every company involved.
-pub async fn decide(
-    State(state): State<AppState>,
-    ctx: WsCtx,
-    Json(b): Json<Decide>,
-) -> ApiResult<Json<Value>> {
+pub async fn decide(State(state): State<AppState>, ctx: WsCtx, Json(b): Json<Decide>) -> ApiResult<Json<Value>> {
     let (kind, module) = kind_of(b.kind.as_deref())?;
     state
         .db(move |s| {
@@ -1222,31 +1077,18 @@ pub async fn decide(
 
 /// For each party of this business the person may see: what its linked parties in the other
 /// companies owe and are owed (only companies and parties the person may see there).
-pub fn other_companies(
-    c: &Connection,
-    ctx: &WsCtx,
-    party_ids: &HashSet<String>,
-) -> ApiResult<HashMap<String, Vec<Value>>> {
+pub fn other_companies(c: &Connection, ctx: &WsCtx, party_ids: &HashSet<String>) -> ApiResult<HashMap<String, Vec<Value>>> {
     let (org, all) = companies(c, ctx)?;
     let mut out: HashMap<String, Vec<Value>> = HashMap::new();
-    if all.len() < 2
-        || !all
-            .iter()
-            .any(|co| co.id() == ctx.workspace_id && co.included)
-    {
+    if all.len() < 2 || !all.iter().any(|co| co.id() == ctx.workspace_id && co.included) {
         return Ok(out);
     }
     let links = party_links(c, &org, &all)?;
     let today = books::india_today(now_ms());
     // Balances in the other companies, per party, computed once per company.
     let mut sums: HashMap<String, (i64, i64)> = HashMap::new();
-    for co in all
-        .iter()
-        .filter(|co| co.included && co.id() != ctx.workspace_id)
-    {
-        let Some(scope) = co.party_scope("receivables") else {
-            continue;
-        };
+    for co in all.iter().filter(|co| co.included && co.id() != ctx.workspace_id) {
+        let Some(scope) = co.party_scope("receivables") else { continue };
         for b in books::open_bills(c, co.id(), &scope, None, None, &today)? {
             if let Some(p) = &b.party {
                 let e = sums.entry(p.id.clone()).or_default();
@@ -1283,13 +1125,7 @@ mod tests {
     use super::*;
 
     fn rec(company: usize, id: &str, name: &str, keys: &[&str]) -> Rec {
-        Rec {
-            company,
-            id: id.into(),
-            name: name.into(),
-            keys: keys.iter().map(|s| s.to_string()).collect(),
-            hints: vec![format!("n:{}", norm_name(name))],
-        }
+        Rec { company, id: id.into(), name: name.into(), keys: keys.iter().map(|s| s.to_string()).collect(), hints: vec![format!("n:{}", norm_name(name))] }
     }
 
     #[test]
@@ -1297,12 +1133,9 @@ mod tests {
         assert_eq!(norm_name("M/s. Ganesh  Agencies."), "ganesh agencies");
         assert_eq!(norm_name("MS Ganesh Agencies"), "ganesh agencies");
         assert_eq!(norm_name("Ms"), "ms");
-        assert_eq!(
-            mobiles("+91 98450-12345, 2345 6789 / 9886012345"),
-            vec!["9845012345", "9886012345"]
-        );
+        assert_eq!(mobiles("+91 98450-12345, 2345 6789 / 9886012345"), vec!["9845012345", "9886012345"]);
         assert!(mobiles("2345678").is_empty());
-    }
+            }
 
     #[test]
     fn links_across_companies_only_and_respect_decisions() {
@@ -1318,10 +1151,7 @@ mod tests {
         let l = Links::build(recs.clone(), &HashMap::new());
         assert_eq!(l.group[0], l.group[1], "same GSTIN links");
         assert_ne!(l.group[0], l.group[2], "same name only suggests");
-        assert_ne!(
-            l.group[3], l.group[4],
-            "two parties of one company are not linked to each other"
-        );
+        assert_ne!(l.group[3], l.group[4], "two parties of one company are not linked to each other");
         assert_eq!(l.suggestions.len(), 2, "{:?}", l.suggestions);
 
         let mut d = HashMap::new();
@@ -1337,26 +1167,14 @@ mod tests {
 
     #[test]
     fn a_too_common_key_links_nothing() {
-        let recs: Vec<Rec> = (0..=COMMON_KEY)
-            .map(|i| {
-                rec(
-                    i % 3,
-                    &format!("p{i}"),
-                    &format!("Party {i}"),
-                    &["m:9999999999"],
-                )
-            })
-            .collect();
+        let recs: Vec<Rec> = (0..=COMMON_KEY).map(|i| rec(i % 3, &format!("p{i}"), &format!("Party {i}"), &["m:9999999999"])).collect();
         let l = Links::build(recs, &HashMap::new());
         assert_eq!(l.members().len(), COMMON_KEY + 1);
     }
 
     #[test]
     fn units() {
-        assert_eq!(
-            same_unit(&[Some("Nos"), Some("nos")]).as_deref(),
-            Some("Nos")
-        );
+        assert_eq!(same_unit(&[Some("Nos"), Some("nos")]).as_deref(), Some("Nos"));
         assert_eq!(same_unit(&[Some("Nos"), Some("Box")]), None);
         assert_eq!(same_unit(&[Some("Nos"), None]), None);
     }

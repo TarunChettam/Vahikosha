@@ -45,18 +45,13 @@ pub const NEAR_EXPIRY_DAYS: i64 = 60;
 fn trimmed(v: &Option<String>, max: usize) -> ApiResult<Option<String>> {
     match v.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         None => Ok(None),
-        Some(s) if s.chars().count() > max => Err(ApiError::BadRequest(format!(
-            "keep it under {max} characters"
-        ))),
+        Some(s) if s.chars().count() > max => Err(ApiError::BadRequest(format!("keep it under {max} characters"))),
         Some(s) => Ok(Some(s.to_string())),
     }
 }
 
 fn like(q: &Option<String>) -> String {
-    format!(
-        "%{}%",
-        q.as_deref().unwrap_or("").trim().replace(['%', '_'], "")
-    )
+    format!("%{}%", q.as_deref().unwrap_or("").trim().replace(['%', '_'], ""))
 }
 
 // ---------- making products from Tally ----------
@@ -136,11 +131,7 @@ const FROM: &str = "FROM product p
 /// Tally writes the value of stock as a debit (negative). Screens show it with the sign of the
 /// quantity: positive for stock held, negative only when stock has gone below zero.
 pub fn stock_value(qty: i64, tally_value: i64) -> i64 {
-    if qty < 0 {
-        -tally_value.abs()
-    } else {
-        tally_value.abs()
-    }
+    if qty < 0 { -tally_value.abs() } else { tally_value.abs() }
 }
 
 /// "out" (nothing in stock), "low" (below the minimum level), "ok", or "none" for a product with
@@ -158,9 +149,7 @@ fn product_json(r: &rusqlite::Row<'_>, sees: Sees) -> rusqlite::Result<Value> {
     let guid: Option<String> = r.get(3)?;
     let item: Option<String> = r.get(4)?;
     let closing: Option<i64> = r.get(20)?;
-    let value: Option<i64> = r
-        .get::<_, Option<i64>>(21)?
-        .map(|v| stock_value(closing.unwrap_or(0), v));
+    let value: Option<i64> = r.get::<_, Option<i64>>(21)?.map(|v| stock_value(closing.unwrap_or(0), v));
     let min: Option<i64> = r.get(18)?;
     let others: Option<String> = r.get(17)?;
     let mut v = json!({
@@ -209,11 +198,9 @@ fn product_json(r: &rusqlite::Row<'_>, sees: Sees) -> rusqlite::Result<Value> {
 }
 
 pub(crate) fn load_product(c: &Connection, ws: &str, id: &str, sees: Sees) -> ApiResult<Value> {
-    c.query_row(
-        &format!("SELECT {COLS} {FROM} WHERE p.workspace_id = ?1 AND p.id = ?2"),
-        params![ws, id],
-        |r| product_json(r, sees),
-    )
+    c.query_row(&format!("SELECT {COLS} {FROM} WHERE p.workspace_id = ?1 AND p.id = ?2"), params![ws, id], |r| {
+        product_json(r, sees)
+    })
     .optional()?
     .ok_or(ApiError::NotFound)
 }
@@ -233,11 +220,7 @@ pub struct ListQuery {
     offset: Option<i64>,
 }
 
-pub async fn list_products(
-    State(state): State<AppState>,
-    ctx: WsCtx,
-    Query(q): Query<ListQuery>,
-) -> ApiResult<Json<Value>> {
+pub async fn list_products(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<ListQuery>) -> ApiResult<Json<Value>> {
     ctx.require("inventory", "view")?;
     let sees = Sees::of(&ctx);
     let ws = ctx.workspace_id.clone();
@@ -336,11 +319,7 @@ fn godown_status(c: &Connection, ws: &str) -> rusqlite::Result<Value> {
 /// godown, batch, closing quantity, closing value, expiry, made on.
 type GodownRow = (String, String, i64, i64, Option<String>, Option<String>);
 
-pub async fn get_product(
-    State(state): State<AppState>,
-    ctx: WsCtx,
-    Path((_ws, id)): Path<(String, String)>,
-) -> ApiResult<Json<Value>> {
+pub async fn get_product(State(state): State<AppState>, ctx: WsCtx, Path((_ws, id)): Path<(String, String)>) -> ApiResult<Json<Value>> {
     ctx.require("inventory", "view")?;
     let sees = Sees::of(&ctx);
     let ws = ctx.workspace_id.clone();
@@ -434,17 +413,10 @@ pub(crate) fn images(c: &Connection, product: &str) -> rusqlite::Result<Vec<Valu
 
 /// Recent stock movements of a product from the Tally copy. Rates and amounts only for people
 /// who may see prices; parties only those the person may see.
-pub async fn product_movements(
-    State(state): State<AppState>,
-    ctx: WsCtx,
-    Path((_ws, id)): Path<(String, String)>,
-) -> ApiResult<Json<Value>> {
+pub async fn product_movements(State(state): State<AppState>, ctx: WsCtx, Path((_ws, id)): Path<(String, String)>) -> ApiResult<Json<Value>> {
     ctx.require("inventory", "view")?;
     let sees = Sees::of(&ctx);
-    let party_scope = ctx
-        .require("parties", "view")
-        .ok()
-        .map(|sc| PartyScope::new(&ctx, sc));
+    let party_scope = ctx.require("parties", "view").ok().map(|sc| PartyScope::new(&ctx, sc));
     let ws = ctx.workspace_id.clone();
     state
         .db(move |s| {
@@ -514,9 +486,7 @@ fn check_input(b: &ProductInput) -> ApiResult<()> {
     if let Some(Some(g)) = b.gst_rate_bp
         && !(0..=10000).contains(&g)
     {
-        return Err(ApiError::BadRequest(
-            "GST rate must be between 0% and 100%".into(),
-        ));
+        return Err(ApiError::BadRequest("GST rate must be between 0% and 100%".into()));
     }
     if let Some(Some(m)) = b.mrp_paise
         && m <= 0
@@ -526,56 +496,33 @@ fn check_input(b: &ProductInput) -> ApiResult<()> {
     if let Some(Some(m)) = b.min_stock_qty
         && m < 0
     {
-        return Err(ApiError::BadRequest(
-            "minimum stock cannot be below zero".into(),
-        ));
+        return Err(ApiError::BadRequest("minimum stock cannot be below zero".into()));
     }
     if let Some(h) = b.hsn.as_deref().map(str::trim).filter(|s| !s.is_empty())
         && (!h.chars().all(|c| c.is_ascii_digit()) || !(4..=8).contains(&h.len()))
     {
-        return Err(ApiError::BadRequest(
-            "HSN or SAC code is 4 to 8 digits".into(),
-        ));
+        return Err(ApiError::BadRequest("HSN or SAC code is 4 to 8 digits".into()));
     }
-    if let Some(bc) = b
-        .barcode
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    if let Some(bc) = b.barcode.as_deref().map(str::trim).filter(|s| !s.is_empty())
         && (bc.len() > 48 || !bc.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
     {
-        return Err(ApiError::BadRequest(
-            "barcode can have letters, digits and dashes only".into(),
-        ));
+        return Err(ApiError::BadRequest("barcode can have letters, digits and dashes only".into()));
     }
     if let Some(list) = &b.other_names
         && (list.len() > 10 || list.iter().any(|n| n.chars().count() > 100))
     {
-        return Err(ApiError::BadRequest(
-            "up to 10 other names, each under 100 characters".into(),
-        ));
+        return Err(ApiError::BadRequest("up to 10 other names, each under 100 characters".into()));
     }
     Ok(())
 }
 
 fn other_names(list: &Option<Vec<String>>) -> Option<String> {
     list.as_ref()
-        .map(|l| {
-            l.iter()
-                .map(|n| n.trim())
-                .filter(|n| !n.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
+        .map(|l| l.iter().map(|n| n.trim()).filter(|n| !n.is_empty()).collect::<Vec<_>>().join("\n"))
         .filter(|s| !s.is_empty())
 }
 
-fn name_taken(
-    c: &Connection,
-    ws: &str,
-    name: &str,
-    except: Option<&str>,
-) -> rusqlite::Result<bool> {
+fn name_taken(c: &Connection, ws: &str, name: &str, except: Option<&str>) -> rusqlite::Result<bool> {
     let n: i64 = c.query_row(
         "SELECT (SELECT COUNT(*) FROM product WHERE workspace_id = ?1 AND name = ?2 COLLATE NOCASE AND id <> IFNULL(?3, ''))
               + (SELECT COUNT(*) FROM tally_stock_item i WHERE i.workspace_id = ?1 AND i.name = ?2 COLLATE NOCASE AND i.deleted_in_tally = 0
@@ -599,12 +546,7 @@ fn check_category(c: &Connection, ws: &str, id: &Option<Option<String>>) -> ApiR
     Ok(())
 }
 
-fn barcode_taken(
-    c: &Connection,
-    ws: &str,
-    code: &str,
-    except: Option<&str>,
-) -> rusqlite::Result<Option<String>> {
+fn barcode_taken(c: &Connection, ws: &str, code: &str, except: Option<&str>) -> rusqlite::Result<Option<String>> {
     c.query_row(
         "SELECT name FROM product WHERE workspace_id = ?1 AND barcode = ?2 AND id <> IFNULL(?3, '') AND hidden_at IS NULL",
         params![ws, code, except],
@@ -614,18 +556,11 @@ fn barcode_taken(
 }
 
 /// Make a product that exists only in Vahikosha ("not in Tally").
-pub async fn create_product(
-    State(state): State<AppState>,
-    ctx: WsCtx,
-    Json(b): Json<ProductInput>,
-) -> ApiResult<Json<Value>> {
+pub async fn create_product(State(state): State<AppState>, ctx: WsCtx, Json(b): Json<ProductInput>) -> ApiResult<Json<Value>> {
     ctx.require("inventory", "create")?;
     check_input(&b)?;
-    let name = trimmed(&b.name, 200)?
-        .ok_or_else(|| ApiError::BadRequest("product name is required".into()))?;
-    let unit = trimmed(&b.unit, 30)?.ok_or_else(|| {
-        ApiError::BadRequest("unit is required (for example Nos, Kg, Box)".into())
-    })?;
+    let name = trimmed(&b.name, 200)?.ok_or_else(|| ApiError::BadRequest("product name is required".into()))?;
+    let unit = trimmed(&b.unit, 30)?.ok_or_else(|| ApiError::BadRequest("unit is required (for example Nos, Kg, Box)".into()))?;
     let sees = Sees::of(&ctx);
     let ws = ctx.workspace_id.clone();
     let me = ctx.auth.user_id.clone();
@@ -775,23 +710,15 @@ pub async fn add_image(
 ) -> ApiResult<Json<Value>> {
     ctx.require("inventory", "edit")?;
     let b64 = base64::engine::general_purpose::STANDARD;
-    let bytes = b64
-        .decode(b.data.as_bytes())
-        .map_err(|_| ApiError::BadRequest("the photo could not be read".into()))?;
-    let thumb = b64
-        .decode(b.thumb.as_bytes())
-        .map_err(|_| ApiError::BadRequest("the photo could not be read".into()))?;
+    let bytes = b64.decode(b.data.as_bytes()).map_err(|_| ApiError::BadRequest("the photo could not be read".into()))?;
+    let thumb = b64.decode(b.thumb.as_bytes()).map_err(|_| ApiError::BadRequest("the photo could not be read".into()))?;
     if bytes.is_empty() || bytes.len() > MAX_IMAGE || thumb.is_empty() || thumb.len() > MAX_THUMB {
         return Err(ApiError::BadRequest("the photo must be under 3 MB".into()));
     }
     // The small copy is always made by the browser as a JPEG or WebP.
-    let thumb_ok = looks_like("image/jpeg", &thumb)
-        || looks_like("image/webp", &thumb)
-        || looks_like("image/png", &thumb);
+    let thumb_ok = looks_like("image/jpeg", &thumb) || looks_like("image/webp", &thumb) || looks_like("image/png", &thumb);
     if !looks_like(&b.mime, &bytes) || !thumb_ok {
-        return Err(ApiError::BadRequest(
-            "add a photo (JPEG, PNG or WebP)".into(),
-        ));
+        return Err(ApiError::BadRequest("add a photo (JPEG, PNG or WebP)".into()));
     }
     let ws = ctx.workspace_id.clone();
     state
@@ -889,10 +816,7 @@ pub async fn get_image(
         .db(move |s| {
             s.store.read(|c| {
                 c.query_row(
-                    &format!(
-                        "SELECT mime, {} FROM product_image WHERE id = ?1 AND workspace_id = ?2",
-                        if small { "thumb" } else { "bytes" }
-                    ),
+                    &format!("SELECT mime, {} FROM product_image WHERE id = ?1 AND workspace_id = ?2", if small { "thumb" } else { "bytes" }),
                     params![iid, ws],
                     |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)),
                 )
@@ -902,14 +826,7 @@ pub async fn get_image(
         })
         .await?;
     let mime = if small {
-        if looks_like("image/webp", &bytes) {
-            "image/webp"
-        } else if looks_like("image/png", &bytes) {
-            "image/png"
-        } else {
-            "image/jpeg"
-        }
-        .to_string()
+        if looks_like("image/webp", &bytes) { "image/webp" } else if looks_like("image/png", &bytes) { "image/png" } else { "image/jpeg" }.to_string()
     } else {
         mime
     };
@@ -958,14 +875,9 @@ pub struct NameInput {
     name: String,
 }
 
-pub async fn create_category(
-    State(state): State<AppState>,
-    ctx: WsCtx,
-    Json(b): Json<NameInput>,
-) -> ApiResult<Json<Value>> {
+pub async fn create_category(State(state): State<AppState>, ctx: WsCtx, Json(b): Json<NameInput>) -> ApiResult<Json<Value>> {
     ctx.require("inventory", "edit")?;
-    let name = trimmed(&Some(b.name), 100)?
-        .ok_or_else(|| ApiError::BadRequest("category name is required".into()))?;
+    let name = trimmed(&Some(b.name), 100)?.ok_or_else(|| ApiError::BadRequest("category name is required".into()))?;
     let ws = ctx.workspace_id.clone();
     state
         .db(move |s| {
@@ -997,11 +909,7 @@ pub struct AlertQuery {
 
 /// Low stock, out of stock (only products with a minimum level set, so dead items stay quiet),
 /// batches near expiry and expired batches still in stock.
-pub async fn stock_alerts(
-    State(state): State<AppState>,
-    ctx: WsCtx,
-    Query(q): Query<AlertQuery>,
-) -> ApiResult<Json<Value>> {
+pub async fn stock_alerts(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<AlertQuery>) -> ApiResult<Json<Value>> {
     ctx.require("inventory", "view")?;
     let sees = Sees::of(&ctx);
     let days = q.days.unwrap_or(NEAR_EXPIRY_DAYS).clamp(1, 730);

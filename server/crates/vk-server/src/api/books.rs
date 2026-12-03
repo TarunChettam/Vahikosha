@@ -19,8 +19,7 @@ const ISO: &[time::format_description::FormatItem<'static>] =
 /// Today's date in India (UTC+5:30), "YYYY-MM-DD".
 pub fn india_today(now_ms: i64) -> String {
     let ist = now_ms / 1000 + 5 * 3600 + 30 * 60;
-    let d =
-        time::OffsetDateTime::from_unix_timestamp(ist).unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+    let d = time::OffsetDateTime::from_unix_timestamp(ist).unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
     d.date().format(ISO).unwrap_or_default()
 }
 
@@ -54,10 +53,7 @@ pub fn credit_days(period: Option<&str>) -> Option<i64> {
 
 /// IDs made by the server are safe to place in SQL text; anything else is refused.
 fn safe_id(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 64
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// Which parties a person may see for an action, as a SQL condition on the party table `p`.
@@ -90,11 +86,7 @@ impl PartyScope {
         if self.is_all() {
             return "1".into();
         }
-        let me = if safe_id(&self.user_id) {
-            self.user_id.as_str()
-        } else {
-            "-"
-        };
+        let me = if safe_id(&self.user_id) { self.user_id.as_str() } else { "-" };
         let own = format!("(p.collector_id = '{me}' OR p.salesperson_id = '{me}')");
         match self.scope {
             Scope::Own => own,
@@ -105,14 +97,7 @@ impl PartyScope {
                     .filter(|b| safe_id(b))
                     .map(|b| format!("'{b}'"))
                     .collect();
-                format!(
-                    "(p.branch_id IN ({}) OR {own})",
-                    if list.is_empty() {
-                        "''".into()
-                    } else {
-                        list.join(",")
-                    }
-                )
+                format!("(p.branch_id IN ({}) OR {own})", if list.is_empty() { "''".into() } else { list.join(",") })
             }
         }
     }
@@ -143,11 +128,7 @@ pub struct PartyRef {
 }
 
 /// Parties in scope that have a Tally ledger: ledger name -> party.
-pub fn parties_by_ledger(
-    c: &Connection,
-    ws: &str,
-    scope: &PartyScope,
-) -> rusqlite::Result<HashMap<String, PartyRef>> {
+pub fn parties_by_ledger(c: &Connection, ws: &str, scope: &PartyScope) -> rusqlite::Result<HashMap<String, PartyRef>> {
     let sql = format!(
         "SELECT l.name, p.id, p.name, g.name, p.group_id, t.name, p.territory_id, p.collector_id, u.display_name,
                 p.salesperson_id, p.credit_days, COALESCE(l.mobile, l.phone, p.phone)
@@ -280,10 +261,9 @@ pub fn open_bills(
             .and_then(|d| days_between(d, today))
             .filter(|n| *n > 0)
             .unwrap_or(0);
-        let disputed = party.as_ref().is_some_and(|p| {
-            disputes.contains(&(p.id.clone(), bill.clone()))
-                || disputes.contains(&(p.id.clone(), String::new()))
-        });
+        let disputed = party
+            .as_ref()
+            .is_some_and(|p| disputes.contains(&(p.id.clone(), bill.clone())) || disputes.contains(&(p.id.clone(), String::new())));
         out.push(OpenBill {
             ledger,
             bill,
@@ -367,11 +347,7 @@ pub fn tally_receipts_by_day(
     let mut out: HashMap<String, i64> = HashMap::new();
     let mut st = c.prepare(&sql)?;
     let rows = st.query_map(params![ws, from, to], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, i64>(2)?,
-        ))
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
     })?;
     for row in rows {
         let (day, ledger, amt) = row?;
@@ -398,20 +374,9 @@ mod tests {
 
     #[test]
     fn scope_sql_never_pastes_unsafe_ids() {
-        let s = PartyScope {
-            scope: Scope::Own,
-            user_id: "x' OR 1 --".into(),
-            branches: vec![],
-        };
+        let s = PartyScope { scope: Scope::Own, user_id: "x' OR 1 --".into(), branches: vec![] };
         assert!(!s.sql().contains("OR 1"));
-        let s = PartyScope {
-            scope: Scope::Branch,
-            user_id: "u1".into(),
-            branches: vec!["b1".into(), "b'2".into()],
-        };
-        assert_eq!(
-            s.sql(),
-            "(p.branch_id IN ('b1') OR (p.collector_id = 'u1' OR p.salesperson_id = 'u1'))"
-        );
+        let s = PartyScope { scope: Scope::Branch, user_id: "u1".into(), branches: vec!["b1".into(), "b'2".into()] };
+        assert_eq!(s.sql(), "(p.branch_id IN ('b1') OR (p.collector_id = 'u1' OR p.salesperson_id = 'u1'))");
     }
 }

@@ -14,18 +14,9 @@ async fn parties_come_from_tally_and_follow_its_names() {
     let b = Books::new().await;
     let (st, v) = b.get("/parties?limit=50", &b.owner).await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    let names: Vec<&str> = v["parties"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|p| p["name"].as_str().unwrap())
-        .collect();
+    let names: Vec<&str> = v["parties"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
     // Debtors (also in sub-groups) and creditors get a party; cash, bank and sales ledgers do not.
-    assert_eq!(
-        names,
-        vec!["Ganesh Agencies", "Lakshmi Stores", "Shree Metals"],
-        "{v}"
-    );
+    assert_eq!(names, vec!["Ganesh Agencies", "Lakshmi Stores", "Shree Metals"], "{v}");
     let g = b.party("Ganesh Agencies").await;
     assert_eq!(g["roles"], json!(["customer"]));
     assert_eq!(g["gstin"], "29ABCDE1234F1Z5");
@@ -35,18 +26,10 @@ async fn parties_come_from_tally_and_follow_its_names() {
 
     // Tally owns the name of a linked party.
     let id = g["id"].as_str().unwrap();
-    let (st, e) = b
-        .patch(
-            &format!("/parties/{id}"),
-            &b.owner,
-            json!({ "name": "Ganesh & Sons" }),
-        )
-        .await;
+    let (st, e) = b.patch(&format!("/parties/{id}"), &b.owner, json!({ "name": "Ganesh & Sons" })).await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{e}");
     // Vahikosha's own details can change.
-    let (st, e) = b
-        .post("/party-groups", &b.owner, json!({ "name": "Key accounts" }))
-        .await;
+    let (st, e) = b.post("/party-groups", &b.owner, json!({ "name": "Key accounts" })).await;
     assert_eq!(st, StatusCode::OK, "{e}");
     let grp = e["id"].as_str().unwrap().to_string();
     let (st, e) = b
@@ -56,18 +39,13 @@ async fn parties_come_from_tally_and_follow_its_names() {
     assert_eq!(e["roles"], json!(["customer", "dealer"]));
     assert_eq!(e["group"]["name"], "Key accounts");
     let (st, e) = b
-        .post(
-            &format!("/parties/{id}/contacts"),
-            &b.owner,
-            json!({ "name": "Ravi", "mobile": "98450 12345", "is_primary": true }),
-        )
+        .post(&format!("/parties/{id}/contacts"), &b.owner, json!({ "name": "Ravi", "mobile": "98450 12345", "is_primary": true }))
         .await;
     assert_eq!(st, StatusCode::OK, "{e}");
     assert_eq!(e["contacts"][0]["name"], "Ravi");
 
     // Renamed in Tally: the party follows, keeping Vahikosha's details.
-    b.tally
-        .with(|m| m.rename("Ganesh Agencies", "Ganesh Agencies Pvt Ltd"));
+    b.tally.with(|m| m.rename("Ganesh Agencies", "Ganesh Agencies Pvt Ltd"));
     assert_eq!(b.sync().await["status"], "ok");
     let g2 = b.party("Ganesh Agencies Pvt Ltd").await;
     assert_eq!(g2["id"], id);
@@ -82,17 +60,9 @@ async fn parties_come_from_tally_and_follow_its_names() {
 async fn parties_made_in_vahikosha_link_when_their_ledger_reaches_tally() {
     let b = Books::new().await;
     // A name Tally already has is refused (it would be the same party twice).
-    let (st, e) = b
-        .post("/parties", &b.owner, json!({ "name": "lakshmi stores" }))
-        .await;
+    let (st, e) = b.post("/parties", &b.owner, json!({ "name": "lakshmi stores" })).await;
     assert_eq!(st, StatusCode::CONFLICT, "{e}");
-    let (st, bad) = b
-        .post(
-            "/parties",
-            &b.owner,
-            json!({ "name": "X", "gstin": "29ABCDE1234F1Z0" }),
-        )
-        .await;
+    let (st, bad) = b.post("/parties", &b.owner, json!({ "name": "X", "gstin": "29ABCDE1234F1Z0" })).await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}");
     let (st, p) = b
         .post("/parties", &b.owner, json!({ "name": "Nandi Electricals", "roles": ["customer"], "phone": "0821 2345678", "address": "Hebbal\nMysuru", "pincode": "570016" }))
@@ -103,29 +73,11 @@ async fn parties_made_in_vahikosha_link_when_their_ledger_reaches_tally() {
     assert_eq!(p["tally"]["parent_for_new"], "Sundry Debtors");
     // Until it has a ledger, its details are Vahikosha's own and can be changed.
     let id = p["id"].as_str().unwrap();
-    let (st, e) = b
-        .patch(
-            &format!("/parties/{id}"),
-            &b.owner,
-            json!({ "phone": "0821 2345679", "version": 1 }),
-        )
-        .await;
+    let (st, e) = b.patch(&format!("/parties/{id}"), &b.owner, json!({ "phone": "0821 2345679", "version": 1 })).await;
     assert_eq!(st, StatusCode::OK, "{e}");
-    let (st, e) = b
-        .patch(
-            &format!("/parties/{id}"),
-            &b.owner,
-            json!({ "phone": "1", "version": 1 }),
-        )
-        .await;
+    let (st, e) = b.patch(&format!("/parties/{id}"), &b.owner, json!({ "phone": "1", "version": 1 })).await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{e}");
-    let (st, e) = b
-        .patch(
-            &format!("/parties/{id}"),
-            &b.owner,
-            json!({ "notes": "x", "version": 1 }),
-        )
-        .await;
+    let (st, e) = b.patch(&format!("/parties/{id}"), &b.owner, json!({ "notes": "x", "version": 1 })).await;
     assert_eq!(st, StatusCode::CONFLICT, "stale version: {e}");
 
     // The ledger appears in Tally (later, Push to Tally makes it): the party links, no second party.
@@ -154,17 +106,10 @@ async fn outstanding_and_ageing_match_tally_to_the_rupee() {
     // Bills carry Tally's 30-day credit period: S-3 (10 days old) is not due yet.
     assert_eq!(r["summary"]["overdue_paise"], 5_900_000);
     let (_, r) = b.get("/receivables?by=bill", &b.owner).await;
-    let s2 = r["bills"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|x| x["bill"] == "S-2")
-        .unwrap();
+    let s2 = r["bills"].as_array().unwrap().iter().find(|x| x["bill"] == "S-2").unwrap();
     assert_eq!(s2["overdue_days"], 15, "{s2}");
     assert_eq!(s2["due_date"], days_ago(15));
-    let (_, r) = b
-        .get("/receivables?overdue=true&bucket=over_90", &b.owner)
-        .await;
+    let (_, r) = b.get("/receivables?overdue=true&bucket=over_90", &b.owner).await;
     assert_eq!(r["summary"]["total_paise"], 3_000_000);
 
     // Payables side.
@@ -174,17 +119,8 @@ async fn outstanding_and_ageing_match_tally_to_the_rupee() {
 
     // A receipt entered in Tally settles S-1; after the sync it is gone from the list.
     b.tally.with(|m| {
-        m.add_voucher(
-            &today(),
-            "Receipt",
-            "R-1",
-            Some("Ganesh Agencies"),
-            vec![
-                line("Cash", "-30000.00", None),
-                line("Ganesh Agencies", "30000.00", Some(("S-1", "Agst Ref"))),
-            ],
-            vec![],
-        );
+        m.add_voucher(&today(), "Receipt", "R-1", Some("Ganesh Agencies"),
+            vec![line("Cash", "-30000.00", None), line("Ganesh Agencies", "30000.00", Some(("S-1", "Agst Ref")))], vec![]);
     });
     assert_eq!(b.sync().await["status"], "ok");
     let (_, r) = b.get("/receivables", &b.owner).await;
@@ -206,54 +142,25 @@ async fn collectors_see_only_their_own_parties() {
     assert_eq!(v["total"], 0);
     let lakshmi = b.party("Lakshmi Stores").await;
     let lid = lakshmi["id"].as_str().unwrap();
-    let (st, e) = b
-        .patch(
-            &format!("/parties/{lid}"),
-            &b.owner,
-            json!({ "collector_id": ravi }),
-        )
-        .await;
+    let (st, e) = b.patch(&format!("/parties/{lid}"), &b.owner, json!({ "collector_id": ravi })).await;
     assert_eq!(st, StatusCode::OK, "{e}");
     let (_, v) = b.get("/parties", &ravi_t).await;
     assert_eq!(v["total"], 1);
     let (_, r) = b.get("/receivables", &ravi_t).await;
-    assert_eq!(
-        r["summary"]["total_paise"], 1_180_000,
-        "only Lakshmi's bill: {r}"
-    );
+    assert_eq!(r["summary"]["total_paise"], 1_180_000, "only Lakshmi's bill: {r}");
     let g = b.party("Ganesh Agencies").await;
     let gid = g["id"].as_str().unwrap();
     let (st, _) = b.get(&format!("/parties/{gid}"), &ravi_t).await;
-    assert_eq!(
-        st,
-        StatusCode::NOT_FOUND,
-        "another collector's party stays hidden"
-    );
+    assert_eq!(st, StatusCode::NOT_FOUND, "another collector's party stays hidden");
     let (st, _) = b.get(&format!("/parties/{gid}/ledger"), &ravi_t).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
     // He cannot hand his party to someone else, or follow up on a party that is not his.
-    let (st, _) = b
-        .patch(
-            &format!("/parties/{lid}"),
-            &ravi_t,
-            json!({ "collector_id": null }),
-        )
-        .await;
+    let (st, _) = b.patch(&format!("/parties/{lid}"), &ravi_t, json!({ "collector_id": null })).await;
     assert_eq!(st, StatusCode::FORBIDDEN);
-    let (st, _) = b
-        .post(
-            "/follow-ups",
-            &ravi_t,
-            json!({ "party_id": gid, "kind": "call", "note": "x" }),
-        )
-        .await;
+    let (st, _) = b.post("/follow-ups", &ravi_t, json!({ "party_id": gid, "kind": "call", "note": "x" })).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
     let (st, f) = b
-        .post(
-            "/follow-ups",
-            &ravi_t,
-            json!({ "party_id": lid, "kind": "visit", "note": "Owner away", "next_date": today() }),
-        )
+        .post("/follow-ups", &ravi_t, json!({ "party_id": lid, "kind": "visit", "note": "Owner away", "next_date": today() }))
         .await;
     assert_eq!(st, StatusCode::OK, "{f}");
     let (_, list) = b.get("/follow-ups?view=today&mine=true", &ravi_t).await;
@@ -264,9 +171,7 @@ async fn collectors_see_only_their_own_parties() {
     assert!(d.get("tally").is_none(), "a collector has no Tally screen");
     // A salesperson can make a party, and is put in charge of it.
     let (asha, asha_t) = b.member("asha", "Asha S", "salesperson").await;
-    let (st, p) = b
-        .post("/parties", &asha_t, json!({ "name": "Kaveri Traders" }))
-        .await;
+    let (st, p) = b.post("/parties", &asha_t, json!({ "name": "Kaveri Traders" })).await;
     assert_eq!(st, StatusCode::OK, "{p}");
     assert_eq!(p["salesperson"]["id"], asha);
 }
@@ -288,40 +193,15 @@ async fn promises_disputes_and_confirmations() {
         .await;
     assert_eq!(p2["state"], "due_today");
     b.tally.with(|m| {
-        m.add_voucher(
-            &today(),
-            "Receipt",
-            "R-9",
-            Some("Ganesh Agencies"),
-            vec![
-                line("HDFC Bank", "-25000.00", None),
-                line("Ganesh Agencies", "25000.00", Some(("S-1", "Agst Ref"))),
-            ],
-            vec![],
-        );
+        m.add_voucher(&today(), "Receipt", "R-9", Some("Ganesh Agencies"),
+            vec![line("HDFC Bank", "-25000.00", None), line("Ganesh Agencies", "25000.00", Some(("S-1", "Agst Ref")))], vec![]);
     });
     b.sync().await;
-    let (_, list) = b
-        .get(
-            &format!("/follow-ups?party_id={gid}&view=promises"),
-            &b.owner,
-        )
-        .await;
-    let states: Vec<&str> = list["follow_ups"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|f| f["state"].as_str().unwrap())
-        .collect();
+    let (_, list) = b.get(&format!("/follow-ups?party_id={gid}&view=promises"), &b.owner).await;
+    let states: Vec<&str> = list["follow_ups"].as_array().unwrap().iter().map(|f| f["state"].as_str().unwrap()).collect();
     assert!(states.contains(&"kept"), "{list}");
     // A promise needs an amount and a date.
-    let (st, _) = b
-        .post(
-            "/follow-ups",
-            &b.owner,
-            json!({ "party_id": gid, "kind": "promise" }),
-        )
-        .await;
+    let (st, _) = b.post("/follow-ups", &b.owner, json!({ "party_id": gid, "kind": "promise" })).await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
     // A dispute on S-2 marks the bill, and it leaves the "chase first" list.
@@ -330,51 +210,16 @@ async fn promises_disputes_and_confirmations() {
         .await;
     assert_eq!(st, StatusCode::OK, "{d}");
     let (_, r) = b.get("/receivables?by=bill", &b.owner).await;
-    let s2 = r["bills"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|x| x["bill"] == "S-2")
-        .unwrap()
-        .clone();
+    let s2 = r["bills"].as_array().unwrap().iter().find(|x| x["bill"] == "S-2").unwrap().clone();
     assert_eq!(s2["disputed"], true);
     let (_, dash) = b.get("/dashboard", &b.owner).await;
-    assert!(
-        dash["top_overdue"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|t| t["overdue_paise"] != 2_900_000 || t["ledger"] != "Ganesh Agencies"),
-        "{dash}"
-    );
+    assert!(dash["top_overdue"].as_array().unwrap().iter().all(|t| t["overdue_paise"] != 2_900_000 || t["ledger"] != "Ganesh Agencies"), "{dash}");
     let did = d["id"].as_str().unwrap();
-    let (st, e) = b
-        .post(
-            &format!("/follow-ups/{did}/close"),
-            &b.owner,
-            json!({ "status": "kept" }),
-        )
-        .await;
-    assert_eq!(
-        st,
-        StatusCode::BAD_REQUEST,
-        "a dispute is resolved, not kept: {e}"
-    );
-    let (st, _) = b
-        .post(
-            &format!("/follow-ups/{did}/close"),
-            &b.owner,
-            json!({ "status": "resolved", "note": "Credit note given" }),
-        )
-        .await;
+    let (st, e) = b.post(&format!("/follow-ups/{did}/close"), &b.owner, json!({ "status": "kept" })).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "a dispute is resolved, not kept: {e}");
+    let (st, _) = b.post(&format!("/follow-ups/{did}/close"), &b.owner, json!({ "status": "resolved", "note": "Credit note given" })).await;
     assert_eq!(st, StatusCode::OK);
-    let (st, _) = b
-        .post(
-            &format!("/follow-ups/{did}/close"),
-            &b.owner,
-            json!({ "status": "resolved" }),
-        )
-        .await;
+    let (st, _) = b.post(&format!("/follow-ups/{did}/close"), &b.owner, json!({ "status": "resolved" })).await;
     assert_eq!(st, StatusCode::CONFLICT, "already closed");
 
     // Balance confirmation: sent, then confirmed.
@@ -383,13 +228,7 @@ async fn promises_disputes_and_confirmations() {
         .await;
     assert_eq!(st, StatusCode::OK, "{bc}");
     assert_eq!(bc["status"], "sent");
-    let (st, _) = b
-        .post(
-            &format!("/follow-ups/{}/close", bc["id"].as_str().unwrap()),
-            &b.owner,
-            json!({ "status": "confirmed" }),
-        )
-        .await;
+    let (st, _) = b.post(&format!("/follow-ups/{}/close", bc["id"].as_str().unwrap()), &b.owner, json!({ "status": "confirmed" })).await;
     assert_eq!(st, StatusCode::OK);
 
     // Sent twice by a phone with a weak signal: stored once.
@@ -398,31 +237,13 @@ async fn promises_disputes_and_confirmations() {
     assert_eq!(st, StatusCode::OK, "{a}");
     let (st, again) = b.post("/follow-ups", &b.owner, body).await;
     assert_eq!(st, StatusCode::OK, "{again}");
-    let (_, all) = b
-        .get(&format!("/follow-ups?party_id={gid}&view=all"), &b.owner)
-        .await;
-    assert_eq!(
-        all["follow_ups"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|f| f["id"] == "phone-0001-abcd")
-            .count(),
-        1
-    );
+    let (_, all) = b.get(&format!("/follow-ups?party_id={gid}&view=all"), &b.owner).await;
+    assert_eq!(all["follow_ups"].as_array().unwrap().iter().filter(|f| f["id"] == "phone-0001-abcd").count(), 1);
 
     // The party's activity shows the notes and the Tally vouchers.
     let (_, act) = b.get(&format!("/parties/{gid}/activity"), &b.owner).await;
-    let types: Vec<&str> = act["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|i| i["type"].as_str().unwrap())
-        .collect();
-    assert!(
-        types.contains(&"follow_up") && types.contains(&"tally_voucher"),
-        "{act}"
-    );
+    let types: Vec<&str> = act["items"].as_array().unwrap().iter().map(|i| i["type"].as_str().unwrap()).collect();
+    assert!(types.contains(&"follow_up") && types.contains(&"tally_voucher"), "{act}");
     let (_, led) = b.get(&format!("/parties/{gid}/ledger"), &b.owner).await;
     assert_eq!(led["closing_paise"], -3_400_000, "{led}");
 }

@@ -426,25 +426,11 @@ pub fn finish_run(
                 crate::api::tally::rebuild_outstanding(tx, ws)?;
             }
             // Parties follow the ledgers: new debtors and creditors get a party, names follow Tally.
-            if run
-                .counts
-                .get("ledgers")
-                .and_then(Value::as_i64)
-                .unwrap_or(0)
-                > 0
-                || was_full
-            {
+            if run.counts.get("ledgers").and_then(Value::as_i64).unwrap_or(0) > 0 || was_full {
                 crate::api::parties::refresh_from_tally(tx, ws, now)?;
             }
             // Products follow the stock items: new items get a product, names follow Tally.
-            if run
-                .counts
-                .get("stock_items")
-                .and_then(Value::as_i64)
-                .unwrap_or(0)
-                > 0
-                || was_full
-            {
+            if run.counts.get("stock_items").and_then(Value::as_i64).unwrap_or(0) > 0 || was_full {
                 crate::api::products::refresh_from_tally(tx, ws, now)?;
             }
             // Keep the query planner's statistics current as the copy grows.

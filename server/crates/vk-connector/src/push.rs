@@ -80,30 +80,18 @@ async fn ledger(
         && !alter
         && let Some((_, master_id)) = tally.find_ledger_by_name(company, &name).await?
     {
-        let r = PushResult::Created {
-            voucher_number: None,
-            master_id: Some(master_id),
-        };
+        let r = PushResult::Created { voucher_number: None, master_id: Some(master_id) };
         server.push_result(&job.id, &r).await?;
         return Ok(());
     }
     server.push_sent(&job.id).await?;
     let r = tally.import(&job.xml).await?;
     let result = if (r.created >= 1 || r.altered >= 1) && r.errors == 0 {
-        let found = tally
-            .find_ledger_by_name(company, &name)
-            .await
-            .ok()
-            .flatten();
-        PushResult::Created {
-            voucher_number: None,
-            master_id: found.map(|f| f.1),
-        }
+        let found = tally.find_ledger_by_name(company, &name).await.ok().flatten();
+        PushResult::Created { voucher_number: None, master_id: found.map(|f| f.1) }
     } else {
         PushResult::Refused {
-            error: r
-                .error_text
-                .unwrap_or_else(|| "Tally did not create the ledger".into()),
+            error: r.error_text.unwrap_or_else(|| "Tally did not create the ledger".into()),
         }
     };
     server.push_result(&job.id, &result).await?;

@@ -38,12 +38,7 @@ const MODES: &[&str] = &["cash", "cheque", "upi", "bank"];
 pub const ENTRY_TYPE: &str = "money_entry";
 pub const LEDGER_TYPE: &str = "party_ledger";
 /// Groups whose ledgers can receive or pay money.
-pub const CASH_BANK_GROUPS: &[&str] = &[
-    "Cash-in-Hand",
-    "Bank Accounts",
-    "Bank OD A/c",
-    "Bank OCC A/c",
-];
+pub const CASH_BANK_GROUPS: &[&str] = &["Cash-in-Hand", "Bank Accounts", "Bank OD A/c", "Bank OCC A/c"];
 pub const EXPENSE_GROUPS: &[&str] = &["Indirect Expenses", "Direct Expenses"];
 const MAX_ATTACHMENT: usize = 5 * 1024 * 1024;
 
@@ -58,9 +53,7 @@ fn prefix(kind: &str) -> &'static str {
 fn text(v: &Option<String>, max: usize) -> ApiResult<Option<String>> {
     match v.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         None => Ok(None),
-        Some(s) if s.chars().count() > max => Err(ApiError::BadRequest(format!(
-            "keep it under {max} characters"
-        ))),
+        Some(s) if s.chars().count() > max => Err(ApiError::BadRequest(format!("keep it under {max} characters"))),
         Some(s) => Ok(Some(s.to_string())),
     }
 }
@@ -120,10 +113,7 @@ fn settings_json(s: &Settings) -> Value {
 
 /// Names of Tally ledgers under these groups (and their sub-groups), from the copy.
 pub fn ledgers_in(c: &Connection, ws: &str, groups: &[&str]) -> rusqlite::Result<Vec<String>> {
-    let sql = format!(
-        "{} ORDER BY name COLLATE NOCASE",
-        books::ledgers_under(groups)
-    );
+    let sql = format!("{} ORDER BY name COLLATE NOCASE", books::ledgers_under(groups));
     c.prepare(&sql)?.query_map([ws], |r| r.get(0))?.collect()
 }
 
@@ -169,17 +159,9 @@ pub struct SettingsInput {
 }
 
 /// Owner and Accountants (whoever pushes). Only the Owner can change the "checked first" rule.
-pub async fn put_settings(
-    State(state): State<AppState>,
-    ctx: WsCtx,
-    Json(b): Json<SettingsInput>,
-) -> ApiResult<Json<Value>> {
+pub async fn put_settings(State(state): State<AppState>, ctx: WsCtx, Json(b): Json<SettingsInput>) -> ApiResult<Json<Value>> {
     ctx.require("tally", "approve")?;
-    for v in [
-        &b.receipt_voucher_type,
-        &b.payment_voucher_type,
-        &b.expense_voucher_type,
-    ] {
+    for v in [&b.receipt_voucher_type, &b.payment_voucher_type, &b.expense_voucher_type] {
         if v.trim().is_empty() || v.len() > 100 {
             return Err(ApiError::BadRequest("choose a voucher type".into()));
         }
@@ -234,8 +216,7 @@ const ENTRY_FROM: &str = "FROM money_entry e
     LEFT JOIN app_user ub ON ub.id = e.created_by";
 
 fn entry_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
-    let person =
-        |id: Option<String>, name: Option<String>| id.map(|id| json!({ "id": id, "name": name }));
+    let person = |id: Option<String>, name: Option<String>| id.map(|id| json!({ "id": id, "name": name }));
     let kind: String = r.get(1)?;
     let number: i64 = r.get(2)?;
     let master: Option<i64> = r.get(33)?;
@@ -281,19 +262,8 @@ fn view_sql(scope: &PartyScope) -> String {
     if scope.is_all() {
         return "1".into();
     }
-    let me = if scope
-        .user_id
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        scope.user_id.as_str()
-    } else {
-        "-"
-    };
-    format!(
-        "(e.created_by = '{me}' OR e.collected_by = '{me}' OR (e.party_id IS NOT NULL AND {}))",
-        scope.sql()
-    )
+    let me = if scope.user_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') { scope.user_id.as_str() } else { "-" };
+    format!("(e.created_by = '{me}' OR e.collected_by = '{me}' OR (e.party_id IS NOT NULL AND {}))", scope.sql())
 }
 
 fn push_json(c: &Connection, ws: &str, entry_id: &str) -> rusqlite::Result<Value> {
@@ -323,14 +293,7 @@ fn push_json(c: &Connection, ws: &str, entry_id: &str) -> rusqlite::Result<Value
 
 fn full_entry(c: &Connection, ws: &str, id: &str, scope: &PartyScope) -> ApiResult<Value> {
     let mut v = c
-        .query_row(
-            &format!(
-                "SELECT {ENTRY_COLS} {ENTRY_FROM} WHERE e.workspace_id = ?1 AND e.id = ?2 AND {}",
-                view_sql(scope)
-            ),
-            params![ws, id],
-            entry_row,
-        )
+        .query_row(&format!("SELECT {ENTRY_COLS} {ENTRY_FROM} WHERE e.workspace_id = ?1 AND e.id = ?2 AND {}", view_sql(scope)), params![ws, id], entry_row)
         .optional()?
         .ok_or(ApiError::NotFound)?;
     v["allocations"] = json!(c
@@ -363,11 +326,7 @@ pub struct ListQuery {
     offset: Option<i64>,
 }
 
-pub async fn list_entries(
-    State(state): State<AppState>,
-    ctx: WsCtx,
-    Query(q): Query<ListQuery>,
-) -> ApiResult<Json<Value>> {
+pub async fn list_entries(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<ListQuery>) -> ApiResult<Json<Value>> {
     let scope = PartyScope::new(&ctx, ctx.require("receivables", "view")?);
     let ws = ctx.workspace_id.clone();
     let me = ctx.auth.user_id.clone();
@@ -442,16 +401,10 @@ pub async fn list_entries(
         .await
 }
 
-pub async fn get_entry(
-    State(state): State<AppState>,
-    ctx: WsCtx,
-    Path((_ws, id)): Path<(String, String)>,
-) -> ApiResult<Json<Value>> {
+pub async fn get_entry(State(state): State<AppState>, ctx: WsCtx, Path((_ws, id)): Path<(String, String)>) -> ApiResult<Json<Value>> {
     let scope = PartyScope::new(&ctx, ctx.require("receivables", "view")?);
     let ws = ctx.workspace_id.clone();
-    state
-        .db(move |s| s.store.read(|c| Ok(Json(full_entry(c, &ws, &id, &scope)?))))
-        .await
+    state.db(move |s| s.store.read(|c| Ok(Json(full_entry(c, &ws, &id, &scope)?)))).await
 }
 
 // ---------- writing entries ----------
@@ -487,11 +440,7 @@ pub struct EntryInput {
 }
 
 /// The party's Tally ledger name, if Tally has it (linked, or a ledger with its exact name).
-pub fn party_ledger_name(
-    c: &Connection,
-    ws: &str,
-    party_id: &str,
-) -> rusqlite::Result<Option<String>> {
+pub fn party_ledger_name(c: &Connection, ws: &str, party_id: &str) -> rusqlite::Result<Option<String>> {
     c.query_row(
         "SELECT COALESCE(
             (SELECT l.name FROM tally_ledger l WHERE l.workspace_id = p.workspace_id AND l.guid = p.tally_ledger_guid AND l.deleted_in_tally = 0),
@@ -505,24 +454,13 @@ pub fn party_ledger_name(
 }
 
 /// Bills still pending on a party's side, less what other live Vahikosha entries already settle.
-fn bills_left(
-    c: &Connection,
-    ws: &str,
-    ledger: &str,
-    receivable: bool,
-    except: Option<&str>,
-) -> ApiResult<HashMap<String, i64>> {
-    let all = PartyScope {
-        scope: Scope::Workspace,
-        user_id: String::new(),
-        branches: vec![],
-    };
+fn bills_left(c: &Connection, ws: &str, ledger: &str, receivable: bool, except: Option<&str>) -> ApiResult<HashMap<String, i64>> {
+    let all = PartyScope { scope: Scope::Workspace, user_id: String::new(), branches: vec![] };
     let today = books::india_today(now_ms());
-    let mut left: HashMap<String, i64> =
-        books::open_bills(c, ws, &all, Some(receivable), Some(ledger), &today)?
-            .into_iter()
-            .map(|b| (b.bill, b.pending))
-            .collect();
+    let mut left: HashMap<String, i64> = books::open_bills(c, ws, &all, Some(receivable), Some(ledger), &today)?
+        .into_iter()
+        .map(|b| (b.bill, b.pending))
+        .collect();
     let mut st = c.prepare(
         "SELECT a.bill_name, SUM(a.amount_paise) FROM money_allocation a JOIN money_entry e ON e.id = a.entry_id
          JOIN party p ON p.id = e.party_id
@@ -530,15 +468,7 @@ fn bills_left(
            AND ?4 IN (p.name, (SELECT l.name FROM tally_ledger l WHERE l.workspace_id = p.workspace_id AND l.guid = p.tally_ledger_guid))
          GROUP BY a.bill_name",
     )?;
-    let rows = st.query_map(
-        params![
-            ws,
-            except.unwrap_or(""),
-            if receivable { "receipt" } else { "payment" },
-            ledger
-        ],
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-    )?;
+    let rows = st.query_map(params![ws, except.unwrap_or(""), if receivable { "receipt" } else { "payment" }, ledger], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
     for row in rows {
         let (bill, amt) = row?;
         if let Some(v) = left.get_mut(&bill) {
@@ -565,28 +495,14 @@ struct Clean {
 
 /// Check an entry against the books. Returns a note for the office when something changed since
 /// an offline entry was written (it is then kept, not refused).
-fn validate(
-    c: &Connection,
-    ws: &str,
-    e: &Clean,
-    except: Option<&str>,
-    offline: bool,
-) -> ApiResult<Option<String>> {
+fn validate(c: &Connection, ws: &str, e: &Clean, except: Option<&str>, offline: bool) -> ApiResult<Option<String>> {
     if !KINDS.contains(&e.kind.as_str()) {
-        return Err(ApiError::BadRequest(
-            "choose receipt, payment or expense".into(),
-        ));
+        return Err(ApiError::BadRequest("choose receipt, payment or expense".into()));
     }
     if !MODES.contains(&e.mode.as_str()) {
-        return Err(ApiError::BadRequest(
-            "choose cash, cheque, UPI or bank".into(),
-        ));
+        return Err(ApiError::BadRequest("choose cash, cheque, UPI or bank".into()));
     }
-    if !books::valid_date(&e.entry_date)
-        || e.cheque_date
-            .as_deref()
-            .is_some_and(|d| !books::valid_date(d))
-    {
+    if !books::valid_date(&e.entry_date) || e.cheque_date.as_deref().is_some_and(|d| !books::valid_date(d)) {
         return Err(ApiError::BadRequest("dates must be YYYY-MM-DD".into()));
     }
     if e.amount <= 0 || e.amount > 100_000_000_000 {
@@ -594,14 +510,10 @@ fn validate(
     }
     if e.kind == "expense" {
         if e.expense_ledger.is_none() {
-            return Err(ApiError::BadRequest(
-                "choose what the expense was for (its Tally ledger)".into(),
-            ));
+            return Err(ApiError::BadRequest("choose what the expense was for (its Tally ledger)".into()));
         }
         if !e.allocations.is_empty() {
-            return Err(ApiError::BadRequest(
-                "an expense does not settle bills".into(),
-            ));
+            return Err(ApiError::BadRequest("an expense does not settle bills".into()));
         }
     } else if e.party_id.is_none() {
         return Err(ApiError::BadRequest("choose the party".into()));
@@ -609,32 +521,21 @@ fn validate(
     if let Some(l) = &e.expense_ledger {
         let known = ledgers_in(c, ws, EXPENSE_GROUPS)?;
         if !known.is_empty() && !known.contains(l) {
-            return Err(ApiError::BadRequest(format!(
-                "Tally has no expense ledger named \"{l}\""
-            )));
+            return Err(ApiError::BadRequest(format!("Tally has no expense ledger named \"{l}\"")));
         }
     }
     if let Some(l) = &e.cash_bank_ledger {
         let known = ledgers_in(c, ws, CASH_BANK_GROUPS)?;
         if !known.is_empty() && !known.contains(l) {
-            return Err(ApiError::BadRequest(format!(
-                "Tally has no cash or bank ledger named \"{l}\""
-            )));
+            return Err(ApiError::BadRequest(format!("Tally has no cash or bank ledger named \"{l}\"")));
         }
     }
     let total: i64 = e.allocations.iter().map(|a| a.amount_paise).sum();
-    if e.allocations
-        .iter()
-        .any(|a| a.amount_paise <= 0 || a.bill.trim().is_empty())
-    {
-        return Err(ApiError::BadRequest(
-            "every bill needs an amount above zero".into(),
-        ));
+    if e.allocations.iter().any(|a| a.amount_paise <= 0 || a.bill.trim().is_empty()) {
+        return Err(ApiError::BadRequest("every bill needs an amount above zero".into()));
     }
     if total > e.amount {
-        return Err(ApiError::BadRequest(
-            "the bills add up to more than the amount".into(),
-        ));
+        return Err(ApiError::BadRequest("the bills add up to more than the amount".into()));
     }
     let mut seen = std::collections::HashSet::new();
     if !e.allocations.iter().all(|a| seen.insert(a.bill.trim())) {
@@ -645,9 +546,7 @@ fn validate(
     }
     let party = e.party_id.as_deref().unwrap_or_default();
     let Some(ledger) = party_ledger_name(c, ws, party)? else {
-        return Err(ApiError::BadRequest(
-            "this party has no bills in Tally yet; leave the amount on account".into(),
-        ));
+        return Err(ApiError::BadRequest("this party has no bills in Tally yet; leave the amount on account".into()));
     };
     let left = bills_left(c, ws, &ledger, e.kind == "receipt", except)?;
     let mut notes = Vec::new();
@@ -657,11 +556,7 @@ fn validate(
             let msg = if have <= 0 {
                 format!("bill {} has nothing pending now", a.bill.trim())
             } else {
-                format!(
-                    "bill {} has only ₹{} pending now",
-                    a.bill.trim(),
-                    rupees(have)
-                )
+                format!("bill {} has only ₹{} pending now", a.bill.trim(), rupees(have))
             };
             if !offline {
                 return Err(ApiError::BadRequest(msg));
@@ -669,12 +564,7 @@ fn validate(
             notes.push(msg);
         }
     }
-    Ok((!notes.is_empty()).then(|| {
-        format!(
-            "Written offline. Since then: {}. Check the bills before pushing.",
-            notes.join("; ")
-        )
-    }))
+    Ok((!notes.is_empty()).then(|| format!("Written offline. Since then: {}. Check the bills before pushing.", notes.join("; "))))
 }
 
 fn rupees(p: i64) -> String {
@@ -700,16 +590,10 @@ fn write_allocations(tx: &Transaction<'_>, id: &str, allocs: &[Alloc]) -> rusqli
     Ok(())
 }
 
-pub async fn create_entry(
-    State(state): State<AppState>,
-    ctx: WsCtx,
-    Json(b): Json<EntryInput>,
-) -> ApiResult<Json<Value>> {
+pub async fn create_entry(State(state): State<AppState>, ctx: WsCtx, Json(b): Json<EntryInput>) -> ApiResult<Json<Value>> {
     let kind = b.kind.clone().unwrap_or_default();
     if !KINDS.contains(&kind.as_str()) {
-        return Err(ApiError::BadRequest(
-            "choose receipt, payment or expense".into(),
-        ));
+        return Err(ApiError::BadRequest("choose receipt, payment or expense".into()));
     }
     let scope = PartyScope::new(&ctx, writer(&ctx, &kind)?);
     let view = PartyScope::new(&ctx, ctx.require("receivables", "view")?);
@@ -809,16 +693,11 @@ fn live_push(c: &Connection, ws: &str, id: &str) -> rusqlite::Result<bool> {
 /// (receivables.edit) until it is pushed.
 fn may_edit(ctx: &WsCtx, cur: &Current) -> ApiResult<()> {
     match cur.status.as_str() {
-        "pushed" => Err(ApiError::Conflict(
-            "this entry is already in Tally. Change or cancel it in Tally.".into(),
-        )),
+        "pushed" => Err(ApiError::Conflict("this entry is already in Tally. Change or cancel it in Tally.".into())),
         "cancelled" => Err(ApiError::Conflict("this entry is cancelled".into())),
         _ if ctx.perms.allows("receivables", "edit") => Ok(()),
         "draft" | "submitted" if cur.created_by == ctx.auth.user_id => Ok(()),
-        _ => Err(ApiError::Denied(
-            "money_locked",
-            "Only the office can change an entry once it is checked".into(),
-        )),
+        _ => Err(ApiError::Denied("money_locked", "Only the office can change an entry once it is checked".into())),
     }
 }
 
@@ -972,11 +851,7 @@ pub async fn entry_action(
 
 /// "Push to Tally" pressed for an entry: queue its voucher, and first its party's ledger if
 /// Tally does not have it yet. The press is the approval.
-pub async fn push_entry(
-    State(state): State<AppState>,
-    ctx: WsCtx,
-    Path((_ws, id)): Path<(String, String)>,
-) -> ApiResult<Json<Value>> {
+pub async fn push_entry(State(state): State<AppState>, ctx: WsCtx, Path((_ws, id)): Path<(String, String)>) -> ApiResult<Json<Value>> {
     ctx.require("tally", "approve")?;
     let view = PartyScope::new(&ctx, ctx.require("receivables", "view")?);
     let ws = ctx.workspace_id.clone();
@@ -1118,9 +993,7 @@ pub async fn add_attachment(
 ) -> ApiResult<Json<Value>> {
     let view = PartyScope::new(&ctx, ctx.require("receivables", "view")?);
     if !["image/jpeg", "image/png", "image/webp", "application/pdf"].contains(&b.mime.as_str()) {
-        return Err(ApiError::BadRequest(
-            "attach a photo (JPEG, PNG or WebP) or a PDF".into(),
-        ));
+        return Err(ApiError::BadRequest("attach a photo (JPEG, PNG or WebP) or a PDF".into()));
     }
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(b.data.as_bytes())
@@ -1128,13 +1001,7 @@ pub async fn add_attachment(
     if bytes.is_empty() || bytes.len() > MAX_ATTACHMENT {
         return Err(ApiError::BadRequest("the file must be under 5 MB".into()));
     }
-    let name: String = b
-        .file_name
-        .trim()
-        .chars()
-        .filter(|c| !c.is_control() && !"/\\".contains(*c))
-        .take(120)
-        .collect();
+    let name: String = b.file_name.trim().chars().filter(|c| !c.is_control() && !"/\\".contains(*c)).take(120).collect();
     let ws = ctx.workspace_id.clone();
     state
         .db(move |s| {
@@ -1179,17 +1046,11 @@ pub async fn get_attachment(
             })
         })
         .await?;
-    let safe: String = name
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || ".-_ ".contains(*c))
-        .collect();
+    let safe: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || ".-_ ".contains(*c)).collect();
     Ok((
         [
             (header::CONTENT_TYPE, mime),
-            (
-                header::CONTENT_DISPOSITION,
-                format!("inline; filename=\"{safe}\""),
-            ),
+            (header::CONTENT_DISPOSITION, format!("inline; filename=\"{safe}\"")),
             (header::CACHE_CONTROL, "private, no-store".into()),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
         ],
@@ -1256,21 +1117,13 @@ pub struct HandoverInput {
 }
 
 /// The office records cash handed over by a collector. The person receiving it presses this.
-pub async fn create_handover(
-    State(state): State<AppState>,
-    ctx: WsCtx,
-    Json(b): Json<HandoverInput>,
-) -> ApiResult<Json<Value>> {
+pub async fn create_handover(State(state): State<AppState>, ctx: WsCtx, Json(b): Json<HandoverInput>) -> ApiResult<Json<Value>> {
     ctx.require("receivables", "edit")?;
     if b.entry_ids.is_empty() || b.entry_ids.len() > 500 {
-        return Err(ApiError::BadRequest(
-            "choose the entries being handed over".into(),
-        ));
+        return Err(ApiError::BadRequest("choose the entries being handed over".into()));
     }
     if b.from_user == ctx.auth.user_id {
-        return Err(ApiError::BadRequest(
-            "cash is handed over to someone else".into(),
-        ));
+        return Err(ApiError::BadRequest("cash is handed over to someone else".into()));
     }
     let ws = ctx.workspace_id.clone();
     state

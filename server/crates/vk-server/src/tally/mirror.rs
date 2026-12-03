@@ -237,10 +237,7 @@ pub fn upsert_stock_items(
             now
         ])?;
         // Tally's own prices for this item, as read now.
-        tx.execute(
-            "DELETE FROM tally_item_price WHERE workspace_id = ?1 AND item_guid = ?2",
-            params![ws, s.head.guid],
-        )?;
+        tx.execute("DELETE FROM tally_item_price WHERE workspace_id = ?1 AND item_guid = ?2", params![ws, s.head.guid])?;
         for p in &s.prices {
             tx.execute(
                 "INSERT OR REPLACE INTO tally_item_price (workspace_id, item_guid, level, starts_on, from_qty, rate_paise, unit, discount_bp, synced_at)

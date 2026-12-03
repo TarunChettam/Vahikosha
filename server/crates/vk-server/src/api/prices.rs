@@ -46,11 +46,7 @@ const MAX_IMPORT_ROWS: usize = 5000;
 
 /// Round a / b to the nearest whole number, halves away from zero (b > 0).
 fn div_round(a: i128, b: i128) -> i64 {
-    let q = if a >= 0 {
-        (2 * a + b) / (2 * b)
-    } else {
-        -((-2 * a + b) / (2 * b))
-    };
+    let q = if a >= 0 { (2 * a + b) / (2 * b) } else { -((-2 * a + b) / (2 * b)) };
     q as i64
 }
 
@@ -58,15 +54,9 @@ fn div_round(a: i128, b: i128) -> i64 {
 /// GST rate is not known).
 pub fn both_sides(price: i64, mode: &str, gst_bp: Option<i64>) -> (Option<i64>, Option<i64>) {
     match (mode, gst_bp) {
-        ("with", Some(g)) => (
-            Some(div_round(price as i128 * 10_000, 10_000 + g as i128)),
-            Some(price),
-        ),
+        ("with", Some(g)) => (Some(div_round(price as i128 * 10_000, 10_000 + g as i128)), Some(price)),
         ("with", None) => (None, Some(price)),
-        (_, Some(g)) => (
-            Some(price),
-            Some(div_round(price as i128 * (10_000 + g as i128), 10_000)),
-        ),
+        (_, Some(g)) => (Some(price), Some(div_round(price as i128 * (10_000 + g as i128), 10_000))),
         (_, None) => (Some(price), None),
     }
 }
@@ -126,20 +116,9 @@ pub fn mrp_problem(price: i64, mode: &str, t: &Tax) -> Option<String> {
     let compared = with.unwrap_or(price);
     (compared > mrp).then(|| {
         if mode == "before" && t.gst_bp.is_some() {
-            format!(
-                "{}: {} before GST is {} with GST, above the MRP of {}",
-                t.name,
-                inr(price),
-                inr(compared),
-                inr(mrp)
-            )
+            format!("{}: {} before GST is {} with GST, above the MRP of {}", t.name, inr(price), inr(compared), inr(mrp))
         } else {
-            format!(
-                "{}: {} is above the MRP of {}",
-                t.name,
-                inr(price),
-                inr(mrp)
-            )
+            format!("{}: {} is above the MRP of {}", t.name, inr(price), inr(mrp))
         }
     })
 }
@@ -161,10 +140,7 @@ pub struct Entry {
 
 impl Entry {
     fn json(&self, gst_bp: Option<i64>) -> Value {
-        let (before, with) = self
-            .price
-            .map(|p| both_sides(p, &self.gst_mode, gst_bp))
-            .unwrap_or((None, None));
+        let (before, with) = self.price.map(|p| both_sides(p, &self.gst_mode, gst_bp)).unwrap_or((None, None));
         json!({
             "id": self.id, "price_paise": self.price, "gst_mode": self.gst_mode, "starts_on": self.starts_on,
             "before_gst_paise": before, "with_gst_paise": with,
@@ -190,13 +166,7 @@ fn entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
 
 /// The row in force on `day` and the next one waiting to start, for a list (`on` = "list_id")
 /// or a party (`on` = "party_id").
-fn in_force(
-    c: &Connection,
-    on: &str,
-    owner: &str,
-    product: &str,
-    day: &str,
-) -> rusqlite::Result<(Option<Entry>, Option<Entry>)> {
+fn in_force(c: &Connection, on: &str, owner: &str, product: &str, day: &str) -> rusqlite::Result<(Option<Entry>, Option<Entry>)> {
     let now = c
         .query_row(
             &format!(
@@ -235,22 +205,14 @@ impl Resolved {
     pub fn json(&self, gst_bp: Option<i64>) -> Value {
         let mut v = self.entry.json(gst_bp);
         v["from"] = json!(self.source);
-        v["list"] = self
-            .list
-            .as_ref()
-            .map(|(id, name)| json!({ "id": id, "name": name }))
-            .unwrap_or(Value::Null);
+        v["list"] = self.list.as_ref().map(|(id, name)| json!({ "id": id, "name": name })).unwrap_or(Value::Null);
         v
     }
 }
 
 /// The lists a party buys on, in the order they are tried: its own list, its group's list, the
 /// default list. Archived lists are skipped.
-pub fn lists_for_party(
-    c: &Connection,
-    ws: &str,
-    party: Option<&str>,
-) -> rusqlite::Result<Vec<(&'static str, String, String)>> {
+pub fn lists_for_party(c: &Connection, ws: &str, party: Option<&str>) -> rusqlite::Result<Vec<(&'static str, String, String)>> {
     let mut out = Vec::new();
     if let Some(pid) = party {
         let row: Option<(Option<String>, Option<String>)> = c
@@ -295,44 +257,25 @@ fn live_list_name(c: &Connection, ws: &str, id: &str) -> rusqlite::Result<Option
     .optional()
 }
 
-pub fn resolve(
-    c: &Connection,
-    ws: &str,
-    party: Option<&str>,
-    product: &str,
-    day: &str,
-) -> rusqlite::Result<Option<Resolved>> {
+pub fn resolve(c: &Connection, ws: &str, party: Option<&str>, product: &str, day: &str) -> rusqlite::Result<Option<Resolved>> {
     if let Some(pid) = party
         && let (Some(e), _) = in_force(c, "party_id", pid, product, day)?
         && e.price.is_some()
     {
-        return Ok(Some(Resolved {
-            entry: e,
-            source: "party",
-            list: None,
-        }));
+        return Ok(Some(Resolved { entry: e, source: "party", list: None }));
     }
     for (src, id, name) in lists_for_party(c, ws, party)? {
         if let (Some(e), _) = in_force(c, "list_id", &id, product, day)?
             && e.price.is_some()
         {
-            return Ok(Some(Resolved {
-                entry: e,
-                source: src,
-                list: Some((id, name)),
-            }));
+            return Ok(Some(Resolved { entry: e, source: src, list: Some((id, name)) }));
         }
     }
     Ok(None)
 }
 
 /// Tally's standard selling price of the product's stock item in force today (for reference).
-fn tally_standard(
-    c: &Connection,
-    ws: &str,
-    product: &str,
-    day: &str,
-) -> rusqlite::Result<Option<(i64, Option<String>, String)>> {
+fn tally_standard(c: &Connection, ws: &str, product: &str, day: &str) -> rusqlite::Result<Option<(i64, Option<String>, String)>> {
     c.query_row(
         "SELECT t.rate_paise, t.unit, t.starts_on FROM tally_item_price t
          JOIN product p ON p.workspace_id = t.workspace_id AND p.tally_item_guid = t.item_guid
@@ -346,12 +289,7 @@ fn tally_standard(
 
 // ---------- price lists ----------
 
-fn list_json(
-    c: &Connection,
-    ws: &str,
-    r: &rusqlite::Row<'_>,
-    today: &str,
-) -> rusqlite::Result<Value> {
+fn list_json(c: &Connection, ws: &str, r: &rusqlite::Row<'_>, today: &str) -> rusqlite::Result<Value> {
     let id: String = r.get(0)?;
     let priced: i64 = c.query_row(
         "SELECT COUNT(*) FROM product p WHERE p.workspace_id = ?1 AND p.hidden_at IS NULL AND (
@@ -374,11 +312,9 @@ const LIST_COLS: &str = "id, name, gst_mode, is_default, note, archived_at, upda
 
 fn load_list(c: &Connection, ws: &str, id: &str) -> ApiResult<Value> {
     let today = books::india_today(now_ms());
-    c.query_row(
-        &format!("SELECT {LIST_COLS} FROM price_list WHERE workspace_id = ?1 AND id = ?2"),
-        params![ws, id],
-        |r| list_json(c, ws, r, &today),
-    )
+    c.query_row(&format!("SELECT {LIST_COLS} FROM price_list WHERE workspace_id = ?1 AND id = ?2"), params![ws, id], |r| {
+        list_json(c, ws, r, &today)
+    })
     .optional()?
     .ok_or(ApiError::NotFound)
 }
@@ -423,11 +359,7 @@ pub async fn list_price_lists(State(state): State<AppState>, ctx: WsCtx) -> ApiR
 }
 
 fn tally_list_name(level: &str) -> String {
-    if level.is_empty() {
-        "Standard price (from Tally)".into()
-    } else {
-        level.chars().take(60).collect()
-    }
+    if level.is_empty() { "Standard price (from Tally)".into() } else { level.chars().take(60).collect() }
 }
 
 #[derive(Deserialize, Default)]
@@ -441,21 +373,13 @@ pub struct ListInput {
 }
 
 fn check_mode(m: &str) -> ApiResult<()> {
-    if matches!(m, "with" | "before") {
-        Ok(())
-    } else {
-        Err(ApiError::BadRequest(
-            "prices are either with GST or before GST".into(),
-        ))
-    }
+    if matches!(m, "with" | "before") { Ok(()) } else { Err(ApiError::BadRequest("prices are either with GST or before GST".into())) }
 }
 
 fn clean(v: &Option<String>, max: usize, what: &str) -> ApiResult<Option<String>> {
     match v.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         None => Ok(None),
-        Some(s) if s.chars().count() > max => Err(ApiError::BadRequest(format!(
-            "keep the {what} under {max} characters"
-        ))),
+        Some(s) if s.chars().count() > max => Err(ApiError::BadRequest(format!("keep the {what} under {max} characters"))),
         Some(s) => Ok(Some(s.to_string())),
     }
 }
@@ -465,27 +389,14 @@ fn make_default(tx: &Transaction<'_>, ws: &str, id: &str, now: i64) -> rusqlite:
         "UPDATE price_list SET is_default = 0, updated_at = ?3, version = version + 1 WHERE workspace_id = ?1 AND is_default = 1 AND id <> ?2",
         params![ws, id, now],
     )?;
-    tx.execute(
-        "UPDATE price_list SET is_default = 1 WHERE workspace_id = ?1 AND id = ?2",
-        params![ws, id],
-    )?;
+    tx.execute("UPDATE price_list SET is_default = 1 WHERE workspace_id = ?1 AND id = ?2", params![ws, id])?;
     Ok(())
 }
 
-fn insert_list(
-    tx: &Transaction<'_>,
-    ws: &str,
-    name: &str,
-    mode: &str,
-    default: bool,
-    note: Option<&str>,
-    me: &str,
-) -> ApiResult<String> {
+fn insert_list(tx: &Transaction<'_>, ws: &str, name: &str, mode: &str, default: bool, note: Option<&str>, me: &str) -> ApiResult<String> {
     let taken: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM price_list WHERE workspace_id = ?1 AND name = ?2 COLLATE NOCASE)", params![ws, name], |r| r.get(0))?;
     if taken {
-        return Err(ApiError::Conflict(format!(
-            "there is already a price list called \"{name}\""
-        )));
+        return Err(ApiError::Conflict(format!("there is already a price list called \"{name}\"")));
     }
     let first: bool = tx.query_row("SELECT NOT EXISTS (SELECT 1 FROM price_list WHERE workspace_id = ?1 AND archived_at IS NULL)", [ws], |r| r.get(0))?;
     let (id, now) = (new_id(), now_ms());
@@ -501,18 +412,10 @@ fn insert_list(
     Ok(id)
 }
 
-pub async fn create_price_list(
-    State(state): State<AppState>,
-    ctx: WsCtx,
-    Json(b): Json<ListInput>,
-) -> ApiResult<Json<Value>> {
+pub async fn create_price_list(State(state): State<AppState>, ctx: WsCtx, Json(b): Json<ListInput>) -> ApiResult<Json<Value>> {
     ctx.require("prices", "edit")?;
-    let name = clean(&b.name, 60, "name")?.ok_or_else(|| {
-        ApiError::BadRequest("give the list a name, for example Retail or Dealer".into())
-    })?;
-    let mode = b.gst_mode.clone().ok_or_else(|| {
-        ApiError::BadRequest("say whether prices on this list include GST".into())
-    })?;
+    let name = clean(&b.name, 60, "name")?.ok_or_else(|| ApiError::BadRequest("give the list a name, for example Retail or Dealer".into()))?;
+    let mode = b.gst_mode.clone().ok_or_else(|| ApiError::BadRequest("say whether prices on this list include GST".into()))?;
     check_mode(&mode)?;
     let note = clean(&b.note, 300, "note")?;
     let ws = ctx.workspace_id.clone();
@@ -520,22 +423,8 @@ pub async fn create_price_list(
     state
         .db(move |s| {
             let id = s.store.write(|tx| {
-                let id = insert_list(
-                    tx,
-                    &ws,
-                    &name,
-                    &mode,
-                    b.is_default.unwrap_or(false),
-                    note.as_deref(),
-                    &me,
-                )?;
-                ctx.audit(
-                    tx,
-                    "price_list.created",
-                    "price_list",
-                    Some(&id),
-                    json!({ "name": name, "gst_mode": mode }),
-                )?;
+                let id = insert_list(tx, &ws, &name, &mode, b.is_default.unwrap_or(false), note.as_deref(), &me)?;
+                ctx.audit(tx, "price_list.created", "price_list", Some(&id), json!({ "name": name, "gst_mode": mode }))?;
                 Ok::<_, ApiError>(id)
             })?;
             Ok(Json(s.store.read(|c| load_list(c, &ws, &id))?))
@@ -628,15 +517,7 @@ pub async fn update_price_list(
 }
 
 /// id, name, unit, hsn, GST rate, MRP, linked to Tally.
-type ListProduct = (
-    String,
-    String,
-    Option<String>,
-    Option<String>,
-    Option<i64>,
-    Option<i64>,
-    bool,
-);
+type ListProduct = (String, String, Option<String>, Option<String>, Option<i64>, Option<i64>, bool);
 
 #[derive(Deserialize, Default)]
 pub struct PricesQuery {
@@ -663,14 +544,7 @@ pub async fn list_prices(
             Ok(Json(s.store.read(|c| {
                 let list = load_list(c, &ws, &id)?;
                 let today = books::india_today(now_ms());
-                let rows = list_rows(
-                    c,
-                    &ws,
-                    &id,
-                    &today,
-                    q.q.as_deref(),
-                    q.category_id.as_deref(),
-                )?;
+                let rows = list_rows(c, &ws, &id, &today, q.q.as_deref(), q.category_id.as_deref())?;
                 let rows: Vec<Value> = rows
                     .into_iter()
                     .filter(|r| match q.show.as_deref() {
@@ -694,14 +568,7 @@ pub async fn list_prices(
         .await
 }
 
-fn list_rows(
-    c: &Connection,
-    ws: &str,
-    list: &str,
-    today: &str,
-    q: Option<&str>,
-    category: Option<&str>,
-) -> ApiResult<Vec<Value>> {
+fn list_rows(c: &Connection, ws: &str, list: &str, today: &str, q: Option<&str>, category: Option<&str>) -> ApiResult<Vec<Value>> {
     let like = format!("%{}%", q.unwrap_or("").trim().replace(['%', '_'], ""));
     let prods: Vec<ListProduct> = c
         .prepare(
@@ -763,58 +630,37 @@ fn check_starts_on(s: &Option<String>, today: &str) -> ApiResult<String> {
         None => Ok(today.to_string()),
         Some(d) if books::valid_date(d) => {
             if books::days_between(today, d).is_some_and(|n| n < -366) {
-                return Err(ApiError::BadRequest(
-                    "a price can start at most a year back".into(),
-                ));
+                return Err(ApiError::BadRequest("a price can start at most a year back".into()));
             }
             Ok(d.to_string())
         }
-        Some(_) => Err(ApiError::BadRequest(
-            "the start date is not a real date".into(),
-        )),
+        Some(_) => Err(ApiError::BadRequest("the start date is not a real date".into())),
     }
 }
 
 /// `on` is "list_id" or "party_id".
-fn plan(
-    c: &Connection,
-    ws: &str,
-    on: &str,
-    owner: &str,
-    mode: &str,
-    items: &[PriceItem],
-    starts_on: &str,
-) -> ApiResult<Plan> {
-    let mut p = Plan {
-        adds: Vec::new(),
-        changes: Vec::new(),
-        unchanged: 0,
-        problems: Vec::new(),
-    };
+fn plan(c: &Connection, ws: &str, on: &str, owner: &str, mode: &str, items: &[PriceItem], starts_on: &str) -> ApiResult<Plan> {
+    let mut p = Plan { adds: Vec::new(), changes: Vec::new(), unchanged: 0, problems: Vec::new() };
     let mut seen = std::collections::HashSet::new();
     for it in items {
         if !seen.insert(it.product_id.clone()) {
-            p.problems
-                .push("the same product is in the list twice".into());
+            p.problems.push("the same product is in the list twice".into());
             continue;
         }
         let t = match tax_of(c, ws, &it.product_id) {
             Ok(t) => t,
             Err(_) => {
-                p.problems
-                    .push(format!("product {} is not in this business", it.product_id));
+                p.problems.push(format!("product {} is not in this business", it.product_id));
                 continue;
             }
         };
         if let Some(price) = it.price_paise {
             if price <= 0 {
-                p.problems
-                    .push(format!("{}: a price must be more than zero", t.name));
+                p.problems.push(format!("{}: a price must be more than zero", t.name));
                 continue;
             }
             if price > 100_000_000_000 {
-                p.problems
-                    .push(format!("{}: that price is too large", t.name));
+                p.problems.push(format!("{}: that price is too large", t.name));
                 continue;
             }
             if let Some(why) = mrp_problem(price, mode, &t) {
@@ -840,20 +686,8 @@ fn plan(
 }
 
 fn problems_error(problems: &[String]) -> ApiError {
-    let more = if problems.len() > 3 {
-        format!(" (and {} more)", problems.len() - 3)
-    } else {
-        String::new()
-    };
-    ApiError::BadRequest(format!(
-        "Nothing was saved. {}{more}",
-        problems
-            .iter()
-            .take(3)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("; ")
-    ))
+    let more = if problems.len() > 3 { format!(" (and {} more)", problems.len() - 3) } else { String::new() };
+    ApiError::BadRequest(format!("Nothing was saved. {}{more}", problems.iter().take(3).cloned().collect::<Vec<_>>().join("; ")))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -869,11 +703,7 @@ fn save_plan(
     source: &str,
 ) -> ApiResult<()> {
     let now = now_ms();
-    let (list_id, party_id) = if on == "list_id" {
-        (Some(owner), None)
-    } else {
-        (None, Some(owner))
-    };
+    let (list_id, party_id) = if on == "list_id" { (Some(owner), None) } else { (None, Some(owner)) };
     for (product, price) in &p.adds {
         tx.execute(
             "INSERT INTO price_entry (id, workspace_id, list_id, party_id, product_id, price_paise, gst_mode, starts_on, reason, source, created_at, created_by)
@@ -901,9 +731,7 @@ pub async fn set_prices(
 ) -> ApiResult<Json<Value>> {
     ctx.require("prices", "edit")?;
     if b.items.is_empty() || b.items.len() > MAX_IMPORT_ROWS {
-        return Err(ApiError::BadRequest(format!(
-            "send between 1 and {MAX_IMPORT_ROWS} prices at a time"
-        )));
+        return Err(ApiError::BadRequest(format!("send between 1 and {MAX_IMPORT_ROWS} prices at a time")));
     }
     let reason = clean(&b.reason, 300, "reason")?;
     let ws = ctx.workspace_id.clone();
@@ -912,9 +740,7 @@ pub async fn set_prices(
             Ok(Json(s.store.write(|tx| {
                 let list = load_list(tx, &ws, &id)?;
                 if list["archived"].as_bool() == Some(true) {
-                    return Err(ApiError::Conflict(
-                        "this list is archived; bring it back before changing prices".into(),
-                    ));
+                    return Err(ApiError::Conflict("this list is archived; bring it back before changing prices".into()));
                 }
                 let today = books::india_today(now_ms());
                 let starts_on = check_starts_on(&b.starts_on, &today)?;
@@ -924,17 +750,7 @@ pub async fn set_prices(
                     if !p.problems.is_empty() {
                         return Err(problems_error(&p.problems));
                     }
-                    save_plan(
-                        tx,
-                        &ctx,
-                        "list_id",
-                        &id,
-                        &mode,
-                        &p,
-                        &starts_on,
-                        reason.as_deref(),
-                        "manual",
-                    )?;
+                    save_plan(tx, &ctx, "list_id", &id, &mode, &p, &starts_on, reason.as_deref(), "manual")?;
                 }
                 Ok::<_, ApiError>(json!({
                     "saved": !b.check_only, "starts_on": starts_on, "changes": p.changes,
@@ -947,16 +763,9 @@ pub async fn set_prices(
 
 /// A product's prices: on every list (with history), each party's own price the person may see,
 /// and Tally's prices for reference.
-pub async fn product_prices(
-    State(state): State<AppState>,
-    ctx: WsCtx,
-    Path((_ws, id)): Path<(String, String)>,
-) -> ApiResult<Json<Value>> {
+pub async fn product_prices(State(state): State<AppState>, ctx: WsCtx, Path((_ws, id)): Path<(String, String)>) -> ApiResult<Json<Value>> {
     ctx.require("prices", "view")?;
-    let party_scope = ctx
-        .require("parties", "view")
-        .ok()
-        .map(|sc| PartyScope::new(&ctx, sc));
+    let party_scope = ctx.require("parties", "view").ok().map(|sc| PartyScope::new(&ctx, sc));
     let ws = ctx.workspace_id.clone();
     state
         .db(move |s| {
@@ -1049,9 +858,7 @@ fn check_list(c: &Connection, ws: &str, list: &Option<String>) -> ApiResult<()> 
     if let Some(l) = list
         && live_list_name(c, ws, l)?.is_none()
     {
-        return Err(ApiError::BadRequest(
-            "that price list is not available".into(),
-        ));
+        return Err(ApiError::BadRequest("that price list is not available".into()));
     }
     Ok(())
 }
@@ -1094,27 +901,12 @@ pub async fn set_group_list(
         .db(move |s| {
             Ok(Json(s.store.write(|tx| {
                 let old: Option<Option<String>> = tx
-                    .query_row(
-                        "SELECT price_list_id FROM party_group WHERE workspace_id = ?1 AND id = ?2",
-                        params![ws, group],
-                        |r| r.get(0),
-                    )
+                    .query_row("SELECT price_list_id FROM party_group WHERE workspace_id = ?1 AND id = ?2", params![ws, group], |r| r.get(0))
                     .optional()?;
-                let Some(old) = old else {
-                    return Err(ApiError::NotFound);
-                };
+                let Some(old) = old else { return Err(ApiError::NotFound) };
                 check_list(tx, &ws, &b.list_id)?;
-                tx.execute(
-                    "UPDATE party_group SET price_list_id = ?2 WHERE id = ?1",
-                    params![group, b.list_id],
-                )?;
-                ctx.audit(
-                    tx,
-                    "party_group.price_list",
-                    "party_group",
-                    Some(&group),
-                    json!({ "before": old, "after": b.list_id }),
-                )?;
+                tx.execute("UPDATE party_group SET price_list_id = ?2 WHERE id = ?1", params![group, b.list_id])?;
+                ctx.audit(tx, "party_group.price_list", "party_group", Some(&group), json!({ "before": old, "after": b.list_id }))?;
                 Ok::<_, ApiError>(json!({ "ok": true }))
             })?))
         })
@@ -1147,39 +939,20 @@ pub async fn set_party_price(
                 party_in_scope(tx, &ctx, &party)?;
                 let today = books::india_today(now_ms());
                 let starts_on = check_starts_on(&b.starts_on, &today)?;
-                let items = [PriceItem {
-                    product_id: b.product_id.clone(),
-                    price_paise: b.price_paise,
-                }];
+                let items = [PriceItem { product_id: b.product_id.clone(), price_paise: b.price_paise }];
                 let p = plan(tx, &ws, "party_id", &party, &b.gst_mode, &items, &starts_on)?;
                 if !p.problems.is_empty() {
                     return Err(problems_error(&p.problems));
                 }
-                save_plan(
-                    tx,
-                    &ctx,
-                    "party_id",
-                    &party,
-                    &b.gst_mode,
-                    &p,
-                    &starts_on,
-                    reason.as_deref(),
-                    "manual",
-                )?;
-                Ok::<_, ApiError>(
-                    json!({ "saved": true, "changes": p.changes, "unchanged": p.unchanged }),
-                )
+                save_plan(tx, &ctx, "party_id", &party, &b.gst_mode, &p, &starts_on, reason.as_deref(), "manual")?;
+                Ok::<_, ApiError>(json!({ "saved": true, "changes": p.changes, "unchanged": p.unchanged }))
             })?))
         })
         .await
 }
 
 /// The party's price setup: which list it buys on and why, and its own prices.
-pub async fn party_pricing(
-    State(state): State<AppState>,
-    ctx: WsCtx,
-    Path((_ws, party)): Path<(String, String)>,
-) -> ApiResult<Json<Value>> {
+pub async fn party_pricing(State(state): State<AppState>, ctx: WsCtx, Path((_ws, party)): Path<(String, String)>) -> ApiResult<Json<Value>> {
     ctx.require("prices", "view")?;
     let ws = ctx.workspace_id.clone();
     state
@@ -1241,9 +1014,7 @@ pub fn previous_price(c: &Connection, ws: &str, party: &str, product: &str) -> A
             |r| r.get(0),
         )
         .optional()?;
-    let Some(item) = item else {
-        return Err(ApiError::NotFound);
-    };
+    let Some(item) = item else { return Err(ApiError::NotFound) };
     let ledger: Option<Option<String>> = c
         .query_row(
             "SELECT l.name FROM party p LEFT JOIN tally_ledger l ON l.workspace_id = p.workspace_id AND l.guid = p.tally_ledger_guid
@@ -1252,24 +1023,16 @@ pub fn previous_price(c: &Connection, ws: &str, party: &str, product: &str) -> A
             |r| r.get(0),
         )
         .optional()?;
-    let Some(ledger) = ledger else {
-        return Err(ApiError::NotFound);
-    };
+    let Some(ledger) = ledger else { return Err(ApiError::NotFound) };
     let link = load_link(c, ws)?;
     let fresh = freshness(link.as_ref(), now_ms());
     let stale = serde_json::to_value(&fresh)?;
     let base = |state: &str, message: &str| json!({ "state": state, "message": message, "freshness": stale, "gst_mode": "before" });
     let Some(item) = item else {
-        return Ok(base(
-            "product_not_in_tally",
-            "This product is not linked to a Tally stock item yet, so there are no Tally bills for it.",
-        ));
+        return Ok(base("product_not_in_tally", "This product is not linked to a Tally stock item yet, so there are no Tally bills for it."));
     };
     let Some(ledger) = ledger else {
-        return Ok(base(
-            "party_not_in_tally",
-            "This party is not linked to a Tally ledger yet, so there are no Tally bills for it.",
-        ));
+        return Ok(base("party_not_in_tally", "This party is not linked to a Tally ledger yet, so there are no Tally bills for it."));
     };
     let rows: Vec<Value> = c
         .prepare(&format!(
@@ -1301,10 +1064,7 @@ pub fn previous_price(c: &Connection, ws: &str, party: &str, product: &str) -> A
         };
         return Ok(base("never_sold", msg));
     }
-    let rates: Vec<i64> = rows
-        .iter()
-        .filter_map(|r| r["rate_paise"].as_i64())
-        .collect();
+    let rates: Vec<i64> = rows.iter().filter_map(|r| r["rate_paise"].as_i64()).collect();
     let mut v = base("ok", "");
     v["message"] = Value::Null;
     v["last"] = rows[0].clone();
@@ -1314,8 +1074,7 @@ pub fn previous_price(c: &Connection, ws: &str, party: &str, product: &str) -> A
         "bills": rows.len(), "since": rows.last().map(|r| r["date"].clone()),
     });
     if !(matches!(fresh.state, "live" | "cached")) {
-        v["stale_note"] =
-            json!("The Tally copy is not up to date, so a more recent bill may be missing.");
+        v["stale_note"] = json!("The Tally copy is not up to date, so a more recent bill may be missing.");
     }
     Ok(v)
 }
@@ -1327,11 +1086,7 @@ pub struct PriceCheckQuery {
 }
 
 /// One screen for a salesperson: the party's price, stock and the previous billed price.
-pub async fn price_check(
-    State(state): State<AppState>,
-    ctx: WsCtx,
-    Query(q): Query<PriceCheckQuery>,
-) -> ApiResult<Json<Value>> {
+pub async fn price_check(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<PriceCheckQuery>) -> ApiResult<Json<Value>> {
     ctx.require("inventory", "view")?;
     let sees = Sees::of(&ctx);
     let ws = ctx.workspace_id.clone();
@@ -1377,11 +1132,7 @@ pub async fn price_check(
 
 /// What a party buys: each product billed to it in Tally, the last price and date, quantity this
 /// financial year, and whether the party seems to have stopped buying it.
-pub async fn party_products(
-    State(state): State<AppState>,
-    ctx: WsCtx,
-    Path((_ws, party)): Path<(String, String)>,
-) -> ApiResult<Json<Value>> {
+pub async fn party_products(State(state): State<AppState>, ctx: WsCtx, Path((_ws, party)): Path<(String, String)>) -> ApiResult<Json<Value>> {
     ctx.require("inventory", "view")?;
     let sees = Sees::of(&ctx);
     let ws = ctx.workspace_id.clone();
@@ -1469,11 +1220,7 @@ pub struct FromTally {
 /// Make a list for Tally's standard selling price and one for each price level, and fill them
 /// with Tally's prices in force today (the first quantity slab). Prices above MRP are left out
 /// and reported. Running it again only adds prices that differ from what the lists hold now.
-pub async fn bring_in_from_tally(
-    State(state): State<AppState>,
-    ctx: WsCtx,
-    Json(b): Json<FromTally>,
-) -> ApiResult<Json<Value>> {
+pub async fn bring_in_from_tally(State(state): State<AppState>, ctx: WsCtx, Json(b): Json<FromTally>) -> ApiResult<Json<Value>> {
     ctx.require("prices", "edit")?;
     if !b.confirm {
         return Err(ApiError::BadRequest("press Bring in to confirm".into()));
@@ -1554,11 +1301,7 @@ const XLSX: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.
 
 /// The list as an Excel file: one row per product with today's price, and an empty "New price"
 /// column to fill in and bring back.
-pub async fn export_list(
-    State(state): State<AppState>,
-    ctx: WsCtx,
-    Path((_ws, id)): Path<(String, String)>,
-) -> ApiResult<impl IntoResponse> {
+pub async fn export_list(State(state): State<AppState>, ctx: WsCtx, Path((_ws, id)): Path<(String, String)>) -> ApiResult<impl IntoResponse> {
     ctx.require("prices", "view")?;
     ctx.require("prices", "export")?;
     let ws = ctx.workspace_id.clone();
@@ -1569,35 +1312,18 @@ pub async fn export_list(
                 let today = books::india_today(now_ms());
                 let rows = list_rows(tx, &ws, &id, &today, None, None)?;
                 let name = list["name"].as_str().unwrap_or("Prices").to_string();
-                let bytes = build_xlsx(
-                    &name,
-                    list["gst_mode"].as_str() == Some("with"),
-                    &today,
-                    &rows,
-                )
-                .map_err(|e| ApiError::Internal(format!("excel: {e}")))?;
-                ctx.audit(
-                    tx,
-                    "prices.exported",
-                    "price_list",
-                    Some(&id),
-                    json!({ "rows": rows.len() }),
-                )?;
+                let bytes = build_xlsx(&name, list["gst_mode"].as_str() == Some("with"), &today, &rows)
+                    .map_err(|e| ApiError::Internal(format!("excel: {e}")))?;
+                ctx.audit(tx, "prices.exported", "price_list", Some(&id), json!({ "rows": rows.len() }))?;
                 Ok::<_, ApiError>((name, bytes))
             })
         })
         .await?;
-    let file: String = name
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect();
+    let file: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
     Ok((
         [
             (header::CONTENT_TYPE, XLSX.to_string()),
-            (
-                header::CONTENT_DISPOSITION,
-                format!("attachment; filename=\"vahikosha-prices-{file}.xlsx\""),
-            ),
+            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"vahikosha-prices-{file}.xlsx\"")),
             (header::CACHE_CONTROL, "no-store".to_string()),
         ],
         bytes,
@@ -1605,47 +1331,18 @@ pub async fn export_list(
 }
 
 /// Column headings. "Vahikosha ID" is how a row finds its product when the file comes back.
-const HEAD: [&str; 9] = [
-    "Vahikosha ID",
-    "Product",
-    "Unit",
-    "HSN",
-    "GST %",
-    "MRP",
-    "Price now",
-    "Price since",
-    "New price",
-];
+const HEAD: [&str; 9] = ["Vahikosha ID", "Product", "Unit", "HSN", "GST %", "MRP", "Price now", "Price since", "New price"];
 
-fn build_xlsx(
-    list: &str,
-    with_gst: bool,
-    today: &str,
-    rows: &[Value],
-) -> Result<Vec<u8>, rust_xlsxwriter::XlsxError> {
+fn build_xlsx(list: &str, with_gst: bool, today: &str, rows: &[Value]) -> Result<Vec<u8>, rust_xlsxwriter::XlsxError> {
     use rust_xlsxwriter::{Format, FormatBorder, Workbook};
     let mut wb = Workbook::new();
-    let bold = Format::new()
-        .set_bold()
-        .set_background_color("FFF5DF")
-        .set_border_bottom(FormatBorder::Thin);
+    let bold = Format::new().set_bold().set_background_color("FFF5DF").set_border_bottom(FormatBorder::Thin);
     let money = Format::new().set_num_format("#,##0.00");
-    let input = Format::new()
-        .set_num_format("#,##0.00")
-        .set_background_color("FFFDE7")
-        .set_unlocked();
+    let input = Format::new().set_num_format("#,##0.00").set_background_color("FFFDE7").set_unlocked();
     let muted = Format::new().set_font_color("6B7280");
     let sh = wb.add_worksheet();
-    let title: String = list
-        .chars()
-        .filter(|c| !"[]:*?/\\".contains(*c))
-        .take(31)
-        .collect();
-    sh.set_name(if title.trim().is_empty() {
-        "Prices".to_string()
-    } else {
-        title
-    })?;
+    let title: String = list.chars().filter(|c| !"[]:*?/\\".contains(*c)).take(31).collect();
+    sh.set_name(if title.trim().is_empty() { "Prices".to_string() } else { title })?;
     sh.write_string_with_format(
         0,
         0,
@@ -1676,17 +1373,7 @@ fn build_xlsx(
         }
         sh.write_blank(row, 8, &input)?;
     }
-    for (col, w) in [
-        (0u16, 12.0),
-        (1, 40.0),
-        (2, 8.0),
-        (3, 10.0),
-        (4, 7.0),
-        (5, 12.0),
-        (6, 12.0),
-        (7, 12.0),
-        (8, 12.0),
-    ] {
+    for (col, w) in [(0u16, 12.0), (1, 40.0), (2, 8.0), (3, 10.0), (4, 7.0), (5, 12.0), (6, 12.0), (7, 12.0), (8, 12.0)] {
         sh.set_column_width(col, w)?;
     }
     sh.set_freeze_panes(3, 2)?;
@@ -1714,12 +1401,8 @@ pub enum Ask {
 /// price" become changes. Rows find their product by "Vahikosha ID", else by exact name.
 pub fn read_xlsx(bytes: &[u8]) -> Result<Vec<(Option<String>, String, Ask)>, String> {
     use calamine::{Data, Reader, Xlsx};
-    let mut wb: Xlsx<_> = Xlsx::new(Cursor::new(bytes))
-        .map_err(|_| "this is not an Excel (.xlsx) file".to_string())?;
-    let range = wb
-        .worksheet_range_at(0)
-        .ok_or("the file has no sheets")?
-        .map_err(|e| format!("the sheet could not be read: {e}"))?;
+    let mut wb: Xlsx<_> = Xlsx::new(Cursor::new(bytes)).map_err(|_| "this is not an Excel (.xlsx) file".to_string())?;
+    let range = wb.worksheet_range_at(0).ok_or("the file has no sheets")?.map_err(|e| format!("the sheet could not be read: {e}"))?;
     let cell = |d: &Data| -> String {
         match d {
             Data::String(s) => s.trim().to_string(),
@@ -1733,37 +1416,21 @@ pub fn read_xlsx(bytes: &[u8]) -> Result<Vec<(Option<String>, String, Ask)>, Str
         .iter()
         .position(|r| r.iter().any(|c| cell(c).eq_ignore_ascii_case("New price")))
         .ok_or("no \"New price\" column found. Start from a file exported from Vahikosha.")?;
-    let col = |name: &str| {
-        rows[head_at]
-            .iter()
-            .position(|c| cell(c).eq_ignore_ascii_case(name))
-    };
-    let (id_col, name_col, new_col) = (
-        col("Vahikosha ID"),
-        col("Product"),
-        col("New price").unwrap_or(8),
-    );
+    let col = |name: &str| rows[head_at].iter().position(|c| cell(c).eq_ignore_ascii_case(name));
+    let (id_col, name_col, new_col) = (col("Vahikosha ID"), col("Product"), col("New price").unwrap_or(8));
     let mut out = Vec::new();
     for (i, r) in rows.iter().enumerate().skip(head_at + 1) {
         let new = r.get(new_col).map(&cell).unwrap_or_default();
         if new.is_empty() {
             continue;
         }
-        let id = id_col
-            .and_then(|c| r.get(c))
-            .map(&cell)
-            .filter(|s| !s.is_empty());
-        let name = name_col
-            .and_then(|c| r.get(c))
-            .map(&cell)
-            .unwrap_or_default();
+        let id = id_col.and_then(|c| r.get(c)).map(&cell).filter(|s| !s.is_empty());
+        let name = name_col.and_then(|c| r.get(c)).map(&cell).unwrap_or_default();
         let ask = if new.eq_ignore_ascii_case("remove") {
             Ask::Remove
         } else {
             let paise = match r.get(new_col) {
-                Some(Data::Float(f)) if f.is_finite() && *f > 0.0 => {
-                    Some((f * 100.0).round() as i64)
-                }
+                Some(Data::Float(f)) if f.is_finite() && *f > 0.0 => Some((f * 100.0).round() as i64),
                 Some(Data::Int(n)) if *n > 0 => Some(n * 100),
                 _ => vk_tally::value::amount(&new.replace(['₹', ','], "")).filter(|p| *p > 0),
             };
@@ -1789,14 +1456,10 @@ pub async fn import_list(
         .map_err(|_| ApiError::BadRequest("the file did not arrive whole; try again".into()))?;
     let asks = read_xlsx(&bytes).map_err(ApiError::BadRequest)?;
     if asks.is_empty() {
-        return Err(ApiError::BadRequest(
-            "no row has a New price filled in".into(),
-        ));
+        return Err(ApiError::BadRequest("no row has a New price filled in".into()));
     }
     if asks.len() > MAX_IMPORT_ROWS {
-        return Err(ApiError::BadRequest(format!(
-            "at most {MAX_IMPORT_ROWS} rows at a time"
-        )));
+        return Err(ApiError::BadRequest(format!("at most {MAX_IMPORT_ROWS} rows at a time")));
     }
     let reason = clean(&b.reason, 300, "reason")?.or_else(|| Some("Excel file".into()));
     let ws = ctx.workspace_id.clone();
@@ -1854,14 +1517,8 @@ mod tests {
 
     #[test]
     fn with_and_before_gst_round_to_the_paisa() {
-        assert_eq!(
-            both_sides(10_000, "before", Some(1800)),
-            (Some(10_000), Some(11_800))
-        );
-        assert_eq!(
-            both_sides(11_800, "with", Some(1800)),
-            (Some(10_000), Some(11_800))
-        );
+        assert_eq!(both_sides(10_000, "before", Some(1800)), (Some(10_000), Some(11_800)));
+        assert_eq!(both_sides(11_800, "with", Some(1800)), (Some(10_000), Some(11_800)));
         assert_eq!(both_sides(999, "with", Some(1200)), (Some(892), Some(999)));
         assert_eq!(both_sides(500, "before", None), (Some(500), None));
     }
@@ -1876,18 +1533,9 @@ mod tests {
 
     #[test]
     fn mrp_includes_gst() {
-        let t = Tax {
-            name: "Fan".into(),
-            unit: None,
-            gst_bp: Some(1800),
-            mrp: Some(118_000),
-        };
+        let t = Tax { name: "Fan".into(), unit: None, gst_bp: Some(1800), mrp: Some(118_000) };
         assert!(mrp_problem(100_000, "before", &t).is_none());
-        assert!(
-            mrp_problem(100_100, "before", &t)
-                .unwrap()
-                .contains("above the MRP")
-        );
+        assert!(mrp_problem(100_100, "before", &t).unwrap().contains("above the MRP"));
         assert!(mrp_problem(118_000, "with", &t).is_none());
         assert!(mrp_problem(118_001, "with", &t).is_some());
     }
@@ -1922,10 +1570,7 @@ mod tests {
         sh.write_string(5, 1, "Switch").unwrap();
         sh.write_string(5, 8, "₹1,250").unwrap();
         let back = read_xlsx(&wb.save_to_buffer().unwrap()).unwrap();
-        assert_eq!(
-            back[0],
-            (Some("p1".into()), "Fan".into(), Ask::Price(260_050))
-        );
+        assert_eq!(back[0], (Some("p1".into()), "Fan".into(), Ask::Price(260_050)));
         assert_eq!(back[1], (None, "Bulb".into(), Ask::Remove));
         assert_eq!(back[2], (None, "Switch".into(), Ask::Price(125_000)));
         assert!(read_xlsx(b"not a spreadsheet").is_err());

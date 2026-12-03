@@ -90,10 +90,7 @@ fn item(r: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
 pub async fn offline_pack(State(state): State<AppState>, ctx: WsCtx) -> ApiResult<Json<Value>> {
     ctx.require("inventory", "view")?;
     let sees_prices = ctx.perms.allows("prices", "view");
-    let party_scope = ctx
-        .require("parties", "view")
-        .ok()
-        .map(|sc| PartyScope::new(&ctx, sc));
+    let party_scope = ctx.require("parties", "view").ok().map(|sc| PartyScope::new(&ctx, sc));
     let ws = ctx.workspace_id.clone();
     state
         .db(move |s| {
@@ -156,13 +153,7 @@ fn prices_in_force(c: &Connection, on: &str, owner: &str, today: &str) -> rusqli
            AND e.rowid = (SELECT x.rowid FROM price_entry x WHERE x.{on} = e.{on} AND x.product_id = e.product_id AND x.starts_on <= ?2
                           ORDER BY x.starts_on DESC, x.created_at DESC, x.rowid DESC LIMIT 1)"
     ))?;
-    let rows = st.query_map(params![owner, today], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, Option<i64>>(1)?,
-            r.get::<_, String>(2)?,
-        ))
-    })?;
+    let rows = st.query_map(params![owner, today], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, String>(2)?)))?;
     for row in rows {
         let (pid, price, mode) = row?;
         if let Some(p) = price {
@@ -196,50 +187,26 @@ fn new_token() -> String {
 }
 
 /// Can this person show these prices to people outside the business?
-fn check_price_choice(
-    c: &Connection,
-    ctx: &WsCtx,
-    mode: &str,
-    list: &Option<String>,
-    party: &Option<String>,
-) -> ApiResult<()> {
+fn check_price_choice(c: &Connection, ctx: &WsCtx, mode: &str, list: &Option<String>, party: &Option<String>) -> ApiResult<()> {
     match mode {
         "none" => Ok(()),
         "list" => {
             ctx.require("prices", "export")?;
-            let id = list
-                .as_deref()
-                .ok_or_else(|| ApiError::BadRequest("pick the price list to show".into()))?;
+            let id = list.as_deref().ok_or_else(|| ApiError::BadRequest("pick the price list to show".into()))?;
             let ok: bool = c.query_row(
                 "SELECT EXISTS (SELECT 1 FROM price_list WHERE workspace_id = ?1 AND id = ?2 AND archived_at IS NULL)",
                 params![ctx.workspace_id, id],
                 |r| r.get(0),
             )?;
-            if ok {
-                Ok(())
-            } else {
-                Err(ApiError::BadRequest(
-                    "that price list is not available".into(),
-                ))
-            }
+            if ok { Ok(()) } else { Err(ApiError::BadRequest("that price list is not available".into())) }
         }
         "party" => {
             ctx.require("prices", "view")?;
-            let id = party.as_deref().ok_or_else(|| {
-                ApiError::BadRequest("pick the party whose prices to show".into())
-            })?;
+            let id = party.as_deref().ok_or_else(|| ApiError::BadRequest("pick the party whose prices to show".into()))?;
             let sc = PartyScope::new(ctx, ctx.require("parties", "view")?);
-            if sc.allows_party(c, &ctx.workspace_id, id)? {
-                Ok(())
-            } else {
-                Err(ApiError::BadRequest(
-                    "that party is not one you can see".into(),
-                ))
-            }
+            if sc.allows_party(c, &ctx.workspace_id, id)? { Ok(()) } else { Err(ApiError::BadRequest("that party is not one you can see".into())) }
         }
-        _ => Err(ApiError::BadRequest(
-            "show prices from a list, for a party, or not at all".into(),
-        )),
+        _ => Err(ApiError::BadRequest("show prices from a list, for a party, or not at all".into())),
     }
 }
 
@@ -250,22 +217,14 @@ fn check_products(c: &Connection, ws: &str, ids: &[String]) -> ApiResult<Vec<Str
         if !seen.insert(id.clone()) {
             continue;
         }
-        let ok: bool = c.query_row(
-            "SELECT EXISTS (SELECT 1 FROM product WHERE workspace_id = ?1 AND id = ?2)",
-            params![ws, id],
-            |r| r.get(0),
-        )?;
+        let ok: bool = c.query_row("SELECT EXISTS (SELECT 1 FROM product WHERE workspace_id = ?1 AND id = ?2)", params![ws, id], |r| r.get(0))?;
         if !ok {
-            return Err(ApiError::BadRequest(
-                "a chosen product is not in this business".into(),
-            ));
+            return Err(ApiError::BadRequest("a chosen product is not in this business".into()));
         }
         out.push(id.clone());
     }
     if out.is_empty() || out.len() > MAX_SHARE_PRODUCTS {
-        return Err(ApiError::BadRequest(format!(
-            "choose between 1 and {MAX_SHARE_PRODUCTS} products"
-        )));
+        return Err(ApiError::BadRequest(format!("choose between 1 and {MAX_SHARE_PRODUCTS} products")));
     }
     Ok(out)
 }
@@ -275,23 +234,15 @@ fn check_expiry(s: &Option<String>) -> ApiResult<Option<Option<String>>> {
         None => Ok(None),
         Some("") => Ok(Some(None)),
         Some(d) if books::valid_date(d) => Ok(Some(Some(d.to_string()))),
-        Some(_) => Err(ApiError::BadRequest(
-            "the end date is not a real date".into(),
-        )),
+        Some(_) => Err(ApiError::BadRequest("the end date is not a real date".into())),
     }
 }
 
 fn share_json(c: &Connection, r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let id: String = r.get(0)?;
-    let products: i64 = c.query_row(
-        "SELECT COUNT(*) FROM catalogue_share_product WHERE share_id = ?1",
-        [&id],
-        |r| r.get(0),
-    )?;
+    let products: i64 = c.query_row("SELECT COUNT(*) FROM catalogue_share_product WHERE share_id = ?1", [&id], |r| r.get(0))?;
     let ids: Vec<String> = c
-        .prepare(
-            "SELECT product_id FROM catalogue_share_product WHERE share_id = ?1 ORDER BY sort",
-        )?
+        .prepare("SELECT product_id FROM catalogue_share_product WHERE share_id = ?1 ORDER BY sort")?
         .query_map([&id], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     Ok(json!({
@@ -317,18 +268,12 @@ fn sees_all_shares(ctx: &WsCtx) -> bool {
 
 fn load_share(c: &Connection, ctx: &WsCtx, id: &str) -> ApiResult<(Value, String)> {
     let row = c
-        .query_row(
-            &format!("{SHARE_SQL} WHERE s.workspace_id = ?1 AND s.id = ?2"),
-            params![ctx.workspace_id, id],
-            |r| Ok((share_json(c, r)?, r.get::<_, String>(0)?)),
-        )
+        .query_row(&format!("{SHARE_SQL} WHERE s.workspace_id = ?1 AND s.id = ?2"), params![ctx.workspace_id, id], |r| {
+            Ok((share_json(c, r)?, r.get::<_, String>(0)?))
+        })
         .optional()?;
     let (v, _) = row.ok_or(ApiError::NotFound)?;
-    let owner: String = c.query_row(
-        "SELECT created_by FROM catalogue_share WHERE id = ?1",
-        [id],
-        |r| r.get(0),
-    )?;
+    let owner: String = c.query_row("SELECT created_by FROM catalogue_share WHERE id = ?1", [id], |r| r.get(0))?;
     if owner != ctx.auth.user_id && !sees_all_shares(ctx) {
         return Err(ApiError::NotFound);
     }
@@ -353,34 +298,15 @@ pub async fn list_shares(State(state): State<AppState>, ctx: WsCtx) -> ApiResult
         .await
 }
 
-pub async fn create_share(
-    State(state): State<AppState>,
-    ctx: WsCtx,
-    Json(b): Json<ShareInput>,
-) -> ApiResult<Json<Value>> {
+pub async fn create_share(State(state): State<AppState>, ctx: WsCtx, Json(b): Json<ShareInput>) -> ApiResult<Json<Value>> {
     ctx.require("inventory", "export")?;
-    let title = b
-        .title
-        .as_deref()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .unwrap_or("Our products")
-        .to_string();
+    let title = b.title.as_deref().map(str::trim).filter(|t| !t.is_empty()).unwrap_or("Our products").to_string();
     if title.chars().count() > 100 {
-        return Err(ApiError::BadRequest(
-            "keep the title under 100 characters".into(),
-        ));
+        return Err(ApiError::BadRequest("keep the title under 100 characters".into()));
     }
-    let note = b
-        .note
-        .as_deref()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(str::to_string);
+    let note = b.note.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
     if note.as_ref().is_some_and(|n| n.chars().count() > 500) {
-        return Err(ApiError::BadRequest(
-            "keep the note under 500 characters".into(),
-        ));
+        return Err(ApiError::BadRequest("keep the note under 500 characters".into()));
     }
     let mode = b.price_mode.clone().unwrap_or_else(|| "none".into());
     let expires = check_expiry(&b.expires_on)?.flatten();
@@ -500,11 +426,7 @@ fn view(c: &Connection, ws: &str, share: &str) -> ApiResult<View> {
         params![ws, share],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
     )?;
-    let (business, gstin): (String, Option<String>) = c.query_row(
-        "SELECT name, gstin FROM workspace WHERE id = ?1",
-        [ws],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+    let (business, gstin): (String, Option<String>) = c.query_row("SELECT name, gstin FROM workspace WHERE id = ?1", [ws], |r| Ok((r.get(0)?, r.get(1)?)))?;
     let today = books::india_today(now_ms());
     let items: Vec<Item> = c
         .prepare(&format!(
@@ -517,11 +439,7 @@ fn view(c: &Connection, ws: &str, share: &str) -> ApiResult<View> {
     let mut modes = std::collections::BTreeSet::new();
     for it in items {
         let price = match mode.as_str() {
-            "list" => list
-                .as_deref()
-                .map(|l| list_price(c, l, &it.id, &today))
-                .transpose()?
-                .flatten(),
+            "list" => list.as_deref().map(|l| list_price(c, l, &it.id, &today)).transpose()?.flatten(),
             "party" => party
                 .as_deref()
                 .map(|p| prices::resolve(c, ws, Some(p), &it.id, &today))
@@ -536,9 +454,7 @@ fn view(c: &Connection, ws: &str, share: &str) -> ApiResult<View> {
         out.push((it, price));
     }
     let party_name: Option<String> = match &party {
-        Some(p) if mode == "party" => c
-            .query_row("SELECT name FROM party WHERE id = ?1", [p], |r| r.get(0))
-            .optional()?,
+        Some(p) if mode == "party" => c.query_row("SELECT name FROM party WHERE id = ?1", [p], |r| r.get(0)).optional()?,
         _ => None,
     };
     let price_label = (mode != "none").then(|| {
@@ -553,24 +469,10 @@ fn view(c: &Connection, ws: &str, share: &str) -> ApiResult<View> {
             None => format!("{gst}."),
         }
     });
-    Ok(View {
-        business,
-        gstin,
-        title,
-        note,
-        today,
-        price_label,
-        show_stock,
-        items: out,
-    })
+    Ok(View { business, gstin, title, note, today, price_label, show_stock, items: out })
 }
 
-fn list_price(
-    c: &Connection,
-    list: &str,
-    product: &str,
-    day: &str,
-) -> rusqlite::Result<Option<(i64, String)>> {
+fn list_price(c: &Connection, list: &str, product: &str, day: &str) -> rusqlite::Result<Option<(i64, String)>> {
     c.query_row(
         "SELECT price_paise, gst_mode FROM price_entry WHERE list_id = ?1 AND product_id = ?2 AND starts_on <= ?3
          ORDER BY starts_on DESC, created_at DESC, rowid DESC LIMIT 1",
@@ -624,12 +526,7 @@ pub(crate) fn indian_date(iso: &str) -> String {
 /// The catalogue as an A4 PDF: two products to a row, each with its photo, name, pack, price and
 /// MRP. `photo` gives a product's small JPEG.
 fn render_pdf(v: &View, photo: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Vec<u8> {
-    let (navy, blue, gold, cream) = (
-        hex("#14234B"),
-        hex("#24458F"),
-        hex("#E9A51A"),
-        hex("#FFF5DF"),
-    );
+    let (navy, blue, gold, cream) = (hex("#14234B"), hex("#24458F"), hex("#E9A51A"), hex("#FFF5DF"));
     let (ink, muted, line) = (hex("#1F2937"), hex("#6B7280"), hex("#E5E7EB"));
     let (green, amber, red) = (hex("#15803D"), hex("#B45309"), hex("#B91C1C"));
     let m = 36.0;
@@ -640,18 +537,10 @@ fn render_pdf(v: &View, photo: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Vec<u
     let first_top = A4.1 - m - 92.0;
     let other_top = A4.1 - m - 34.0;
     let bottom = m + 26.0;
-    let rows_first = ((first_top - bottom + row_gap) / (card_h + row_gap))
-        .floor()
-        .max(1.0) as usize;
-    let rows_other = ((other_top - bottom + row_gap) / (card_h + row_gap))
-        .floor()
-        .max(1.0) as usize;
+    let rows_first = ((first_top - bottom + row_gap) / (card_h + row_gap)).floor().max(1.0) as usize;
+    let rows_other = ((other_top - bottom + row_gap) / (card_h + row_gap)).floor().max(1.0) as usize;
     let n = v.items.len();
-    let pages = if n <= rows_first * 2 {
-        1
-    } else {
-        1 + (n - rows_first * 2).div_ceil(rows_other * 2)
-    };
+    let pages = if n <= rows_first * 2 { 1 } else { 1 + (n - rows_first * 2).div_ceil(rows_other * 2) };
 
     let mut p = Pdf::new();
     let mut idx = 0;
@@ -680,12 +569,7 @@ fn render_pdf(v: &View, photo: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Vec<u
             p.rect(m, A4.1 - m - 78.0, A4.0 - 2.0 * m, 0.8, Some(line), None);
             first_top
         } else {
-            let head = p.fit(
-                &format!("{}  ·  {}", v.business, v.title),
-                10.0,
-                true,
-                A4.0 - 2.0 * m,
-            );
+            let head = p.fit(&format!("{}  ·  {}", v.business, v.title), 10.0, true, A4.0 - 2.0 * m);
             p.text(m, A4.1 - m - 10.0, 10.0, true, navy, &head);
             p.rect(m, A4.1 - m - 20.0, A4.0 - 2.0 * m, 0.8, Some(line), None);
             other_top
@@ -693,39 +577,18 @@ fn render_pdf(v: &View, photo: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Vec<u
         let rows = if page == 0 { rows_first } else { rows_other };
         for r in 0..rows {
             for col in 0..2 {
-                let Some((it, price)) = v.items.get(idx) else {
-                    break;
-                };
+                let Some((it, price)) = v.items.get(idx) else { break };
                 idx += 1;
                 let x = m + col as f32 * (card_w + gap);
                 let y = top - (r as f32 + 1.0) * card_h - r as f32 * row_gap;
-                p.rect(
-                    x,
-                    y,
-                    card_w,
-                    card_h,
-                    Some((1.0, 1.0, 1.0)),
-                    Some((line, 0.8)),
-                );
+                p.rect(x, y, card_w, card_h, Some((1.0, 1.0, 1.0)), Some((line, 0.8)));
                 // Photo box.
                 let (px, py, ps) = (x + 9.0, y + 9.0, card_h - 18.0);
                 p.rect(px, py, ps, ps, Some(cream), None);
-                if let Some(img) = it
-                    .image
-                    .as_deref()
-                    .and_then(&mut *photo)
-                    .and_then(|b| p.add_jpeg(b))
-                {
+                if let Some(img) = it.image.as_deref().and_then(&mut *photo).and_then(|b| p.add_jpeg(b)) {
                     p.image(img, px + 2.0, py + 2.0, ps - 4.0, ps - 4.0);
                 } else {
-                    p.text_right(
-                        px + ps / 2.0 + 18.0,
-                        py + ps / 2.0 - 3.0,
-                        8.0,
-                        false,
-                        muted,
-                        "No photo",
-                    );
+                    p.text_right(px + ps / 2.0 + 18.0, py + ps / 2.0 - 3.0, 8.0, false, muted, "No photo");
                 }
                 // Words.
                 let tx = px + ps + 10.0;
@@ -735,19 +598,12 @@ fn render_pdf(v: &View, photo: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Vec<u
                     p.text(tx, ty, 10.5, true, ink, &l);
                     ty -= 13.0;
                 }
-                let sub: Vec<&str> = [it.brand.as_deref(), it.pack_size.as_deref()]
-                    .into_iter()
-                    .flatten()
-                    .collect();
+                let sub: Vec<&str> = [it.brand.as_deref(), it.pack_size.as_deref()].into_iter().flatten().collect();
                 if !sub.is_empty() {
                     let s = p.fit(&sub.join(" · "), 8.5, false, tw);
                     p.text(tx, ty, 8.5, false, muted, &s);
                 }
-                let unit = it
-                    .unit
-                    .as_deref()
-                    .map(|u| format!(" / {u}"))
-                    .unwrap_or_default();
+                let unit = it.unit.as_deref().map(|u| format!(" / {u}")).unwrap_or_default();
                 let mut by = y + 40.0;
                 if let Some((paise, mode)) = price {
                     let big = inr(*paise);
@@ -764,14 +620,7 @@ fn render_pdf(v: &View, photo: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Vec<u
                     p.text(tx, by, 8.0, false, muted, &small);
                 } else if let Some(mrp) = it.mrp {
                     p.text(tx, by, 11.0, true, ink, &format!("MRP {}", inr(mrp)));
-                    p.text(
-                        tx + p.width(&format!("MRP {}", inr(mrp)), 11.0, true) + 2.0,
-                        by,
-                        8.5,
-                        false,
-                        muted,
-                        &unit,
-                    );
+                    p.text(tx + p.width(&format!("MRP {}", inr(mrp)), 11.0, true) + 2.0, by, 8.5, false, muted, &unit);
                 }
                 if v.show_stock {
                     let (word, color) = match stock_word(it) {
@@ -784,49 +633,23 @@ fn render_pdf(v: &View, photo: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Vec<u
                 }
             }
         }
-        let foot = format!(
-            "Page {} of {pages}  ·  Prices as on {}  ·  Made with Vahikosha",
-            page + 1,
-            indian_date(&v.today)
-        );
+        let foot = format!("Page {} of {pages}  ·  Prices as on {}  ·  Made with Vahikosha", page + 1, indian_date(&v.today));
         p.text_right(A4.0 - m, m - 8.0, 7.5, false, muted, &foot);
     }
     if n == 0 {
-        p.text(
-            m,
-            first_top - 20.0,
-            11.0,
-            false,
-            muted,
-            "No products in this catalogue.",
-        );
+        p.text(m, first_top - 20.0, 11.0, false, muted, "No products in this catalogue.");
     }
     p.finish(&format!("{} - {}", v.business, v.title))
 }
 
 pub(crate) fn pdf_response(name: &str, bytes: Vec<u8>, inline: bool) -> impl IntoResponse + use<> {
-    let file: String = name
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect::<String>()
-        .trim_matches('-')
-        .chars()
-        .take(60)
-        .collect();
+    let file: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>().trim_matches('-').chars().take(60).collect();
     (
         [
             (header::CONTENT_TYPE, "application/pdf".to_string()),
             (
                 header::CONTENT_DISPOSITION,
-                format!(
-                    "{}; filename=\"{}.pdf\"",
-                    if inline { "inline" } else { "attachment" },
-                    if file.is_empty() {
-                        "catalogue".into()
-                    } else {
-                        file
-                    }
-                ),
+                format!("{}; filename=\"{}.pdf\"", if inline { "inline" } else { "attachment" }, if file.is_empty() { "catalogue".into() } else { file }),
             ),
             (header::CACHE_CONTROL, "no-store".to_string()),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
@@ -841,11 +664,7 @@ fn thumb(c: &Connection, ws: &str, iid: &str) -> Option<Vec<u8>> {
 }
 
 /// A shared catalogue's PDF, for the people inside the business.
-pub async fn share_pdf(
-    State(state): State<AppState>,
-    ctx: WsCtx,
-    Path((_ws, id)): Path<(String, String)>,
-) -> ApiResult<impl IntoResponse> {
+pub async fn share_pdf(State(state): State<AppState>, ctx: WsCtx, Path((_ws, id)): Path<(String, String)>) -> ApiResult<impl IntoResponse> {
     ctx.require("inventory", "export")?;
     let ws = ctx.workspace_id.clone();
     let (title, bytes) = state
@@ -873,29 +692,19 @@ fn live_share(c: &Connection, token: &str) -> ApiResult<(String, String)> {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    let Some((ws, id, on, expires)) = row else {
-        return Err(ApiError::NotFound);
-    };
+    let Some((ws, id, on, expires)) = row else { return Err(ApiError::NotFound) };
     let today = books::india_today(now_ms());
     if !on || expires.as_deref().is_some_and(|e| e < today.as_str()) {
-        return Err(ApiError::Denied(
-            "link_off",
-            "This catalogue link has been switched off. Ask the business for a new one.".into(),
-        ));
+        return Err(ApiError::Denied("link_off", "This catalogue link has been switched off. Ask the business for a new one.".into()));
     }
     Ok((ws, id))
 }
 
 fn token_ok(t: &str) -> bool {
-    t.len() == 43
-        && t.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    t.len() == 43 && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-pub async fn public_catalogue(
-    State(state): State<AppState>,
-    Path(token): Path<String>,
-) -> ApiResult<impl IntoResponse> {
+pub async fn public_catalogue(State(state): State<AppState>, Path(token): Path<String>) -> ApiResult<impl IntoResponse> {
     if !token_ok(&token) {
         return Err(ApiError::NotFound);
     }
@@ -909,13 +718,7 @@ pub async fn public_catalogue(
             s.store.read(|c| Ok::<_, ApiError>(view_json(&view(c, &ws, &id)?, &token)))
         })
         .await?;
-    Ok((
-        [
-            (header::CACHE_CONTROL, "no-store"),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-        ],
-        Json(v),
-    ))
+    Ok(([(header::CACHE_CONTROL, "no-store"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], Json(v)))
 }
 
 #[derive(Deserialize)]
@@ -961,20 +764,10 @@ pub async fn public_photo(
     } else {
         "image/jpeg".into()
     };
-    Ok((
-        [
-            (header::CONTENT_TYPE, mime),
-            (header::CACHE_CONTROL, "public, max-age=3600".into()),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
-        ],
-        bytes,
-    ))
+    Ok(([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "public, max-age=3600".into()), (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into())], bytes))
 }
 
-pub async fn public_pdf(
-    State(state): State<AppState>,
-    Path(token): Path<String>,
-) -> ApiResult<impl IntoResponse> {
+pub async fn public_pdf(State(state): State<AppState>, Path(token): Path<String>) -> ApiResult<impl IntoResponse> {
     if !token_ok(&token) {
         return Err(ApiError::NotFound);
     }

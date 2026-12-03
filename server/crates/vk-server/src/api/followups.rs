@@ -21,29 +21,14 @@ use crate::perms::Scope;
 use crate::state::AppState;
 use crate::ws::WsCtx;
 
-pub const KINDS: &[&str] = &[
-    "call",
-    "visit",
-    "note",
-    "promise",
-    "dispute",
-    "balance_confirmation",
-];
+pub const KINDS: &[&str] = &["call", "visit", "note", "promise", "dispute", "balance_confirmation"];
 
 /// Client-made IDs: letters, digits, '-' and '_', 8 to 64 characters.
 pub fn client_id(id: &Option<String>) -> ApiResult<String> {
     match id {
         None => Ok(new_id()),
-        Some(s)
-            if (8..=64).contains(&s.len())
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') =>
-        {
-            Ok(s.clone())
-        }
-        Some(_) => Err(ApiError::BadRequest(
-            "the ID made on this device is not valid".into(),
-        )),
+        Some(s) if (8..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') => Ok(s.clone()),
+        Some(_) => Err(ApiError::BadRequest("the ID made on this device is not valid".into())),
     }
 }
 
@@ -58,17 +43,9 @@ fn writer_scope(ctx: &WsCtx) -> ApiResult<Scope> {
 }
 
 /// Paid by a party between two dates: credits to its ledger in Receipt-class Tally vouchers.
-pub fn paid_between(
-    c: &Connection,
-    ws: &str,
-    ledger: &str,
-    from: &str,
-    to: &str,
-) -> rusqlite::Result<i64> {
+pub fn paid_between(c: &Connection, ws: &str, ledger: &str, from: &str, to: &str) -> rusqlite::Result<i64> {
     let set = std::iter::once(ledger.to_string()).collect();
-    Ok(books::tally_receipts_by_day(c, ws, from, to, Some(&set))?
-        .values()
-        .sum())
+    Ok(books::tally_receipts_by_day(c, ws, from, to, Some(&set))?.values().sum())
 }
 
 fn row_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
@@ -139,11 +116,7 @@ pub struct ListQuery {
     limit: Option<i64>,
 }
 
-pub async fn list(
-    State(state): State<AppState>,
-    ctx: WsCtx,
-    Query(q): Query<ListQuery>,
-) -> ApiResult<Json<Value>> {
+pub async fn list(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<ListQuery>) -> ApiResult<Json<Value>> {
     let scope = PartyScope::new(&ctx, ctx.require("parties", "view")?);
     let ws = ctx.workspace_id.clone();
     let me = ctx.auth.user_id.clone();
@@ -193,48 +166,28 @@ pub struct NewFollowUp {
     offline: bool,
 }
 
-pub async fn create(
-    State(state): State<AppState>,
-    ctx: WsCtx,
-    Json(b): Json<NewFollowUp>,
-) -> ApiResult<Json<Value>> {
+pub async fn create(State(state): State<AppState>, ctx: WsCtx, Json(b): Json<NewFollowUp>) -> ApiResult<Json<Value>> {
     let scope = PartyScope::new(&ctx, writer_scope(&ctx)?);
     if !KINDS.contains(&b.kind.as_str()) {
         return Err(ApiError::BadRequest("unknown kind of follow-up".into()));
     }
     let id = client_id(&b.id)?;
-    let note = b
-        .note
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.chars().take(2000).collect::<String>());
-    for d in [&b.next_date, &b.promise_date, &b.bc_as_of]
-        .into_iter()
-        .flatten()
-    {
+    let note = b.note.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|s| s.chars().take(2000).collect::<String>());
+    for d in [&b.next_date, &b.promise_date, &b.bc_as_of].into_iter().flatten() {
         if !books::valid_date(d) {
             return Err(ApiError::BadRequest("dates must be YYYY-MM-DD".into()));
         }
     }
     match b.kind.as_str() {
         "promise" if b.promise_paise.is_none_or(|p| p <= 0) || b.promise_date.is_none() => {
-            return Err(ApiError::BadRequest(
-                "a promise needs an amount and a date".into(),
-            ));
+            return Err(ApiError::BadRequest("a promise needs an amount and a date".into()));
         }
-        "dispute" if note.is_none() => {
-            return Err(ApiError::BadRequest("say what the dispute is about".into()));
-        }
+        "dispute" if note.is_none() => return Err(ApiError::BadRequest("say what the dispute is about".into())),
         "balance_confirmation" if b.bc_as_of.is_none() || b.bc_balance_paise.is_none() => {
-            return Err(ApiError::BadRequest(
-                "a balance confirmation needs the date and the balance".into(),
-            ));
+            return Err(ApiError::BadRequest("a balance confirmation needs the date and the balance".into()));
         }
         "call" | "visit" | "note" if note.is_none() && b.next_date.is_none() => {
-            return Err(ApiError::BadRequest(
-                "write a note or choose the next date".into(),
-            ));
+            return Err(ApiError::BadRequest("write a note or choose the next date".into()));
         }
         _ => {}
     }
@@ -311,10 +264,7 @@ pub async fn close(
     Json(b): Json<Close>,
 ) -> ApiResult<Json<Value>> {
     let scope = PartyScope::new(&ctx, writer_scope(&ctx)?);
-    if b.next_date
-        .as_deref()
-        .is_some_and(|d| !books::valid_date(d))
-    {
+    if b.next_date.as_deref().is_some_and(|d| !books::valid_date(d)) {
         return Err(ApiError::BadRequest("dates must be YYYY-MM-DD".into()));
     }
     let ws = ctx.workspace_id.clone();

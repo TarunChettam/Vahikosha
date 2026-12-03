@@ -132,17 +132,12 @@ pub async fn setup(
         w.validate()?;
         let n = w.name.trim().to_lowercase();
         if names.contains(&n) {
-            return Err(ApiError::BadRequest(format!(
-                "two companies are named \"{}\"",
-                w.name.trim()
-            )));
+            return Err(ApiError::BadRequest(format!("two companies are named \"{}\"", w.name.trim())));
         }
         names.push(n);
     }
     if req.more_workspaces.len() > 49 {
-        return Err(ApiError::BadRequest(
-            "up to 50 companies can be added at setup".into(),
-        ));
+        return Err(ApiError::BadRequest("up to 50 companies can be added at setup".into()));
     }
     req.device.validate()?;
     let login_id = validate_login_id(&req.owner.login_id)?;

@@ -344,20 +344,9 @@ async fn export(
         })
     };
     if id == "VkLedgerByName" {
-        let want = between(&req, "$Name = \"", "\"")
-            .unwrap_or("")
-            .replace("&amp;", "&");
-        for x in m
-            .masters
-            .iter()
-            .filter(|x| x.tag == "LEDGER" && !x.deleted && x.name == want)
-        {
-            out.push_str(&format!(
-                "<LEDGER NAME=\"{}\"><GUID>{}</GUID><MASTERID> {}</MASTERID></LEDGER>",
-                esc(&x.name),
-                x.guid,
-                x.master_id
-            ));
+        let want = between(&req, "$Name = \"", "\"").unwrap_or("").replace("&amp;", "&");
+        for x in m.masters.iter().filter(|x| x.tag == "LEDGER" && !x.deleted && x.name == want) {
+            out.push_str(&format!("<LEDGER NAME=\"{}\"><GUID>{}</GUID><MASTERID> {}</MASTERID></LEDGER>", esc(&x.name), x.guid, x.master_id));
         }
     } else if id == "VkByRemoteId" {
         let want = between(&req, "$RemoteID = \"", "\"")
@@ -377,9 +366,7 @@ async fn export(
         if m.batch_error {
             return Ok("<ENVELOPE><BODY><DATA><LINEERROR>Unknown type 'Batch : Godown'</LINEERROR></DATA></BODY></ENVELOPE>".into());
         }
-        let godown = between(&req, "<CHILDOF>", "</CHILDOF>")
-            .unwrap_or("")
-            .replace("&amp;", "&");
+        let godown = between(&req, "<CHILDOF>", "</CHILDOF>").unwrap_or("").replace("&amp;", "&");
         for b in m.batches.iter().filter(|b| b.godown == godown) {
             out.push_str(&format!(
                 "<BATCH NAME=\"{}\"><PARENT TYPE=\"String\">{}</PARENT><GODOWNNAME TYPE=\"String\">{}</GODOWNNAME><CLOSINGBALANCE TYPE=\"Quantity\"> {}</CLOSINGBALANCE><CLOSINGVALUE TYPE=\"Amount\">{}</CLOSINGVALUE>{}</BATCH>",
@@ -429,23 +416,13 @@ fn import(m: &mut Model, req: &str) -> Result<String, axum::http::StatusCode> {
     // The second NAME in the language list is the alias.
     let alias_in = |req: &str| -> Option<String> {
         let list = between(req, "<NAME.LIST", "</NAME.LIST>")?;
-        list.split("<NAME>")
-            .nth(2)
-            .and_then(|x| x.split('<').next())
-            .map(unesc)
+        list.split("<NAME>").nth(2).and_then(|x| x.split('<').next()).map(unesc)
     };
     if req.contains("<ID>All Masters</ID>") && req.contains("ACTION=\"Alter\"") {
         let name = unesc(between(req, "<LEDGER NAME=\"", "\"").unwrap_or_default());
         let alias = alias_in(req);
-        let Some(i) = m
-            .masters
-            .iter()
-            .position(|x| x.tag == "LEDGER" && x.name == name && !x.deleted)
-        else {
-            return Ok(format!(
-                "<RESPONSE><CREATED>0</CREATED><ALTERED>0</ALTERED><ERRORS>1</ERRORS><LINEERROR>Ledger '{}' does not exist!</LINEERROR></RESPONSE>",
-                esc(&name)
-            ));
+        let Some(i) = m.masters.iter().position(|x| x.tag == "LEDGER" && x.name == name && !x.deleted) else {
+            return Ok(format!("<RESPONSE><CREATED>0</CREATED><ALTERED>0</ALTERED><ERRORS>1</ERRORS><LINEERROR>Ledger '{}' does not exist!</LINEERROR></RESPONSE>", esc(&name)));
         };
         let alter = m.bump();
         let x = &mut m.masters[i];
@@ -456,20 +433,13 @@ fn import(m: &mut Model, req: &str) -> Result<String, axum::http::StatusCode> {
     if req.contains("<ID>All Masters</ID>") {
         let name = unesc(between(req, "<NAME>", "<").unwrap_or_default());
         let parent = unesc(between(req, "<PARENT>", "<").unwrap_or_default());
-        if m.masters
-            .iter()
-            .any(|x| x.tag == "LEDGER" && x.name == name && !x.deleted)
-        {
+        if m.masters.iter().any(|x| x.tag == "LEDGER" && x.name == name && !x.deleted) {
             return Ok(format!(
                 "<RESPONSE><CREATED>0</CREATED><ALTERED>0</ALTERED><ERRORS>1</ERRORS><LINEERROR>Ledger '{}' already exists!</LINEERROR></RESPONSE>",
                 esc(&name)
             ));
         }
-        if !m
-            .masters
-            .iter()
-            .any(|x| x.tag == "GROUP" && x.name == parent && !x.deleted)
-        {
+        if !m.masters.iter().any(|x| x.tag == "GROUP" && x.name == parent && !x.deleted) {
             return Ok(format!(
                 "<RESPONSE><CREATED>0</CREATED><ALTERED>0</ALTERED><ERRORS>1</ERRORS><LINEERROR>Group '{}' does not exist!</LINEERROR></RESPONSE>",
                 esc(&parent)
@@ -484,9 +454,7 @@ fn import(m: &mut Model, req: &str) -> Result<String, axum::http::StatusCode> {
         if m.lose_import_reply {
             return Err(axum::http::StatusCode::BAD_GATEWAY);
         }
-        return Ok(format!(
-            "<RESPONSE><CREATED>1</CREATED><ALTERED>0</ALTERED><DELETED>0</DELETED><LASTMID>{id}</LASTMID><ERRORS>0</ERRORS></RESPONSE>"
-        ));
+        return Ok(format!("<RESPONSE><CREATED>1</CREATED><ALTERED>0</ALTERED><DELETED>0</DELETED><LASTMID>{id}</LASTMID><ERRORS>0</ERRORS></RESPONSE>"));
     }
     let remote = between(req, "REMOTEID=\"", "\"").map(unesc);
     let party = between(req, "<PARTYLEDGERNAME>", "<").map(unesc);
@@ -521,12 +489,8 @@ fn import(m: &mut Model, req: &str) -> Result<String, axum::http::StatusCode> {
             let one = &c[..e];
             l.bills.push((
                 unesc(between(one, "<NAME>", "<").unwrap_or_default()),
-                between(one, "<BILLTYPE>", "<")
-                    .unwrap_or_default()
-                    .to_string(),
-                between(one, "<AMOUNT>", "<")
-                    .unwrap_or_default()
-                    .to_string(),
+                between(one, "<BILLTYPE>", "<").unwrap_or_default().to_string(),
+                between(one, "<AMOUNT>", "<").unwrap_or_default().to_string(),
             ));
             b = &c[e..];
         }
@@ -534,14 +498,7 @@ fn import(m: &mut Model, req: &str) -> Result<String, axum::http::StatusCode> {
         rest = &chunk[end..];
     }
     let n = m.vouchers.len() + 1;
-    let guid = m.add_voucher(
-        &date,
-        &vtype,
-        &format!("P-{n}"),
-        party.as_deref(),
-        lines,
-        vec![],
-    );
+    let guid = m.add_voucher(&date, &vtype, &format!("P-{n}"), party.as_deref(), lines, vec![]);
     let v = m.vouchers.iter_mut().find(|v| v.guid == guid).unwrap();
     v.remote_id = remote;
     let master_id = v.master_id;

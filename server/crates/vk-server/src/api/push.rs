@@ -287,11 +287,7 @@ pub async fn connector_result(
 
 /// Take back a push that has not left for Tally yet. A party ledger taken back takes the entries
 /// waiting for it along.
-pub async fn cancel_push(
-    State(state): State<AppState>,
-    ctx: WsCtx,
-    Path((_ws, id)): Path<(String, String)>,
-) -> ApiResult<Json<Value>> {
+pub async fn cancel_push(State(state): State<AppState>, ctx: WsCtx, Path((_ws, id)): Path<(String, String)>) -> ApiResult<Json<Value>> {
     ctx.require("tally", "approve")?;
     state
         .db(move |s| {

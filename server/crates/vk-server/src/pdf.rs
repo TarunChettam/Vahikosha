@@ -23,11 +23,7 @@ pub type Rgb = (f32, f32, f32);
 /// "#24458F" -> (0.14, 0.27, 0.56)
 pub fn hex(c: &str) -> Rgb {
     let v = u32::from_str_radix(c.trim_start_matches('#'), 16).unwrap_or(0);
-    (
-        ((v >> 16) & 255) as f32 / 255.0,
-        ((v >> 8) & 255) as f32 / 255.0,
-        (v & 255) as f32 / 255.0,
-    )
+    (((v >> 16) & 255) as f32 / 255.0, ((v >> 8) & 255) as f32 / 255.0, (v & 255) as f32 / 255.0)
 }
 
 struct FontUse {
@@ -40,12 +36,7 @@ struct FontUse {
 impl FontUse {
     fn new(bytes: &'static [u8], name: &'static str) -> Self {
         let face = Face::parse(bytes, 0).expect("the embedded font is a valid TrueType font");
-        Self {
-            bytes,
-            face,
-            name,
-            used: BTreeMap::new(),
-        }
+        Self { bytes, face, name, used: BTreeMap::new() }
     }
 
     fn glyph(&self, c: char) -> Option<GlyphId> {
@@ -131,14 +122,7 @@ impl Default for Pdf {
 
 impl Pdf {
     pub fn new() -> Self {
-        Self {
-            fonts: [
-                FontUse::new(REGULAR, "VkSans"),
-                FontUse::new(BOLD, "VkSans-Bold"),
-            ],
-            images: Vec::new(),
-            pages: Vec::new(),
-        }
+        Self { fonts: [FontUse::new(REGULAR, "VkSans"), FontUse::new(BOLD, "VkSans-Bold")], images: Vec::new(), pages: Vec::new() }
     }
 
     pub fn new_page(&mut self) {
@@ -178,9 +162,7 @@ impl Pdf {
         let mut hexs = String::new();
         for c in s.chars() {
             if let Some(g) = f.glyph(c) {
-                f.used
-                    .entry(g.0)
-                    .or_insert(if c == '\u{00A0}' || c == '\t' { ' ' } else { c });
+                f.used.entry(g.0).or_insert(if c == '\u{00A0}' || c == '\t' { ' ' } else { c });
                 let _ = write!(hexs, "{:04X}", g.0);
             }
         }
@@ -188,10 +170,7 @@ impl Pdf {
             return;
         }
         let font = if bold { "F2" } else { "F1" };
-        let op = format!(
-            "BT /{font} {size:.2} Tf {:.3} {:.3} {:.3} rg {x:.2} {y:.2} Td <{hexs}> Tj ET\n",
-            color.0, color.1, color.2
-        );
+        let op = format!("BT /{font} {size:.2} Tf {:.3} {:.3} {:.3} rg {x:.2} {y:.2} Td <{hexs}> Tj ET\n", color.0, color.1, color.2);
         self.page().ops.push_str(&op);
     }
 
@@ -221,11 +200,7 @@ impl Pdf {
         let mut out: Vec<String> = Vec::new();
         let mut cur = String::new();
         for word in s.split_whitespace() {
-            let next = if cur.is_empty() {
-                word.to_string()
-            } else {
-                format!("{cur} {word}")
-            };
+            let next = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
             if self.width(&next, size, bold) <= max || cur.is_empty() {
                 cur = next;
             } else {
@@ -241,20 +216,10 @@ impl Pdf {
             out.truncate(lines - 1);
             out.push(rest);
         }
-        out.into_iter()
-            .map(|l| self.fit(&l, size, bold, max))
-            .collect()
+        out.into_iter().map(|l| self.fit(&l, size, bold, max)).collect()
     }
 
-    pub fn rect(
-        &mut self,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        fill: Option<Rgb>,
-        stroke: Option<(Rgb, f32)>,
-    ) {
+    pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, fill: Option<Rgb>, stroke: Option<(Rgb, f32)>) {
         let mut op = String::new();
         if let Some(f) = fill {
             let _ = write!(op, "{:.3} {:.3} {:.3} rg ", f.0, f.1, f.2);
@@ -274,9 +239,7 @@ impl Pdf {
 
     /// Image `n` drawn into the box, keeping its shape, centred.
     pub fn image(&mut self, n: usize, x: f32, y: f32, w: f32, h: f32) {
-        let Some(img) = self.images.get(n) else {
-            return;
-        };
+        let Some(img) = self.images.get(n) else { return };
         let s = (w / img.w as f32).min(h / img.h as f32);
         let (dw, dh) = (img.w as f32 * s, img.h as f32 * s);
         let (dx, dy) = (x + (w - dw) / 2.0, y + (h - dh) / 2.0);
@@ -284,10 +247,7 @@ impl Pdf {
         if !page.images.contains(&n) {
             page.images.push(n);
         }
-        let _ = writeln!(
-            page.ops,
-            "q {dw:.2} 0 0 {dh:.2} {dx:.2} {dy:.2} cm /Im{n} Do Q"
-        );
+        let _ = writeln!(page.ops, "q {dw:.2} 0 0 {dh:.2} {dx:.2} {dy:.2} cm /Im{n} Do Q");
     }
 
     /// The finished file.
@@ -305,10 +265,7 @@ impl Pdf {
         };
         let mut font_refs = Vec::new();
         for f in &self.fonts {
-            let file = add(
-                &mut objs,
-                stream(&format!("/Length1 {}", f.bytes.len()), f.bytes, true),
-            );
+            let file = add(&mut objs, stream(&format!("/Length1 {}", f.bytes.len()), f.bytes, true));
             let bb = f.face.global_bounding_box();
             let desc = add(
                 &mut objs,
@@ -321,8 +278,7 @@ impl Pdf {
             );
             let mut w = String::new();
             for g in f.used.keys() {
-                let adv = f.face.glyph_hor_advance(GlyphId(*g)).unwrap_or(0) as i64 * 1000
-                    / f.face.units_per_em() as i64;
+                let adv = f.face.glyph_hor_advance(GlyphId(*g)).unwrap_or(0) as i64 * 1000 / f.face.units_per_em() as i64;
                 let _ = write!(w, "{g} [{adv}] ");
             }
             let cid = add(
@@ -341,11 +297,7 @@ impl Pdf {
                 let _ = writeln!(cmap, "{} beginbfchar", chunk.len());
                 for (g, c) in chunk {
                     let mut u = [0u16; 2];
-                    let units: String = c
-                        .encode_utf16(&mut u)
-                        .iter()
-                        .map(|x| format!("{x:04X}"))
-                        .collect();
+                    let units: String = c.encode_utf16(&mut u).iter().map(|x| format!("{x:04X}")).collect();
                     let _ = writeln!(cmap, "<{g:04X}> <{units}>");
                 }
                 cmap.push_str("endbfchar\n");
@@ -377,11 +329,7 @@ impl Pdf {
         let mut page_refs = Vec::new();
         for p in &self.pages {
             let content = add(&mut objs, stream("", p.ops.as_bytes(), true));
-            let xo: String = p
-                .images
-                .iter()
-                .map(|n| format!("/Im{n} {} 0 R ", image_refs[*n]))
-                .collect();
+            let xo: String = p.images.iter().map(|n| format!("/Im{n} {} 0 R ", image_refs[*n])).collect();
             page_refs.push(add(
                 &mut objs,
                 format!(
@@ -394,18 +342,11 @@ impl Pdf {
         objs[0] = b"<< /Type /Catalog /Pages 2 0 R >>".to_vec();
         objs[1] = format!(
             "<< /Type /Pages /Kids [{}] /Count {} >>",
-            page_refs
-                .iter()
-                .map(|r| format!("{r} 0 R"))
-                .collect::<Vec<_>>()
-                .join(" "),
+            page_refs.iter().map(|r| format!("{r} 0 R")).collect::<Vec<_>>().join(" "),
             page_refs.len()
         )
         .into_bytes();
-        let info = add(
-            &mut objs,
-            format!("<< /Title {} /Producer (Vahikosha) >>", utf16_text(title)).into_bytes(),
-        );
+        let info = add(&mut objs, format!("<< /Title {} /Producer (Vahikosha) >>", utf16_text(title)).into_bytes());
 
         let mut out: Vec<u8> = b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n".to_vec();
         let mut offsets = Vec::with_capacity(objs.len());
@@ -420,11 +361,7 @@ impl Pdf {
         for off in offsets {
             let _ = writeln!(x, "{off:010} 00000 n ");
         }
-        let _ = write!(
-            x,
-            "trailer\n<< /Size {} /Root 1 0 R /Info {info} 0 R >>\nstartxref\n{xref}\n%%EOF\n",
-            objs.len() + 1
-        );
+        let _ = write!(x, "trailer\n<< /Size {} /Root 1 0 R /Info {info} 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1);
         out.extend_from_slice(x.as_bytes());
         out
     }
@@ -465,13 +402,7 @@ mod tests {
         assert!(p.fonts[1].glyph('₹').is_some());
         assert!(p.width("₹1,250.00", 12.0, false) > 40.0);
         assert!(p.width("Wide", 12.0, true) > p.width("Wide", 12.0, false));
-        let lines = p.wrap(
-            "Asian Paints Royale Luxury Emulsion Interior Shade 4 Litre",
-            11.0,
-            true,
-            120.0,
-            2,
-        );
+        let lines = p.wrap("Asian Paints Royale Luxury Emulsion Interior Shade 4 Litre", 11.0, true, 120.0, 2);
         assert_eq!(lines.len(), 2);
         assert!(lines[1].ends_with('…'));
     }
@@ -491,25 +422,9 @@ mod tests {
     fn a_file_with_text_and_a_photo_is_a_pdf() {
         let mut p = Pdf::new();
         p.new_page();
-        p.text(
-            40.0,
-            800.0,
-            18.0,
-            true,
-            hex("#14234B"),
-            "Catalogue ₹ 1,250.00",
-        );
-        p.rect(
-            40.0,
-            700.0,
-            100.0,
-            50.0,
-            Some(hex("#FFF5DF")),
-            Some((hex("#24458F"), 0.5)),
-        );
-        let mut j = vec![
-            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x02, 0x00, 0x02, 0x03,
-        ];
+        p.text(40.0, 800.0, 18.0, true, hex("#14234B"), "Catalogue ₹ 1,250.00");
+        p.rect(40.0, 700.0, 100.0, 50.0, Some(hex("#FFF5DF")), Some((hex("#24458F"), 0.5)));
+        let mut j = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x02, 0x00, 0x02, 0x03];
         j.extend_from_slice(&[0; 20]);
         let n = p.add_jpeg(j).unwrap();
         p.image(n, 40.0, 600.0, 80.0, 80.0);
@@ -517,8 +432,6 @@ mod tests {
         assert!(out.starts_with(b"%PDF-1.7"));
         assert!(out.ends_with(b"%%EOF\n"));
         let s = String::from_utf8_lossy(&out);
-        assert!(
-            s.contains("/Subtype /Type0") && s.contains("/DCTDecode") && s.contains("/Count 1")
-        );
+        assert!(s.contains("/Subtype /Type0") && s.contains("/DCTDecode") && s.contains("/Count 1"));
     }
 }
