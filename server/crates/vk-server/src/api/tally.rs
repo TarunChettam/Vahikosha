@@ -191,11 +191,14 @@ pub async fn sync_now(
                         sync_full_requested = MAX(sync_full_requested, ?4) WHERE workspace_id = ?1",
                     params![ws, now, ctx.auth.user_id, full],
                 )?;
-                let online: bool = tx.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM tally_connector WHERE workspace_id = ?1 AND status = 'active' AND last_seen_at > ?2)",
-                    params![ws, now - 90_000],
-                    |r| r.get(0),
-                )?;
+                let online: bool = match super::connector::connector_of(tx, &ws)? {
+                    Some(cid) => tx.query_row(
+                        "SELECT IFNULL(last_seen_at, 0) > ?2 FROM tally_connector WHERE id = ?1",
+                        params![cid, now - 90_000],
+                        |r| r.get(0),
+                    )?,
+                    None => false,
+                };
                 ctx.audit(tx, "tally.sync_requested", "tally_link", Some(&ws), json!({ "full": full }))?;
                 Ok(Json(json!({ "requested": true, "connector_online": online })))
             })

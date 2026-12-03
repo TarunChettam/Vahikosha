@@ -53,13 +53,17 @@ pub struct Link {
     pub last_error_code: Option<String>,
     pub sync_requested_at: Option<i64>,
     pub sync_full_requested: bool,
+    /// New financial year: the company this business moved from by itself, and when.
+    pub year_switched_from: Option<String>,
+    pub year_switched_at: Option<i64>,
 }
 
 pub fn load_link(c: &Connection, ws: &str) -> rusqlite::Result<Option<Link>> {
     c.query_row(
         "SELECT workspace_id, company_name, company_guid, product, books_from, enabled, interval_s,
                 stale_after_s, full_check_hour, master_alter_id, voucher_alter_id, last_attempt_at, last_success_at,
-                last_full_at, last_error, last_error_code, sync_requested_at, sync_full_requested
+                last_full_at, last_error, last_error_code, sync_requested_at, sync_full_requested,
+                year_switched_from, year_switched_at
          FROM tally_link WHERE workspace_id = ?1",
         [ws],
         |r| {
@@ -82,6 +86,8 @@ pub fn load_link(c: &Connection, ws: &str) -> rusqlite::Result<Option<Link>> {
                 last_error_code: r.get(15)?,
                 sync_requested_at: r.get(16)?,
                 sync_full_requested: r.get(17)?,
+                year_switched_from: r.get(18)?,
+                year_switched_at: r.get(19)?,
             })
         },
     )
@@ -505,6 +511,8 @@ mod tests {
             last_error_code: None,
             sync_requested_at: None,
             sync_full_requested: false,
+            year_switched_from: None,
+            year_switched_at: None,
         };
         let now = 10_000_000_000;
         assert_eq!(freshness(Some(&l), now).state, "never");

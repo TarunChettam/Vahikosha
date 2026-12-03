@@ -1,6 +1,7 @@
-//! Sync several Tally companies from one PC: the Owner ticks the companies open in Tally on the
-//! linked PC, and each ticked company syncs into its own business. A new business is made for a
-//! company that has none yet, and the PC links itself to it on its next check-in (no code to type).
+//! Sync several Tally companies from one PC link: the Owner ticks the companies open in Tally on
+//! the linked PC, and each ticked company syncs into its own business. A new business is made for
+//! a company that has none yet. The one PC link feeds them all, one company after another, so
+//! nothing new is linked and no code is typed.
 //!
 //! Nothing here writes to Tally.
 
@@ -12,10 +13,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vk_store::clock::now_ms;
-use vk_store::ids::new_id;
 
 use super::WorkspaceInput;
 use super::companies::companies;
+use super::connector::connector_of;
 use super::workspaces::insert_workspace;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -30,10 +31,11 @@ struct Pc {
 }
 
 fn this_pc(c: &Connection, ws: &str) -> ApiResult<Option<Pc>> {
+    let Some(cid) = connector_of(c, ws)? else { return Ok(None) };
     let row: Option<(String, String, String)> = c
         .query_row(
-            "SELECT id, pc_name, tally_state FROM tally_connector WHERE workspace_id = ?1 AND status = 'active'",
-            [ws],
+            "SELECT id, pc_name, tally_state FROM tally_connector WHERE id = ?1",
+            [&cid],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
@@ -55,23 +57,6 @@ fn same_company(link: &tally::Link, name: &str, guid: &str) -> bool {
     }
 }
 
-fn active_pc_name(c: &Connection, ws: &str) -> rusqlite::Result<Option<String>> {
-    c.query_row(
-        "SELECT pc_name FROM tally_connector WHERE workspace_id = ?1 AND status = 'active'",
-        [ws],
-        |r| r.get(0),
-    )
-    .optional()
-}
-
-fn join_waiting(c: &Connection, ws: &str, now: i64) -> rusqlite::Result<bool> {
-    c.query_row(
-        "SELECT EXISTS (SELECT 1 FROM tally_join WHERE workspace_id = ?1 AND done_at IS NULL AND created_at > ?2)",
-        params![ws, now - super::connector::JOIN_WAIT_MS],
-        |r| r.get(0),
-    )
-}
-
 /// The Tally companies open on this business's PC, each with the business it syncs into, and
 /// the businesses it could sync into.
 pub async fn list(State(state): State<AppState>, ctx: WsCtx) -> ApiResult<Json<Value>> {
@@ -79,7 +64,6 @@ pub async fn list(State(state): State<AppState>, ctx: WsCtx) -> ApiResult<Json<V
     state
         .db(move |s| {
             s.store.read(|c| {
-                let now = now_ms();
                 let pc = this_pc(c, &ctx.workspace_id)?;
                 let (_, list) = companies(c, &ctx)?;
                 let mut businesses = Vec::new();
@@ -90,15 +74,24 @@ pub async fn list(State(state): State<AppState>, ctx: WsCtx) -> ApiResult<Json<V
                     }
                     let ws = &co.ctx.workspace_id;
                     let link = load_link(c, ws)?;
-                    let pc_name = active_pc_name(c, ws)?;
+                    let fed_by = connector_of(c, ws)?;
+                    let same_pc = pc.as_ref().is_some_and(|p| fed_by.as_deref() == Some(p.id.as_str()));
+                    // Ticked for this PC, but its company is not open in Tally there now: skipped.
+                    let not_reached = same_pc
+                        && link.as_ref().is_some_and(|l| {
+                            l.company_name.is_some()
+                                && !pc.as_ref().is_some_and(|p| {
+                                    p.open.iter().any(|o| same_company(l, &o.name, &o.guid))
+                                })
+                        });
                     businesses.push(json!({
                         "id": ws,
                         "name": co.name,
                         "tally_company": link.as_ref().and_then(|l| l.company_name.clone()),
                         "has_data": link.as_ref().is_some_and(|l| l.last_success_at.is_some()),
-                        "pc_name": pc_name,
-                        "same_pc": pc.as_ref().is_some_and(|p| pc_name.as_deref() == Some(p.name.as_str())),
-                        "joining": join_waiting(c, ws, now)?,
+                        "same_pc": same_pc,
+                        "other_pc": fed_by.is_some() && !same_pc,
+                        "not_reached": not_reached,
                     }));
                     links.push((ws.clone(), co.name.clone(), link));
                 }
@@ -236,6 +229,13 @@ pub async fn sync_picked(
                             open.name, o.1
                         )));
                     }
+                    // A business fed by another Tally PC stays with it until unlinked there.
+                    if let Some(other) = connector_of(tx, &ws)?.filter(|c| *c != pc.id) {
+                        let name: String = tx.query_row("SELECT pc_name FROM tally_connector WHERE id = ?1", [&other], |r| r.get(0))?;
+                        return Err(ApiError::Conflict(format!(
+                            "\"{ws_name}\" syncs from another Tally PC ({name}); unlink it there first"
+                        )));
+                    }
                     // A business that already holds another company's data keeps it.
                     let old = load_link(tx, &ws)?;
                     let same = old.as_ref().is_some_and(|l| same_company(l, &open.name, &open.guid));
@@ -264,17 +264,8 @@ pub async fn sync_picked(
                             params![ws, open.guid, now],
                         )?;
                     }
-                    // The PC joins the business unless it is already linked to it.
-                    let joining = ws != ctx.workspace_id
-                        && active_pc_name(tx, &ws)?.as_deref() != Some(pc.name.as_str());
-                    if joining {
-                        tx.execute("DELETE FROM tally_join WHERE workspace_id = ?1 AND done_at IS NULL", [&ws])?;
-                        tx.execute(
-                            "INSERT INTO tally_join (id, source_connector_id, workspace_id, created_by, created_at)
-                             VALUES (?1, ?2, ?3, ?4, ?5)",
-                            params![new_id(), pc.id, ws, ctx.auth.user_id, now],
-                        )?;
-                    }
+                    // This PC link feeds the business from now on (one link, no new code).
+                    tx.execute("UPDATE tally_link SET connector_id = ?2 WHERE workspace_id = ?1", params![ws, pc.id])?;
                     vk_store::audit::append(
                         tx,
                         &vk_store::audit::AuditEntry {
@@ -284,7 +275,7 @@ pub async fn sync_picked(
                             action: "tally.company_ticked",
                             entity_type: "tally_link",
                             entity_id: Some(&ws),
-                            detail: json!({ "company": open.name, "pc": pc.name, "new_business": created, "joining": joining }),
+                            detail: json!({ "company": open.name, "pc": pc.name, "new_business": created }),
                         },
                     )?;
                     woken.push(ws.clone());
@@ -293,7 +284,6 @@ pub async fn sync_picked(
                         "business_id": ws,
                         "business_name": ws_name,
                         "created": created,
-                        "joining": joining,
                     }));
                 }
                 Ok::<_, ApiError>((Json(json!({ "results": results })), woken))

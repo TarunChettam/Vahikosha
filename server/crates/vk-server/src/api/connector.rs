@@ -16,7 +16,7 @@ use vk_store::audit::{self, AuditEntry};
 use vk_store::clock::now_ms;
 use vk_store::ids::new_id;
 use vk_tally::wire::{
-    Finish, Hello, JoinOffer, LinkReply, LinkRequest, Orders, Present, Rows, RunStarted, StartRun,
+    BusinessOrders, Finish, Hello, LinkReply, LinkRequest, Orders, Present, Rows, RunStarted, StartRun,
     TallyState,
 };
 
@@ -30,11 +30,38 @@ use crate::ws::WsCtx;
 /// Link codes last 15 minutes and work once.
 pub const LINK_CODE_MS: i64 = 15 * 60_000;
 
-/// A request from a linked, active connector.
+/// A request from a linked, active connector. One PC link can feed several businesses: a call
+/// names its business with the business header, and without it the call is for the link's own
+/// business (older connectors, and links merged into another keep their own business).
 #[derive(Debug, Clone)]
 pub struct ConnectorCtx {
     pub connector_id: String,
     pub workspace_id: String,
+}
+
+/// The businesses a PC link feeds: its own business, and every business whose Tally setting
+/// points to it. Deleted businesses are left out.
+pub fn served(c: &rusqlite::Connection, connector_id: &str) -> rusqlite::Result<Vec<(String, String)>> {
+    c.prepare(
+        "SELECT w.id, w.name FROM workspace w WHERE w.deleted_at IS NULL AND (
+            w.id = (SELECT workspace_id FROM tally_connector WHERE id = ?1)
+            OR w.id IN (SELECT workspace_id FROM tally_link WHERE connector_id = ?1))
+         ORDER BY w.id = (SELECT workspace_id FROM tally_connector WHERE id = ?1) DESC, w.name COLLATE NOCASE",
+    )?
+    .query_map([connector_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+    .collect()
+}
+
+/// The active PC link that feeds this business, if any.
+pub fn connector_of(c: &rusqlite::Connection, ws: &str) -> rusqlite::Result<Option<String>> {
+    c.query_row(
+        "SELECT t.id FROM tally_connector t WHERE t.status = 'active' AND (
+            t.id = (SELECT connector_id FROM tally_link WHERE workspace_id = ?1) OR t.workspace_id = ?1)
+         ORDER BY t.workspace_id = ?1 LIMIT 1",
+        [ws],
+        |r| r.get(0),
+    )
+    .optional()
 }
 
 impl FromRequestParts<AppState> for ConnectorCtx {
@@ -52,23 +79,47 @@ impl FromRequestParts<AppState> for ConnectorCtx {
             .ok_or(ApiError::Unauthorized)?;
         let (id, secret) = value.split_once('.').ok_or(ApiError::Unauthorized)?;
         let (id, hash) = (id.to_string(), sha256_hex(secret.as_bytes()));
-        let row: Option<(String, String)> = state
+        let business = parts
+            .headers
+            .get(vk_tally::wire::BUSINESS_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let row: Option<(String, String, bool)> = state
             .db(move |s| {
                 Ok(s.store.read(|c| {
-                    c.query_row(
-                        "SELECT id, workspace_id FROM tally_connector WHERE id = ?1 AND secret_sha256 = ?2 AND status = 'active'",
-                        params![id, hash],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()
+                    // An active link, or one merged into an active link (it acts for that one).
+                    let row: Option<(String, String)> = c
+                        .query_row(
+                            "SELECT COALESCE(m.id, t.id), t.workspace_id FROM tally_connector t
+                             LEFT JOIN tally_connector m ON m.id = t.merged_into AND m.status = 'active'
+                             WHERE t.id = ?1 AND t.secret_sha256 = ?2
+                               AND (t.status = 'active' OR m.id IS NOT NULL)",
+                            params![id, hash],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?;
+                    let Some((cid, own)) = row else { return Ok::<_, rusqlite::Error>(None) };
+                    match business {
+                        None => Ok(Some((cid, own, true))),
+                        Some(b) => {
+                            let ok = served(c, &cid)?.iter().any(|(w, _)| *w == b);
+                            Ok(Some((cid, b, ok)))
+                        }
+                    }
                 })?)
             })
             .await?;
-        let (connector_id, workspace_id) = row.ok_or(ApiError::Denied(
+        let (connector_id, workspace_id, ok) = row.ok_or(ApiError::Denied(
             "connector_unlinked",
             "this connector is not linked to a business any more; link it again with a new code"
                 .into(),
         ))?;
+        if !ok {
+            return Err(ApiError::Denied(
+                "business_not_served",
+                "this Tally PC no longer syncs that business; untick it or tick it again on the Tally page".into(),
+            ));
+        }
         Ok(ConnectorCtx {
             connector_id,
             workspace_id,
@@ -133,6 +184,12 @@ pub async fn link(
                     "UPDATE tally_link_code SET used_at = ?2, connector_id = ?3 WHERE code_sha256 = ?1",
                     params![hash, now, id],
                 )?;
+                // The new link feeds this business and everything the replaced link fed.
+                for o in &old {
+                    tx.execute("UPDATE tally_link SET connector_id = ?2 WHERE connector_id = ?1", params![o, id])?;
+                    tx.execute("UPDATE tally_connector SET merged_into = NULL WHERE merged_into = ?1", [o])?;
+                }
+                tx.execute("UPDATE tally_link SET connector_id = ?2 WHERE workspace_id = ?1", params![ws, id])?;
                 // A PC asked to join this business (ticked on the Tally page) has now joined.
                 tx.execute(
                     "UPDATE tally_join SET done_at = ?2, connector_id = ?3 WHERE workspace_id = ?1 AND done_at IS NULL",
@@ -206,46 +263,93 @@ fn update_offer(data_dir: &std::path::Path, version: &str) -> Option<vk_tally::w
     newer(&offer.version, version).then_some(offer)
 }
 
-/// A join waits a week for its PC; after that the Owner ticks the company again.
-pub const JOIN_WAIT_MS: i64 = 7 * 24 * 3600 * 1000;
-
-/// Businesses this connector's PC was asked to join, each with a fresh one-time code. Only the
-/// code's hash is kept, as for codes typed by hand; older unused codes for the business stop
-/// working, so a code lost on the way is simply replaced on the next hello.
-fn join_offers(
-    tx: &rusqlite::Connection,
-    connector_id: &str,
-    now: i64,
-) -> ApiResult<Vec<JoinOffer>> {
-    let rows: Vec<(String, String, String)> = tx
-        .prepare(
-            "SELECT j.workspace_id, w.name, j.created_by FROM tally_join j JOIN workspace w ON w.id = j.workspace_id
-             WHERE j.source_connector_id = ?1 AND j.done_at IS NULL AND j.created_at > ?2 AND w.deleted_at IS NULL
-             ORDER BY j.created_at LIMIT 50",
-        )?
-        .query_map(params![connector_id, now - JOIN_WAIT_MS], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    let mut out = Vec::new();
-    for (ws, name, by) in rows {
-        tx.execute(
-            "UPDATE tally_link_code SET expires_at = ?2 WHERE workspace_id = ?1 AND used_at IS NULL AND expires_at > ?2",
-            params![ws, now],
-        )?;
-        let code = new_pairing_code();
-        tx.execute(
-            "INSERT INTO tally_link_code (code_sha256, workspace_id, created_by, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![code_hash(&code), ws, by, now, now + LINK_CODE_MS],
-        )?;
-        out.push(JoinOffer {
-            workspace_id: ws,
-            workspace_name: name,
-            code,
-        });
-    }
-    Ok(out)
+/// Orders for every business this PC link feeds (its own first).
+async fn all_orders(state: &AppState, connector_id: String) -> ApiResult<Vec<BusinessOrders>> {
+    state
+        .db(move |s| {
+            s.store.read(|c| {
+                let now = now_ms();
+                let mut out = Vec::new();
+                for (ws, name) in served(c, &connector_id)? {
+                    let p = pushes_waiting(c, &ws)?;
+                    out.push(BusinessOrders { orders: tally::orders(c, &ws, now, p)?, workspace_id: ws, workspace_name: name });
+                }
+                Ok::<_, ApiError>(out)
+            })
+        })
+        .await
 }
 
-/// Report in (what Tally on the PC looks like now) and get orders.
+/// "Chittam Enterprises - 2025" -> ("Chittam Enterprises", 2025).
+fn name_and_year(name: &str) -> Option<(String, i32)> {
+    let (base, year) = name.trim().rsplit_once('-')?;
+    let year = year.trim();
+    if year.len() != 4 || !year.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let base = base.trim_end();
+    let y: i32 = year.parse().ok()?;
+    (!base.is_empty()).then(|| (base.to_string(), y))
+}
+
+/// New financial year: a business syncing "Name - 2025" moves by itself to the newest
+/// "Name - 2026" (or later) open in Tally on its PC, once that company has entries and no other
+/// business takes it (the same rule as the Chittam app). Tally gives the new company new ledgers,
+/// so the online copy is read again from the start; Tally itself keeps everything.
+fn switch_years(tx: &rusqlite::Transaction<'_>, connector_id: &str, open: &[vk_tally::wire::OpenCompany], now: i64) -> ApiResult<Vec<String>> {
+    let mut switched = Vec::new();
+    for (ws, _) in served(tx, connector_id)? {
+        let Some(l) = tally::load_link(tx, &ws)? else { continue };
+        let Some(current) = l.company_name.clone() else { continue };
+        let Some((base, year)) = name_and_year(&current) else { continue };
+        let newer = open
+            .iter()
+            .filter(|o| o.last_voucher_date.as_deref().is_some_and(|d| !d.is_empty()))
+            .filter_map(|o| name_and_year(&o.name).map(|(b, y)| (o, b, y)))
+            .filter(|(_, b, y)| b.eq_ignore_ascii_case(&base) && *y > year)
+            .max_by_key(|(_, _, y)| *y)
+            .map(|(o, _, _)| o.clone());
+        let Some(newer) = newer else { continue };
+        if tally::running_run(tx, &ws, now)?.is_some() {
+            continue;
+        }
+        let taken: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM tally_link l JOIN workspace w ON w.id = l.workspace_id
+              WHERE w.organisation_id = (SELECT organisation_id FROM workspace WHERE id = ?1) AND w.deleted_at IS NULL
+                AND l.workspace_id <> ?1 AND (l.company_guid = ?2 OR l.company_name = ?3))",
+            params![ws, newer.guid, newer.name],
+            |r| r.get(0),
+        )?;
+        if taken {
+            continue;
+        }
+        tally::mirror::clear(tx, &ws)?;
+        super::tally::rebuild_outstanding(tx, &ws)?;
+        tx.execute(
+            "UPDATE tally_link SET company_name = ?2, company_guid = ?3, master_alter_id = 0, voucher_alter_id = 0,
+                last_success_at = NULL, last_full_at = NULL, last_error = NULL, last_error_code = NULL,
+                year_switched_from = ?4, year_switched_at = ?5, updated_at = ?5, version = version + 1
+             WHERE workspace_id = ?1",
+            params![ws, newer.name, newer.guid, current, now],
+        )?;
+        audit::append(
+            tx,
+            &AuditEntry {
+                workspace_id: Some(&ws),
+                actor_user_id: None,
+                actor_device_id: None,
+                action: "tally.year_switched",
+                entity_type: "tally_link",
+                entity_id: Some(&ws),
+                detail: json!({ "from": current, "to": newer.name }),
+            },
+        )?;
+        switched.push(ws);
+    }
+    Ok(switched)
+}
+
+/// Report in (what Tally on the PC looks like now) and get orders for every business it feeds.
 pub async fn hello(
     State(state): State<AppState>,
     ctx: ConnectorCtx,
@@ -254,32 +358,54 @@ pub async fn hello(
     let id = ctx.connector_id.clone();
     let tstate = tally_state_json(&h.tally);
     let offer = update_offer(&state.0.data_dir, &h.version);
-    let join = state
+    let open = if h.tally.reachable { h.tally.companies.clone() } else { Vec::new() };
+    let switched = state
         .db(move |s| {
             s.store.write(|tx| {
+                let now = now_ms();
                 tx.execute(
                     "UPDATE tally_connector SET last_seen_at = ?2, version = ?3, os = ?4, pc_name = ?5, tally_state = ?6 WHERE id = ?1",
-                    params![id, now_ms(), clean(&h.version, 30), clean(&h.os, 60), clean(&h.pc_name, 60), tstate],
+                    params![id, now, clean(&h.version, 30), clean(&h.os, 60), clean(&h.pc_name, 60), tstate],
                 )?;
-                join_offers(tx, &id, now_ms())
+                switch_years(tx, &id, &open, now)
             })
         })
         .await?;
+    for ws in &switched {
+        tally::wake(&state.0, ws);
+    }
     let mut o = current_orders(&state, ctx.workspace_id).await?;
     o.update = offer;
-    o.join = join;
+    o.businesses = all_orders(&state, ctx.connector_id).await?;
     Ok(Json(o))
 }
 
-/// Wait (up to 25 seconds) for something to do, so "Sync now" in the web app starts at once.
+/// Wait (up to 25 seconds) for something to do in any business this PC link feeds, so "Sync now"
+/// or "Push to Tally" in the web app starts at once.
 pub async fn wait(State(state): State<AppState>, ctx: ConnectorCtx) -> ApiResult<Json<Orders>> {
-    let notify = tally::waiter(&state.0, &ctx.workspace_id);
-    let woken = notify.notified();
-    let o = current_orders(&state, ctx.workspace_id.clone()).await?;
-    if o.sync_due || o.pushes_waiting {
-        return Ok(Json(o));
+    let cid = ctx.connector_id.clone();
+    let list = state.db(move |s| Ok(s.store.read(|c| served(c, &cid))?)).await?;
+    // Listen to every business before looking, so a press in between is not missed.
+    let notifies: Vec<_> = list.iter().map(|(ws, _)| tally::waiter(&state.0, ws)).collect();
+    let mut futs: Vec<_> = notifies.iter().map(|n| Box::pin(n.notified())).collect();
+    for f in futs.iter_mut() {
+        f.as_mut().enable();
     }
-    let _ = tokio::time::timeout(tally::WAIT, woken).await;
+    let woken = std::future::poll_fn(|cx| {
+        for f in futs.iter_mut() {
+            if f.as_mut().poll(cx).is_ready() {
+                return std::task::Poll::Ready(());
+            }
+        }
+        std::task::Poll::Pending
+    });
+    let busy = all_orders(&state, ctx.connector_id.clone())
+        .await?
+        .iter()
+        .any(|b| b.orders.sync_due || b.orders.pushes_waiting);
+    if !busy {
+        let _ = tokio::time::timeout(tally::WAIT, woken).await;
+    }
     let id = ctx.connector_id.clone();
     let _ = state
         .db(move |s| {
@@ -387,12 +513,16 @@ pub async fn finish_run(
 // ---------- the web app's side ----------
 
 pub(crate) fn connector_json(c: &rusqlite::Connection, ws: &str) -> ApiResult<Value> {
+    let Some(cid) = connector_of(c, ws)? else {
+        return Ok(json!({ "connector": null }));
+    };
+    let businesses: Vec<String> = served(c, &cid)?.into_iter().map(|(_, n)| n).collect();
     let row = c
         .query_row(
-            "SELECT t.id, t.pc_name, t.os, t.version, t.linked_at, t.last_seen_at, t.tally_state, u.display_name
+            "SELECT t.id, t.pc_name, t.os, t.version, t.linked_at, t.last_seen_at, t.tally_state, u.display_name, t.workspace_id = ?2
              FROM tally_connector t LEFT JOIN app_user u ON u.id = t.linked_by
-             WHERE t.workspace_id = ?1 AND t.status = 'active'",
-            [ws],
+             WHERE t.id = ?1",
+            params![cid, ws],
             |r| {
                 let ts: String = r.get(6)?;
                 let last_seen: Option<i64> = r.get(5)?;
@@ -407,6 +537,9 @@ pub(crate) fn connector_json(c: &rusqlite::Connection, ws: &str) -> ApiResult<Va
                     // The connector checks in at least every 30 seconds while it runs.
                     "online": last_seen.is_some_and(|t| now_ms() - t < 90_000),
                     "tally": serde_json::from_str::<Value>(&ts).unwrap_or(Value::Null),
+                    // The PC was linked from this business (unlinking it stops every business).
+                    "home": r.get::<_, bool>(8)?,
+                    "businesses": businesses,
                 }))
             },
         )
@@ -461,14 +594,15 @@ pub async fn unlink_connector(State(state): State<AppState>, ctx: WsCtx) -> ApiR
         .db(move |s| {
             s.store.write(|tx| {
                 let now = now_ms();
-                let id: Option<String> = tx
-                    .query_row(
-                        "SELECT id FROM tally_connector WHERE workspace_id = ?1 AND status = 'active'",
-                        [&ctx.workspace_id],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                let id = id.ok_or(ApiError::NotFound)?;
+                let id = connector_of(tx, &ctx.workspace_id)?.ok_or(ApiError::NotFound)?;
+                let home: bool = tx.query_row("SELECT workspace_id = ?2 FROM tally_connector WHERE id = ?1", params![id, ctx.workspace_id], |r| r.get(0))?;
+                if !home {
+                    // The PC was linked from another business: only this business stops syncing.
+                    tx.execute("UPDATE tally_link SET connector_id = NULL WHERE workspace_id = ?1", [&ctx.workspace_id])?;
+                    ctx.audit(tx, "tally.business_unticked", "tally_connector", Some(&id), json!({}))?;
+                    return Ok(Json(json!({ "ok": true, "stopped": "business" })));
+                }
+                tx.execute("UPDATE tally_link SET connector_id = NULL WHERE connector_id = ?1", [&id])?;
                 tx.execute(
                     "UPDATE tally_connector SET status = 'unlinked', unlinked_at = ?2, unlinked_by = ?3 WHERE id = ?1",
                     params![id, now, ctx.auth.user_id],

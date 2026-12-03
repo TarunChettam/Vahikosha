@@ -87,7 +87,21 @@ pub struct Orders {
     /// Each carries a fresh one-time code for the normal link call on the same server.
     #[serde(default)]
     pub join: Vec<JoinOffer>,
+    /// Every business this PC link feeds, each with its own orders (hello only). The connector
+    /// goes through them one after another, naming the business on each call.
+    #[serde(default)]
+    pub businesses: Vec<BusinessOrders>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BusinessOrders {
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub orders: Orders,
+}
+
+/// The header that names the business a connector call is for (when one PC link feeds several).
+pub const BUSINESS_HEADER: &str = "x-vahikosha-business";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JoinOffer {
