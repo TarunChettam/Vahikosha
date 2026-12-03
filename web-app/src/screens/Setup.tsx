@@ -21,6 +21,7 @@ export function Setup({ status, needsCode, onDone, onBack }: { status: Status; n
   // More companies run by the same Owner, each with its own GSTIN and PAN (for example a second
   // GST company and a Cash book).
   const [more, setMore] = useState<Company[]>([]);
+  const [view, setView] = useState<"together" | "separate">("together");
   const [moreErrors, setMoreErrors] = useState<Record<string, string | null>[]>([]);
   const setCo = (i: number, c: Partial<Company>) => setMore(more.map((m, j) => (j === i ? { ...m, ...c } : m)));
 
@@ -80,6 +81,7 @@ export function Setup({ status, needsCode, onDone, onBack }: { status: Status; n
       };
       const out = await bridge.runSetup({
         more_workspaces: more.map(company),
+        companies_view: more.length ? view : undefined,
         organisation_name: biz.group.trim() || biz.name.trim(),
         server_name: null,
         workspace: {
@@ -252,6 +254,14 @@ export function Setup({ status, needsCode, onDone, onBack }: { status: Status; n
               </Button>
               <p className="field-hint">Run more than one company, with a different GSTIN and PAN, or a Cash book? Add each one here.</p>
             </div>
+            {more.length ? (
+              <fieldset className="field">
+                <legend className="field-label">How to show your companies</legend>
+                <label className="check"><input type="radio" name="setup-view" checked={view === "together"} onChange={() => setView("together")} /> All companies together: parties, to receive and to pay, and the Dashboard in one window</label>
+                <label className="check"><input type="radio" name="setup-view" checked={view === "separate"} onChange={() => setView("separate")} /> Each company separately</label>
+                <p className="field-hint">You can change this later in Profile &amp; Business.</p>
+              </fieldset>
+            ) : null}
             <div className="panel-actions">
               <Button variant="ghost" icon="back" onClick={onBack}>Back</Button>
               <Button type="submit" variant="primary">Next</Button>

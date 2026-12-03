@@ -16,6 +16,8 @@ type Info = {
   party: string; phone: string | null; whatsapp: string | null;
   companies: { id: string; name: string; receivable_paise: number; payable_paise: number }[];
   last: { mode: Mode; content: Content; format: Format } | null;
+  /** The Owner's setting: "together" puts "All companies in one" first. */
+  view?: "together" | "separate";
 };
 type Message = { company: { id: string; name: string } | null; text: string; pdf: string };
 
@@ -39,6 +41,8 @@ export function ShareBalanceDialog({ partyId, open, onClose }: { partyId: string
       .api<Info>("GET", s.ws(`/companies/parties/${partyId}/share`))
       .then((i) => {
         setInfo(i);
+        // The first choice follows the Owner's setting; the last choice for this party wins.
+        setMode(i.view === "separate" ? "each" : "one");
         if (i.last) (setMode(i.last.mode), setContent(i.last.content), setFormat(i.last.format));
       })
       .catch((e) => setErr((e as Error).message));
@@ -94,7 +98,11 @@ export function ShareBalanceDialog({ partyId, open, onClose }: { partyId: string
             <div className="share-choice">
               <span className="field-label">How to send</span>
               <Segmented label="How to send" value={mode} onChange={setMode}
-                options={[{ id: "one", label: "One message, all companies" }, { id: "each", label: "One message per company" }]} />
+                options={(() => {
+                  const one = { id: "one" as Mode, label: format === "pdf" ? "All companies in one PDF, with a summary" : "One message, all companies, with totals" };
+                  const each = { id: "each" as Mode, label: format === "pdf" ? "One PDF per company" : "One message per company" };
+                  return info.view === "separate" ? [each, one] : [one, each];
+                })()} />
               <ul className="share-cos">
                 {info.companies.map((c) => (
                   <li key={c.id}>

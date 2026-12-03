@@ -38,6 +38,9 @@ pub struct SetupRequest {
     /// "I have 2 different GST No and PAN, and along with Cash"). Made together with the first.
     #[serde(default)]
     pub more_workspaces: Vec<WorkspaceInput>,
+    /// With more than one company: "together" (all in one window, the default) or "separate".
+    #[serde(default)]
+    pub companies_view: Option<String>,
     pub owner: OwnerInput,
     pub device: DeviceInfo,
     /// Signature over "vahikosha-pair-v1:SETUP:<public_key>" proving the device holds its private key.
@@ -139,6 +142,9 @@ pub async fn setup(
     if req.more_workspaces.len() > 49 {
         return Err(ApiError::BadRequest("up to 50 companies can be added at setup".into()));
     }
+    if !matches!(req.companies_view.as_deref(), None | Some("together") | Some("separate")) {
+        return Err(ApiError::BadRequest("show companies together or separately".into()));
+    }
     req.device.validate()?;
     let login_id = validate_login_id(&req.owner.login_id)?;
     if req.owner.display_name.trim().is_empty() {
@@ -174,8 +180,8 @@ pub async fn setup(
                 )?;
                 let org_id = new_id();
                 tx.execute(
-                    "INSERT INTO organisation (id, name, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)",
-                    params![org_id, req.organisation_name.trim(), now],
+                    "INSERT INTO organisation (id, name, companies_view, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)",
+                    params![org_id, req.organisation_name.trim(), req.companies_view.as_deref().unwrap_or("together"), now],
                 )?;
                 let ws_id = new_id();
                 let w = &req.workspace;

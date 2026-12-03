@@ -327,7 +327,8 @@ pub async fn list(State(state): State<AppState>, ctx: WsCtx) -> ApiResult<Json<V
     state
         .db(move |s| {
             s.store.read(|c| {
-                let (_, all) = companies(c, &ctx)?;
+                let (org, all) = companies(c, &ctx)?;
+                let view: String = c.query_row("SELECT companies_view FROM organisation WHERE id = ?1", [&org], |r| r.get(0))?;
                 let now = now_ms();
                 let mut rows = Vec::new();
                 for co in &all {
@@ -349,7 +350,7 @@ pub async fn list(State(state): State<AppState>, ctx: WsCtx) -> ApiResult<Json<V
                         },
                     }));
                 }
-                Ok::<_, ApiError>(Json(json!({ "companies": rows, "can_choose": all.iter().any(|c| c.ctx.role_code == "owner") })))
+                Ok::<_, ApiError>(Json(json!({ "companies": rows, "can_choose": all.iter().any(|c| c.ctx.role_code == "owner"), "view": view })))
             })
         })
         .await
@@ -382,6 +383,38 @@ pub async fn choose(State(state): State<AppState>, ctx: WsCtx, Json(b): Json<Cho
                     }
                 }
                 Ok(super::ok())
+            })
+        })
+        .await
+}
+
+#[derive(Deserialize)]
+pub struct ViewChoice {
+    view: String,
+}
+
+/// The Owner's per-client setting (Business profile): "together" shows parties, ledgers,
+/// outstanding and the Dashboard for all chosen companies in one window; "separate" keeps each
+/// company on its own. Permissions do not change either way.
+pub async fn set_view(State(state): State<AppState>, ctx: WsCtx, Json(b): Json<ViewChoice>) -> ApiResult<Json<Value>> {
+    if ctx.role_code != "owner" {
+        return Err(ApiError::Denied("owner_only", "only the Owner can change how companies are shown".into()));
+    }
+    if !matches!(b.view.as_str(), "together" | "separate") {
+        return Err(ApiError::BadRequest("choose together or separately".into()));
+    }
+    state
+        .db(move |s| {
+            s.store.write(|tx| {
+                let org: String = tx.query_row("SELECT organisation_id FROM workspace WHERE id = ?1", [&ctx.workspace_id], |r| r.get(0))?;
+                let n = tx.execute(
+                    "UPDATE organisation SET companies_view = ?2, updated_at = ?3, version = version + 1 WHERE id = ?1 AND companies_view <> ?2",
+                    params![org, b.view, now_ms()],
+                )?;
+                if n > 0 {
+                    ctx.audit(tx, "companies.view", "organisation", Some(&org), json!({ "view": b.view }))?;
+                }
+                Ok(Json(json!({ "view": b.view })))
             })
         })
         .await
@@ -499,6 +532,8 @@ pub struct BalanceQ {
     /// receivable (default) | payable
     side: Option<String>,
     q: Option<String>,
+    /// One company only (the company filter).
+    company: Option<String>,
     #[serde(default)]
     overdue: bool,
     limit: Option<i64>,
@@ -528,7 +563,7 @@ pub async fn balances(State(state): State<AppState>, ctx: WsCtx, Query(q): Query
                 #[allow(clippy::type_complexity)]
                 let mut rows: HashMap<String, (String, BTreeMap<usize, (Value, Part)>)> = HashMap::new();
                 let mut sums = HashMap::<usize, (i64, i64)>::new();
-                for (ci, co) in all.iter().enumerate().filter(|(_, c)| c.included) {
+                for (ci, co) in all.iter().enumerate().filter(|(_, c)| c.included && q.company.as_deref().is_none_or(|w| w == c.id())) {
                     let Some(scope) = co.party_scope("receivables") else { continue };
                     for b in books::open_bills(c, co.id(), &scope, Some(receivable), None, &today)? {
                         let (key, name, party) = match &b.party {
@@ -594,7 +629,7 @@ pub async fn balances(State(state): State<AppState>, ctx: WsCtx, Query(q): Query
                 let by_company: Vec<Value> = all
                     .iter()
                     .enumerate()
-                    .filter(|(_, c)| c.included && c.ctx.perms.allows("receivables", "view"))
+                    .filter(|(_, c)| c.included && c.ctx.perms.allows("receivables", "view") && q.company.as_deref().is_none_or(|w| w == c.id()))
                     .map(|(ci, co)| {
                         let (p, o) = sums.get(&ci).copied().unwrap_or_default();
                         json!({ "company": co.tag(), "pending_paise": p, "overdue_paise": o })
@@ -608,6 +643,156 @@ pub async fn balances(State(state): State<AppState>, ctx: WsCtx, Query(q): Query
                     "by_company": by_company,
                     "total_paise": sums.values().map(|s| s.0).sum::<i64>(),
                     "overdue_paise": sums.values().map(|s| s.1).sum::<i64>(),
+                })))
+            })
+        })
+        .await
+}
+
+// ---------- every party across the companies (the "together" Parties page) ----------
+
+#[derive(Deserialize, Default)]
+pub struct PartiesQ {
+    q: Option<String>,
+    /// One company only (the company filter); all chosen companies when left out.
+    company: Option<String>,
+    /// "receivable" or "payable": only parties with something pending on that side.
+    due: Option<String>,
+    /// "name" (default) or "receivable" (largest first).
+    sort: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+#[derive(Default)]
+struct Money {
+    receivable: i64,
+    payable: i64,
+    overdue: i64,
+    oldest_days: i64,
+    oldest_overdue: i64,
+}
+
+/// Every party of the chosen companies in one list: a party in several companies is one row, with
+/// each company's amounts (owed to us and owed by us kept apart), the totals, the oldest bill and
+/// what is overdue. Each company is read with the person's own permissions there.
+pub async fn parties(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<PartiesQ>) -> ApiResult<Json<Value>> {
+    state
+        .db(move |s| {
+            s.store.read(|c| {
+                let (org, all) = companies(c, &ctx)?;
+                let today = books::india_today(now_ms());
+                let links = party_links(c, &org, &all)?;
+                let term = norm_name(q.q.as_deref().unwrap_or(""));
+                #[allow(clippy::type_complexity)]
+                let mut rows: HashMap<String, (String, BTreeMap<usize, (Value, Option<Money>)>)> = HashMap::new();
+                for (ci, co) in all.iter().enumerate().filter(|(_, c)| c.included) {
+                    if q.company.as_deref().is_some_and(|w| w != co.id()) {
+                        continue;
+                    }
+                    let Some(scope) = co.party_scope("parties") else { continue };
+                    let money_scope = co.party_scope("receivables");
+                    let mut money: HashMap<String, Money> = HashMap::new();
+                    if let Some(ms) = &money_scope {
+                        for b in books::open_bills(c, co.id(), ms, None, None, &today)? {
+                            let Some(p) = &b.party else { continue };
+                            let m = money.entry(p.id.clone()).or_default();
+                            if b.receivable {
+                                m.receivable += b.pending;
+                            } else {
+                                m.payable += b.pending;
+                            }
+                            if b.overdue_days > 0 {
+                                if b.receivable {
+                                    m.overdue += b.pending;
+                                }
+                                m.oldest_overdue = m.oldest_overdue.max(b.overdue_days);
+                            }
+                            m.oldest_days = m.oldest_days.max(b.days_old.unwrap_or(0));
+                        }
+                    }
+                    let mut st = c.prepare(&format!(
+                        "SELECT p.id, p.name, COALESCE(p.code, l.alias), COALESCE(NULLIF(l.gstin, ''), p.gstin), COALESCE(l.mobile, l.phone, p.phone), p.city,
+                                p.tally_ledger_guid IS NOT NULL AND l.guid IS NOT NULL
+                         FROM party p LEFT JOIN tally_ledger l ON l.workspace_id = p.workspace_id AND l.guid = p.tally_ledger_guid
+                         WHERE p.workspace_id = ?1 AND p.archived_at IS NULL AND {}",
+                        scope.sql()
+                    ))?;
+                    let found = st.query_map([co.id()], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                            r.get::<_, Option<String>>(4)?,
+                            r.get::<_, Option<String>>(5)?,
+                            r.get::<_, bool>(6)?,
+                        ))
+                    })?;
+                    for f in found {
+                        let (id, name, code, gstin, phone, city, in_tally) = f?;
+                        let key = links.find(&id).map(|i| links.recs[links.group[i]].id.clone()).unwrap_or_else(|| id.clone());
+                        let m = if money_scope.is_some() { Some(money.remove(&id).unwrap_or_default()) } else { None };
+                        let party = json!({ "id": id, "name": name, "code": code, "gstin": gstin, "phone": phone, "city": city, "in_tally": in_tally });
+                        rows.entry(key).or_insert_with(|| (name, BTreeMap::new())).1.insert(ci, (party, m));
+                    }
+                }
+                let mut out: Vec<(String, i64, Value)> = rows
+                    .into_values()
+                    .filter_map(|(name, parts)| {
+                        if !term.is_empty()
+                            && !parts.values().any(|(p, _)| {
+                                ["name", "code", "gstin", "phone", "city"].iter().any(|k| norm_name(p[*k].as_str().unwrap_or("")).contains(&term))
+                            })
+                        {
+                            return None;
+                        }
+                        let sum = |f: fn(&Money) -> i64| parts.values().filter_map(|(_, m)| m.as_ref().map(f)).sum::<i64>();
+                        let max = |f: fn(&Money) -> i64| parts.values().filter_map(|(_, m)| m.as_ref().map(f)).max().unwrap_or(0);
+                        let (rec, pay) = (sum(|m| m.receivable), sum(|m| m.payable));
+                        match q.due.as_deref() {
+                            Some("receivable") if rec == 0 => return None,
+                            Some("payable") if pay == 0 => return None,
+                            _ => {}
+                        }
+                        let sees = parts.values().any(|(_, m)| m.is_some());
+                        Some((
+                            name.to_lowercase(),
+                            rec,
+                            json!({
+                                "name": name,
+                                "receivable_paise": sees.then_some(rec),
+                                "payable_paise": sees.then_some(pay),
+                                "overdue_paise": sees.then(|| sum(|m| m.overdue)),
+                                "oldest_days": sees.then(|| max(|m| m.oldest_days)),
+                                "oldest_overdue_days": sees.then(|| max(|m| m.oldest_overdue)),
+                                "companies": parts.iter().map(|(ci, (party, m))| json!({
+                                    "company": all[*ci].tag(),
+                                    "party": party,
+                                    "receivable_paise": m.as_ref().map(|m| m.receivable),
+                                    "payable_paise": m.as_ref().map(|m| m.payable),
+                                    "overdue_paise": m.as_ref().map(|m| m.overdue),
+                                })).collect::<Vec<_>>(),
+                            }),
+                        ))
+                    })
+                    .collect();
+                if q.sort.as_deref() == Some("receivable") {
+                    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                } else {
+                    out.sort_by(|a, b| a.0.cmp(&b.0));
+                }
+                let total = out.len();
+                let (limit, offset) = (q.limit.unwrap_or(50).clamp(1, 500) as usize, q.offset.unwrap_or(0).max(0) as usize);
+                let shown: Vec<Value> = all
+                    .iter()
+                    .filter(|c| c.included && c.party_scope("parties").is_some() && q.company.as_deref().is_none_or(|w| w == c.id()))
+                    .map(Company::tag)
+                    .collect();
+                Ok::<_, ApiError>(Json(json!({
+                    "parties": out.into_iter().skip(offset).take(limit).map(|x| x.2).collect::<Vec<_>>(),
+                    "total": total,
+                    "companies": shown,
                 })))
             })
         })

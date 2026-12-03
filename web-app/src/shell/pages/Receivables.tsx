@@ -6,6 +6,7 @@ import { useSession } from "../session";
 import { useLoad } from "../useLoad";
 import { FreshnessBadge, type Freshness } from "./Tally";
 import { CashTab, EntriesTab } from "./money/Entries";
+import { BalancesTab, CombinedParty, TogetherSwitch } from "./AllCompanies";
 import { Ageing, AgeingBars, BillRow, Bucket, CloseFollowUpDialog, FollowUp, FollowUpRow, inr, Lists, PartyLink, PartyRef } from "./money/shared";
 
 // Payments and receivables: who owes what (and what we owe), by party or by bill, with ageing,
@@ -32,12 +33,27 @@ export function Receivables() {
     <div className="page">
       <PageHeader title="Payments & Receivables" subtitle="Pending bills from your Tally copy, with their age and the follow-ups to collect them." />
       <Tabs tabs={tabs} value={tab} onChange={setTab} label="Receivables" />
-      {tab === "follow" ? <FollowUps /> : tab === "entries" ? <EntriesTab /> : tab === "cash" ? <CashTab /> : <Outstanding key={tab} side={tab} />}
+      {tab === "follow" ? <FollowUps /> : tab === "entries" ? <EntriesTab /> : tab === "cash" ? <CashTab /> : s.together ? <TogetherOutstanding key={tab} side={tab} /> : <Outstanding key={tab} side={tab} />}
     </div>
   );
 }
 
 const LIMIT = 50;
+
+/** All companies together (the Owner's setting): to receive or to pay across the chosen companies
+ *  in one window, each party once with each company's amount; or only this business. */
+function TogetherOutstanding({ side }: { side: "receivable" | "payable" }) {
+  const s = useSession();
+  const [view, setView] = useState<"all" | "one">("all");
+  const [open, setOpen] = useState<string | null>(null);
+  if (open) return <CombinedParty id={open} backLabel={side === "receivable" ? "To receive" : "To pay"} onBack={() => setOpen(null)} />;
+  return (
+    <div className="form">
+      <div className="toolbar"><TogetherSwitch value={view} onChange={setView} /></div>
+      {view === "all" ? <BalancesTab side={side} companies={s.groupCompanies} onOpen={setOpen} /> : <Outstanding side={side} />}
+    </div>
+  );
+}
 
 function Outstanding({ side }: { side: "receivable" | "payable" }) {
   const s = useSession();

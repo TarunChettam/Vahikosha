@@ -1,7 +1,7 @@
 import { ShareBalanceDialog } from "./money/ShareBalance";
 import { useEffect, useState, type ReactNode } from "react";
 import { bridge } from "../../bridge";
-import { Badge, Banner, Button, Card, Dialog, EmptyState, Icon, Loading, PageHeader, Tabs } from "../../ui/kit";
+import { Badge, Banner, Button, Card, Dialog, EmptyState, Icon, Loading, PageHeader, Select, Tabs } from "../../ui/kit";
 import type { IconName } from "../../ui/icons";
 import { Pager, SearchBox, Segmented, useDebounced } from "../../ui/list";
 import { dmy, qty, rupees } from "../../ui/money";
@@ -95,7 +95,7 @@ export function AllCompanies() {
       <Tabs tabs={tabs} value={tab} onChange={(t) => setTab(t)} label="All companies" />
       <div key={`${tab}|${n}`}>
         {tab === "overview" ? <OverviewTab onTab={setTab} /> : tab === "receivable" || tab === "payable" ? (
-          <BalancesTab side={tab} companies={cos.filter((c) => c.included && c.sees.balances)} onOpen={(id) => setOpen({ kind: "party", id })} />
+          <BalancesTab side={tab} companies={cos.filter((c) => c.included && c.sees.balances).map(({ id, name }) => ({ id, name }))} onOpen={(id) => setOpen({ kind: "party", id })} />
         ) : tab === "stock" ? (
           <StockTab onOpen={(id) => setOpen({ kind: "product", id })} />
         ) : (
@@ -120,7 +120,7 @@ function Tile({ icon, label, value, note, onClick }: { icon: IconName; label: st
   return <Card className={onClick ? "card-link" : undefined}>{onClick ? <button type="button" className="tile-btn" onClick={onClick}>{body}</button> : body}</Card>;
 }
 
-function OverviewTab({ onTab }: { onTab: (t: Tab) => void }) {
+export function OverviewTab({ onTab }: { onTab: (t: Tab) => void }) {
   const s = useSession();
   const o = useLoad<Overview>(s.ws("/companies/overview"));
   if (o.error) return <Banner tone="danger">{o.error}</Banner>;
@@ -207,17 +207,20 @@ function OverviewTab({ onTab }: { onTab: (t: Tab) => void }) {
 
 const LIMIT = 50;
 
-function BalancesTab({ side, companies, onOpen }: { side: "receivable" | "payable"; companies: CompanyRow[]; onOpen: (partyId: string) => void }) {
+export function BalancesTab({ side, companies: all, onOpen }: { side: "receivable" | "payable"; companies: Co[]; onOpen: (partyId: string) => void }) {
   const s = useSession();
   const [q, setQ] = useState("");
   const [overdue, setOverdue] = useState(false);
+  const [company, setCompany] = useState("");
   const [offset, setOffset] = useState(0);
   const dq = useDebounced(q);
-  useEffect(() => setOffset(0), [dq, overdue]);
+  useEffect(() => setOffset(0), [dq, overdue, company]);
   const qs = new URLSearchParams({ side, q: dq, limit: String(LIMIT), offset: String(offset) });
   if (overdue) qs.set("overdue", "true");
+  if (company) qs.set("company", company);
   const r = useLoad<Balances>(s.ws(`/companies/balances?${qs}`));
   const word = side === "receivable" ? "to receive" : "to pay";
+  const companies = company ? all.filter((c) => c.id === company) : all;
   const many = companies.length > 1;
   return (
     <div className="form">
@@ -232,6 +235,7 @@ function BalancesTab({ side, companies, onOpen }: { side: "receivable" | "payabl
       <div className="toolbar">
         <SearchBox value={q} onChange={setQ} placeholder="Search party" />
         <div className="filters">
+          {all.length > 1 ? <CompanyFilter companies={all} value={company} onChange={setCompany} /> : null}
           <label className="check"><input type="checkbox" checked={overdue} onChange={(e) => setOverdue(e.target.checked)} /> Overdue only</label>
         </div>
       </div>
@@ -247,6 +251,7 @@ function BalancesTab({ side, companies, onOpen }: { side: "receivable" | "payabl
                   {many ? companies.map((c) => <th key={c.id} className="num-col hide-sm">{c.name}</th>) : null}
                   <th className="num-col">{many ? "Total" : "Pending"}</th>
                   <th className="num-col hide-sm">Overdue</th>
+                  <th className="hide-sm">Oldest overdue</th>
                 </tr>
               </thead>
               <tbody>
@@ -268,6 +273,7 @@ function BalancesTab({ side, companies, onOpen }: { side: "receivable" | "payabl
                       }) : null}
                       <td className="num num-col">{rupees(p.pending_paise)}</td>
                       <td className="num num-col hide-sm">{p.overdue_paise ? rupees(p.overdue_paise) : "—"}</td>
+                      <td className="hide-sm">{p.oldest_overdue_days ? `${p.oldest_overdue_days} days` : "—"}</td>
                     </tr>
                   );
                 })}
@@ -281,19 +287,135 @@ function BalancesTab({ side, companies, onOpen }: { side: "receivable" | "payabl
   );
 }
 
+/** On a "together" screen: all chosen companies in one window (the default), or only the
+ *  business you are in, with its own filters. */
+export function TogetherSwitch({ value, onChange }: { value: "all" | "one"; onChange: (v: "all" | "one") => void }) {
+  const s = useSession();
+  return (
+    <Segmented label="Show" value={value} onChange={onChange}
+      options={[{ id: "all", label: `All companies (${s.groupCompanies.length})` }, { id: "one", label: `Only ${s.workspace.name}` }]} />
+  );
+}
+
+/** The company filter of the "together" screens: all chosen companies, or one of them. */
+export function CompanyFilter({ companies, value, onChange }: { companies: Co[]; value: string; onChange: (id: string) => void }) {
+  return (
+    <>
+      <label className="sr-only" htmlFor="co-filter">Company</label>
+      <Select id="co-filter" value={value} onChange={(e) => onChange(e.target.value)}>
+        <option value="">All companies</option>
+        {companies.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+      </Select>
+    </>
+  );
+}
+
+type TogetherShare = { company: Co; party: { id: string; name: string; code: string | null; gstin: string | null; phone: string | null; city: string | null; in_tally: boolean }; receivable_paise: number | null; payable_paise: number | null; overdue_paise: number | null };
+type TogetherRow = { name: string; receivable_paise: number | null; payable_paise: number | null; overdue_paise: number | null; oldest_days: number | null; oldest_overdue_days: number | null; companies: TogetherShare[] };
+
+/** Every party of the chosen companies in one list ("All companies together"): each party once,
+ *  with each company's amount, the totals, the oldest bill and what is overdue. */
+export function TogetherParties({ onOpen }: { onOpen: (partyId: string) => void }) {
+  const s = useSession();
+  const [q, setQ] = useState("");
+  const [company, setCompany] = useState("");
+  const [due, setDue] = useState("");
+  const [offset, setOffset] = useState(0);
+  const dq = useDebounced(q);
+  useEffect(() => setOffset(0), [dq, company, due]);
+  const qs = new URLSearchParams({ q: dq, limit: String(LIMIT), offset: String(offset) });
+  if (company) qs.set("company", company);
+  if (due) (qs.set("due", due), qs.set("sort", "receivable"));
+  const r = useLoad<{ parties: TogetherRow[]; total: number; companies: Co[] }>(s.ws(`/companies/parties?${qs}`));
+  const cos = r.data?.companies ?? [];
+  const many = cos.length > 1;
+  const money = !!r.data?.parties.some((p) => p.receivable_paise != null);
+  return (
+    <div className="form">
+      <div className="toolbar">
+        <SearchBox value={q} onChange={setQ} placeholder="Search name, code, GSTIN, phone or city" />
+        <div className="filters">
+          <CompanyFilter companies={s.groupCompanies} value={company} onChange={setCompany} />
+          <label className="sr-only" htmlFor="tp-due">Show</label>
+          <Select id="tp-due" value={due} onChange={(e) => setDue(e.target.value)}>
+            <option value="">All parties</option>
+            <option value="receivable">They owe us</option>
+            <option value="payable">We owe them</option>
+          </Select>
+        </div>
+      </div>
+      {r.error ? <Banner tone="danger">{r.error}</Banner> : !r.data ? <Loading /> : r.data.total === 0 ? (
+        <EmptyState icon="parties" title="No party matches" />
+      ) : (
+        <>
+          <div className="table-wrap">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>Party</th>
+                  {money && many ? cos.map((c) => <th key={c.id} className="num-col hide-sm">{c.name}</th>) : null}
+                  {money ? <><th className="num-col">They owe us</th><th className="num-col hide-sm">We owe them</th><th className="num-col hide-sm">Overdue</th><th className="hide-sm">Oldest bill</th></> : null}
+                </tr>
+              </thead>
+              <tbody>
+                {r.data.parties.map((p, i) => {
+                  const first = p.companies[0]?.party;
+                  return (
+                    <tr key={`${p.name}|${i}`}>
+                      <td>
+                        <button type="button" className="link-btn cell-main" onClick={() => first && onOpen(first.id)}>{p.name}</button>
+                        <div className="cell-sub">
+                          {p.companies.length > 1 ? <Badge tone="info">In {p.companies.length} companies</Badge> : <span>{p.companies[0]?.company.name}</span>}
+                          {first?.code ? <span className="mono"> · {first.code}</span> : null}
+                          {first?.city ? <span> · {first.city}</span> : null}
+                          {money && p.companies.length > 1 ? <span className="show-sm-inline"> {p.companies.map((c) => `${c.company.name} ${inr(c.receivable_paise ?? 0)}`).join(" · ")}</span> : null}
+                        </div>
+                      </td>
+                      {money && many ? cos.map((c) => {
+                        const x = p.companies.find((y) => y.company.id === c.id);
+                        return (
+                          <td key={c.id} className="num num-col hide-sm">
+                            {!x ? "—" : x.receivable_paise == null ? <span className="cell-sub">Not shown</span> : (
+                              <>{x.receivable_paise ? rupees(x.receivable_paise) : "—"}{x.payable_paise ? <div className="cell-sub">We owe {rupees(x.payable_paise)}</div> : null}</>
+                            )}
+                          </td>
+                        );
+                      }) : null}
+                      {money ? (
+                        <>
+                          <td className="num num-col">{p.receivable_paise ? rupees(p.receivable_paise) : "—"}</td>
+                          <td className="num num-col hide-sm">{p.payable_paise ? rupees(p.payable_paise) : "—"}</td>
+                          <td className="num num-col hide-sm">{p.overdue_paise ? rupees(p.overdue_paise) : "—"}</td>
+                          <td className="hide-sm">{p.oldest_days ? `${p.oldest_days} days` : "—"}{p.oldest_overdue_days ? <div className="cell-sub">{p.oldest_overdue_days} days overdue</div> : null}</td>
+                        </>
+                      ) : null}
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          <Pager offset={offset} limit={LIMIT} total={r.data.total} onChange={setOffset} />
+          {money ? <p className="cell-sub">They owe us and we owe them are shown separately, never set off.</p> : null}
+        </>
+      )}
+    </div>
+  );
+}
+
 // ---------- one party across the companies ----------
 
-function CombinedParty({ id, onBack }: { id: string; onBack: () => void }) {
+export function CombinedParty({ id, onBack, backLabel = "All companies" }: { id: string; onBack: () => void; backLabel?: string }) {
   const s = useSession();
   const p = useLoad<PartyView>(s.ws(`/companies/parties/${id}`));
   const [sharing, setSharing] = useState(false);
-  if (p.error) return <><Button variant="ghost" icon="back" onClick={onBack}>All companies</Button><Banner tone="danger">{p.error}</Banner></>;
+  if (p.error) return <><Button variant="ghost" icon="back" onClick={onBack}>{backLabel}</Button><Banner tone="danger">{p.error}</Banner></>;
   if (!p.data) return <Loading />;
   const d = p.data;
   const sees = d.members.some((m) => m.sees_balances);
   return (
     <div className="form">
-      <div><Button variant="ghost" icon="back" onClick={onBack}>All companies</Button></div>
+      <div><Button variant="ghost" icon="back" onClick={onBack}>{backLabel}</Button></div>
       <PageHeader title={d.name} subtitle={d.members.length > 1 ? `In ${d.members.length} companies: ${d.members.map((m) => m.company.name).join(", ")}` : d.members[0]?.company.name}
         actions={sees ? <Button variant="primary" icon="whatsapp" onClick={() => setSharing(true)}>Share balance</Button> : undefined} />
       <ShareBalanceDialog partyId={id} open={sharing} onClose={() => setSharing(false)} />
@@ -413,15 +535,15 @@ function StockTab({ onOpen }: { onOpen: (productId: string) => void }) {
   );
 }
 
-function CombinedProduct({ id, onBack }: { id: string; onBack: () => void }) {
+function CombinedProduct({ id, onBack, backLabel = "All companies" }: { id: string; onBack: () => void; backLabel?: string }) {
   const s = useSession();
   const p = useLoad<ProductView>(s.ws(`/companies/products/${id}`));
-  if (p.error) return <><Button variant="ghost" icon="back" onClick={onBack}>All companies</Button><Banner tone="danger">{p.error}</Banner></>;
+  if (p.error) return <><Button variant="ghost" icon="back" onClick={onBack}>{backLabel}</Button><Banner tone="danger">{p.error}</Banner></>;
   if (!p.data) return <Loading />;
   const d = p.data;
   return (
     <div className="form">
-      <div><Button variant="ghost" icon="back" onClick={onBack}>All companies</Button></div>
+      <div><Button variant="ghost" icon="back" onClick={onBack}>{backLabel}</Button></div>
       <PageHeader title={d.name} subtitle={d.total_qty != null ? `${qty(d.total_qty, d.unit)} in all companies` : d.members.length > 1 ? "The companies count this product in different units, so there is no single total." : undefined} />
       {d.members.map((m) => (
         <Card key={m.product_id} title={m.company.name}

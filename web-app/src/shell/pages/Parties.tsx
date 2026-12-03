@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useId, useState } from "react";
+import { FormEvent, useEffect, useId, useState, type ReactNode } from "react";
 import { bridge } from "../../bridge";
 import { Badge, Banner, Button, Card, Dialog, EmptyState, Field, Icon, Loading, PageHeader, Select, Tabs, TextInput } from "../../ui/kit";
 import { Pager, SearchBox, useDebounced } from "../../ui/list";
@@ -9,6 +9,7 @@ import { PartyPricingCard, PartyProductsTab } from "./products/prices";
 import { FreshnessBadge, type Freshness } from "./Tally";
 import { EntryDialog, EntryView } from "./money/Entries";
 import { ShareBalanceDialog } from "./money/ShareBalance";
+import { CombinedParty, TogetherParties, TogetherSwitch } from "./AllCompanies";
 import {
   Ageing, AgeingBars, BillRow, CloseFollowUpDialog, FollowUp, FollowUpDialog, FollowUpRow, inr, Lists, toPaise,
 } from "./money/shared";
@@ -33,13 +34,26 @@ type PartyDetail = Party & { contacts: Contact[]; receivable?: Ageing; payable?:
 
 export function Parties() {
   const s = useSession();
+  const [view, setView] = useState<"all" | "one">("all");
+  const [combined, setCombined] = useState<string | null>(null);
   if (s.partyId) return <PartyPage id={s.partyId} onBack={() => s.openParty(null)} />;
-  return <PartyList />;
+  // All companies together (the Owner's setting): every chosen company's parties in one window.
+  if (s.together && view === "all") {
+    if (combined) return <div className="page"><CombinedParty id={combined} backLabel="Parties" onBack={() => setCombined(null)} /></div>;
+    return (
+      <div className="page">
+        <PageHeader title="Parties" subtitle={`All companies together: ${s.groupCompanies.map((c) => c.name).join(", ")}. Each party once, with each company's amount.`}
+          actions={<TogetherSwitch value={view} onChange={setView} />} />
+        <TogetherParties onOpen={setCombined} />
+      </div>
+    );
+  }
+  return <PartyList switcher={s.together ? <TogetherSwitch value={view} onChange={setView} /> : null} />;
 }
 
 const LIMIT = 50;
 
-function PartyList() {
+function PartyList({ switcher }: { switcher?: ReactNode }) {
   const s = useSession();
   const [q, setQ] = useState("");
   const [role, setRole] = useState("");
@@ -68,6 +82,7 @@ function PartyList() {
         subtitle="Customers, dealers, suppliers, transporters and service partners. Parties in Tally appear here on their own after each sync."
         actions={
           <>
+            {switcher}
             {canEditLists ? <Button icon="party-group" onClick={() => setManaging(true)}>Groups and territories</Button> : null}
             {s.can("parties", "create") ? <Button variant="primary" icon="add" onClick={() => setCreating(true)}>New party</Button> : null}
           </>

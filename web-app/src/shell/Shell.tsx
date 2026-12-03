@@ -69,6 +69,23 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
     refreshMe().catch((e) => setError((e as Error).message));
   }, [refreshMe]);
 
+  // How the Owner wants the companies shown (together or separately), and which ones are chosen.
+  const [group, setGroup] = useState<{ org: string; view: "together" | "separate"; cos: { id: string; name: string }[] } | null>(null);
+  const [groupN, setGroupN] = useState(0);
+  const orgOf = me?.workspaces.find((w) => w.id === wsId)?.organisation_id;
+  const many = !!me && me.workspaces.filter((w) => w.organisation_id === orgOf).length > 1;
+  useEffect(() => {
+    if (!wsId || !many) return setGroup(null);
+    let live = true;
+    bridge
+      .api<{ view: "together" | "separate"; companies: { id: string; name: string; included: boolean }[] }>("GET", `/w/${wsId}/companies`)
+      .then((r) => live && setGroup({ org: orgOf ?? "", view: r.view ?? "together", cos: r.companies.filter((c) => c.included).map(({ id, name }) => ({ id, name })) }))
+      .catch(() => live && setGroup(null));
+    return () => {
+      live = false;
+    };
+  }, [wsId, many, orgOf, groupN]);
+
   useEffect(() => {
     if (!wsId) return;
     safeSet(WS_KEY, wsId);
@@ -169,10 +186,13 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
         window.scrollTo?.(0, 0);
       },
       sameOrg: me.workspaces.filter((w) => w.organisation_id === workspace.organisation_id),
+      together: !!group && group.view === "together" && group.cos.length > 1,
+      groupCompanies: group?.cos ?? [],
+      reloadGroup: () => setGroupN((n) => n + 1),
       refreshMe,
       signOut,
     };
-  }, [me, wsId, perms, refreshMe, signOut, partyId, productId, tab]);
+  }, [me, wsId, perms, refreshMe, signOut, partyId, productId, tab, group]);
 
   // Field staff: keep their parties and bills on the phone for offline work, and send what was
   // written offline as soon as the server answers.
@@ -248,7 +268,8 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
 
   const visible = (id: SectionId) => {
     const s = ALL_SECTIONS.find((x) => x.id === id)!;
-    if (id === "companies") return session.sameOrg.length > 1;
+    // Each company separately: the combined screens are hidden.
+    if (id === "companies") return session.sameOrg.length > 1 && group?.view !== "separate";
     if (id === "administration") return ["users", "roles", "devices", "branches", "audit"].some((m) => session.can(m));
     return s.module === null || session.can(s.module);
   };
@@ -301,7 +322,7 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
             }}
             disabled={session.me.workspaces.length < 2}
           >
-            {session.sameOrg.length > 1 ? <option value={ALL}>All companies</option> : null}
+            {visible("companies") ? <option value={ALL}>All companies</option> : null}
             {session.me.workspaces.map((w) => (
               <option key={w.id} value={w.id}>{w.name}</option>
             ))}

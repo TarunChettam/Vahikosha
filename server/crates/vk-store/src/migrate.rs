@@ -93,6 +93,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "merge pc links",
         sql: include_str!("../migrations/0015_merge_pc_links.sql"),
     },
+    Migration {
+        version: 16,
+        name: "companies view",
+        sql: include_str!("../migrations/0016_companies_view.sql"),
+    },
 ];
 
 pub fn latest_version() -> i64 {
