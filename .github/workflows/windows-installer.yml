@@ -5,6 +5,15 @@ name: Build Windows installer
 
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: "Also publish the installer as a GitHub Release (a direct download link)"
+        type: boolean
+        default: false
+      reuse_run_id:
+        description: "Publish the installer already built by this run (its number from the run's address); leave empty to build now"
+        type: string
+        default: ""
   pull_request:
     paths:
       - "windows/**"
@@ -34,6 +43,7 @@ concurrency:
 
 jobs:
   installer:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.reuse_run_id == '' }}
     runs-on: windows-latest
     env:
       APP_VERSION: 0.1.${{ github.run_number }}
@@ -107,3 +117,34 @@ jobs:
           name: VahikoshaSetup-${{ env.APP_VERSION }}
           path: windows/installer/output/VahikoshaSetup-*.exe
           if-no-files-found: error
+
+  # A Release gives one direct download link, with no sign-in and no zip.
+  publish:
+    needs: installer
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.publish && (needs.installer.result == 'success' || (needs.installer.result == 'skipped' && inputs.reuse_run_id != '')) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Get the installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.reuse_run_id != '' && inputs.reuse_run_id || github.run_id }}
+        run: |
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --dir out
+          find out -name 'VahikoshaSetup-*.exe' -exec mv {} . \;
+          ls -l VahikoshaSetup-*.exe
+      - name: Publish the Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          exe=$(ls VahikoshaSetup-*.exe | head -1)
+          ver=${exe#VahikoshaSetup-}; ver=${ver%.exe}
+          cp "$exe" VahikoshaSetup.exe
+          sha=$(sha256sum "$exe" | cut -d' ' -f1)
+          gh release create "windows-v$ver" "$exe" VahikoshaSetup.exe \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "Vahikosha for Windows $ver (test, unsigned)" \
+            --notes "Download VahikoshaSetup.exe and double-click it. Windows may say \"Unknown publisher\": click More info, then Run anyway. SHA-256 of $exe: $sha"
+          echo "https://github.com/$GITHUB_REPOSITORY/releases/download/windows-v$ver/VahikoshaSetup.exe" >> "$GITHUB_STEP_SUMMARY"
