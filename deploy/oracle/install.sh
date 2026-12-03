@@ -4,16 +4,21 @@
 #   git clone https://github.com/TarunChettam/Vahikosha.git && cd Vahikosha
 #   sudo deploy/oracle/install.sh --domain app.vahikosha.in --root-domain vahikosha.in --email you@example.com
 #
+# On a small machine (the free 1 GB VM.Standard.E2.1.Micro) building here is too slow, so build
+# elsewhere with deploy/oracle/make-bundle.sh and pass the unpacked folder with --prebuilt DIR
+# (it holds vahikosha-server and web/). Then no compilers are installed here.
+#
 # Run it again after `git pull` to update: it rebuilds, keeps all data and the key, and restarts.
 # Nothing here deletes business data.
 set -euo pipefail
 
-DOMAIN="" ROOT_DOMAIN="" EMAIL=""
+DOMAIN="" ROOT_DOMAIN="" EMAIL="" PREBUILT=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --domain) DOMAIN="$2"; shift 2 ;;
     --root-domain) ROOT_DOMAIN="$2"; shift 2 ;;
     --email) EMAIL="$2"; shift 2 ;;
+    --prebuilt) PREBUILT="$(cd "$2" && pwd)"; shift 2 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
 done
@@ -26,10 +31,27 @@ KIT="$REPO/deploy/oracle"
 BUILD_USER="${SUDO_USER:-ubuntu}"
 step() { printf '\n== %s\n' "$*"; }
 
+if [ -n "$PREBUILT" ]; then
+  [ -x "$PREBUILT/vahikosha-server" ] && [ -f "$PREBUILT/web/index.html" ] ||
+    { echo "--prebuilt folder must hold vahikosha-server and web/index.html" >&2; exit 2; }
+fi
+
+# Small machines (1 GB) need swap so updates and the server never run out of memory.
+mem_mb="$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)"
+if [ "$mem_mb" -lt 3000 ] && ! swapon --show=NAME --noheadings | grep -q .; then
+  step "Swap (this machine has ${mem_mb} MB of memory)"
+  if [ ! -f /swapfile ]; then
+    fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile >/dev/null
+  fi
+  swapon /swapfile
+  grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+fi
+
 step "System packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
-apt-get install -y -q build-essential pkg-config perl git curl ca-certificates gnupg \
+[ -n "$PREBUILT" ] || apt-get install -y -q build-essential pkg-config perl
+apt-get install -y -q git curl ca-certificates gnupg \
   debian-keyring debian-archive-keyring apt-transport-https rclone netfilter-persistent iptables-persistent
 
 # Caddy (HTTPS in front), from the Caddy project's own signed repository.
@@ -39,6 +61,7 @@ if ! command -v caddy >/dev/null; then
   apt-get update -q && apt-get install -y -q caddy
 fi
 
+if [ -z "$PREBUILT" ]; then
 # Node.js 22 (to build the web app), from NodeSource's signed repository.
 if ! command -v node >/dev/null || [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 20 ]; then
   curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor -o /usr/share/keyrings/nodesource.gpg
@@ -54,16 +77,19 @@ fi
 step "Build"
 sudo -u "$BUILD_USER" -H bash -lc "cd '$REPO' && cargo build --release -p vk-server --bin vahikosha-server"
 sudo -u "$BUILD_USER" -H bash -lc "cd '$REPO/web-app' && npm ci --no-audit --no-fund && npm run build"
+fi
 
 step "Install the program"
 id vahikosha >/dev/null 2>&1 || useradd --system --home-dir /var/lib/vahikosha --shell /usr/sbin/nologin vahikosha
 install -d -m 0755 /opt/vahikosha /opt/vahikosha/web
-install -m 0755 "$REPO/target/release/vahikosha-server" /opt/vahikosha/vahikosha-server.new
+BIN="${PREBUILT:+$PREBUILT/vahikosha-server}"; BIN="${BIN:-$REPO/target/release/vahikosha-server}"
+WEB="${PREBUILT:+$PREBUILT/web}"; WEB="${WEB:-$REPO/web-app/dist}"
+install -m 0755 "$BIN" /opt/vahikosha/vahikosha-server.new
 mv -f /opt/vahikosha/vahikosha-server.new /opt/vahikosha/vahikosha-server
 # Keep connector downloads that the operator placed in web/downloads.
 replace_web() {
   local tmp; tmp="$(mktemp -d /opt/vahikosha/web.new.XXXX)"
-  cp -a "$REPO/web-app/dist/." "$tmp/"
+  cp -a "$WEB/." "$tmp/"
   [ -d /opt/vahikosha/web/downloads ] && cp -a /opt/vahikosha/web/downloads "$tmp/"
   chmod -R a+rX "$tmp"
   rm -rf /opt/vahikosha/web.old && mv /opt/vahikosha/web /opt/vahikosha/web.old && mv "$tmp" /opt/vahikosha/web
@@ -94,7 +120,8 @@ install -d -m 0750 -g vahikosha /etc/vahikosha
 if [ ! -f /etc/vahikosha/offsite.env ]; then
   install -m 0640 -g vahikosha /dev/null /etc/vahikosha/offsite.env
   cat > /etc/vahikosha/offsite.env <<'ENV'
-# Off-site backup copies (Oracle Object Storage, S3-compatible). Fill these in, then run:
+# Off-site backup copies (Oracle Object Storage, S3-compatible). Use your home region's code
+# (for example ap-mumbai-1, ap-hyderabad-1 or ap-osaka-1). Fill these in, then run:
 #   sudo systemctl enable --now vahikosha-offsite.timer
 VK_S3_BUCKET=
 VK_S3_ENDPOINT=https://<namespace>.compat.objectstorage.ap-mumbai-1.oraclecloud.com

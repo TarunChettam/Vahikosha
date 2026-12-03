@@ -42,6 +42,22 @@ cd Vahikosha
 sudo deploy/oracle/install.sh --domain app.vahikosha.in --root-domain vahikosha.in --email <your email>
 ```
 
+**Small free machine (VM.Standard.E2.1.Micro, 1 GB).** It is too small to build Vahikosha. Build
+on any x86_64 Ubuntu 24.04 machine with `deploy/oracle/make-bundle.sh`, copy the
+`vahikosha-bundle-<commit>.tar.gz` to the server, then:
+
+```
+tar xzf vahikosha-bundle-*.tar.gz -C ~
+sudo deploy/oracle/install.sh --prebuilt ~/vahikosha-bundle --domain app.vahikosha.in --root-domain vahikosha.in --email <your email>
+```
+
+The script adds 2 GB of swap on small machines by itself.
+
+**A different domain for now.** Any domain works, for example `--domain app.vahikosha.space
+--root-domain vahikosha.space`. To move later, point the new domain's DNS at the machine and run
+the install again with the new names. Nothing in the data depends on the domain; people sign in
+once on the new address.
+
 The email is only given to Let's Encrypt for certificate notices. If the repository is private,
 clone it with a GitHub access token or a deploy key.
 
