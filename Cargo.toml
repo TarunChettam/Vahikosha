@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["server/crates/vk-store", "server/crates/vk-tally", "server/crates/vk-server", "server/crates/vk-connector", "shared/vk-protect"]
+members = ["server/crates/vk-store", "server/crates/vk-tally", "server/crates/vk-server", "server/crates/vk-connector", "shared/vk-protect", "windows/sync-app"]
 default-members = ["server/crates/vk-store", "server/crates/vk-tally", "server/crates/vk-server", "server/crates/vk-connector", "shared/vk-protect"]
 
 [workspace.package]

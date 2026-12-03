@@ -35,6 +35,8 @@ pub struct Status {
     pub version: String,
     pub pc_name: String,
     pub tally_address: TallyAddress,
+    /// The address the link form starts with.
+    pub server_address: String,
     pub tally: TallyState,
     pub links: Vec<LinkStatus>,
     pub update: Option<String>,
@@ -111,6 +113,7 @@ impl Shared {
             .map_err(|e| e.to_string())?;
         let mut cfg = self.store.load().map_err(|e| e.to_string())?;
         cfg.links.retain(|l| l.workspace_id != reply.workspace_id);
+        cfg.server_address = Some(srv.base().to_string());
         cfg.links.push(config::Link {
             server: srv.base().to_string(),
             connector_id: reply.connector_id,
@@ -124,6 +127,16 @@ impl Shared {
         self.store.save(&cfg).map_err(|e| e.to_string())?;
         self.reload.send_modify(|v| *v += 1);
         Ok(reply.workspace_name)
+    }
+
+    /// Change the Vahikosha address the link form starts with.
+    pub fn set_address(&self, address: &str) -> Result<String, String> {
+        let a = config::normalise_address(address)?;
+        let mut cfg = self.store.load().map_err(|e| e.to_string())?;
+        cfg.server_address = Some(a.clone());
+        self.store.save(&cfg).map_err(|e| e.to_string())?;
+        self.reload.send_modify(|v| *v += 1);
+        Ok(a)
     }
 
     /// Forget a business on this PC (the web app can also unlink it from the other side).
@@ -213,6 +226,7 @@ pub async fn run(shared: Arc<Shared>) {
         {
             let mut st = shared.status.lock().unwrap_or_else(|p| p.into_inner());
             st.tally_address = cfg.tally.clone();
+            st.server_address = cfg.server_address();
             st.links = cfg
                 .links
                 .iter()

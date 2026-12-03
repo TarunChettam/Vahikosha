@@ -7,6 +7,12 @@
 //!   vahikosha-server make-key --out FILE            a new database key (for a systemd credential)
 //!   vahikosha-server run [--data-dir DIR] [--dev]   office install: run in the foreground (console)
 //!   vahikosha-server service                        entry point used by the Windows Service Manager
+//!   vahikosha-server service --web DIR [--data-dir DIR] [--listen ADDR]
+//!       the same, running the online server (installed by VahikoshaSetup.exe with "Host Vahikosha on this PC")
+//!   vahikosha-server export-key --data-dir OLD [--key-file FILE] --out NEWDIR
+//!       used by the Windows setup program when it moves an existing server into the service:
+//!       checks the key opens OLD's database, then leaves a machine-protected copy in NEWDIR that
+//!       the service takes over (and deletes) at its first start
 //!
 //! Office install
 //! Listens on two ports:
@@ -21,6 +27,7 @@ use vk_server::{Config, api, default_data_dir, open_state};
 use vk_server::net::{LAN_PORT, LOCAL_PORT};
 
 struct Extra {
+    key_file: Option<PathBuf>,
     from: Option<PathBuf>,
     web: Option<PathBuf>,
     listen: String,
@@ -36,6 +43,7 @@ fn parse_args() -> (String, Config, Extra) {
     };
     let mut from = None;
     let mut x = Extra {
+        key_file: None,
         from: None,
         web: None,
         listen: "127.0.0.1:8480".into(),
@@ -45,6 +53,9 @@ fn parse_args() -> (String, Config, Extra) {
         match a.as_str() {
             "--web" => x.web = Some(PathBuf::from(args.next().expect("--web needs a folder"))),
             "--listen" => x.listen = args.next().expect("--listen needs an address"),
+            "--key-file" => {
+                x.key_file = Some(PathBuf::from(args.next().expect("--key-file needs a file")))
+            }
             "--out" => x.out = Some(PathBuf::from(args.next().expect("--out needs a file"))),
             "--from" => {
                 from = Some(PathBuf::from(
@@ -70,6 +81,7 @@ async fn serve_online(
     cfg: Config,
     web: Option<PathBuf>,
     listen: String,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> vk_server::anyhow_like::Result<()> {
     let (state, _cert) = open_state(&cfg)?;
     state
@@ -107,17 +119,60 @@ async fn serve_online(
     tracing::info!(%addr, web = ?web, data_dir = %cfg.data_dir.display(), "Vahikosha online server starting");
     let l = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(l, app.into_make_service_with_connect_info::<SocketAddr>())
-        .with_graceful_shutdown(async {
-            let mut term =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                    .expect("signal handler");
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {},
-                _ = term.recv() => {},
-            }
-        })
+        .with_graceful_shutdown(shutdown)
         .await?;
     Ok(())
+}
+
+/// Ctrl+C, or (on Linux) the stop signal systemd sends.
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("signal handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = term.recv() => {},
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// `vahikosha-server export-key --data-dir OLD [--key-file FILE] --out NEWDIR`
+fn export_key_cmd(cfg: Config, key_file: Option<PathBuf>, out: Option<PathBuf>) -> ! {
+    let Some(to) = out else {
+        eprintln!(
+            "usage: vahikosha-server export-key --data-dir OLD [--key-file FILE] --out NEWDIR"
+        );
+        std::process::exit(2);
+    };
+    let ks = vk_server::keys::KeyStore::new(&cfg.data_dir, cfg.dev);
+    let key = match ks.load_existing(key_file.as_deref()) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("could not read the database key: {e}");
+            std::process::exit(1);
+        }
+    };
+    // Prove it is the right key before handing it over: it must open this folder's database.
+    let db = vk_server::db_path(&cfg.data_dir);
+    if !db.exists() {
+        eprintln!("no database at {}", db.display());
+        std::process::exit(1);
+    }
+    if let Err(e) = vk_store::Store::open(db, &key, vk_store::StoreOptions::default()) {
+        eprintln!("this key does not open the database there: {e}");
+        std::process::exit(1);
+    }
+    if let Err(e) = vk_server::keys::KeyStore::write_handover(&to, &key, cfg.dev) {
+        eprintln!("could not write the handover key: {e}");
+        std::process::exit(1);
+    }
+    println!("Key checked and handed over to {}", to.display());
+    std::process::exit(0);
 }
 
 /// `vahikosha-server restore --from <backup folder> [--data-dir <dir>] [--out <key file>]`, with the server stopped.
@@ -253,12 +308,14 @@ fn init_logging() {
 
 fn main() {
     let (cmd, cfg, x) = parse_args();
-    init_logging();
+    if cmd != "service" {
+        // The Windows service has no console; it logs to a file in its data folder instead.
+        init_logging();
+    }
     match cmd.as_str() {
-        #[cfg(unix)]
         "online" => {
             let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-            if let Err(e) = rt.block_on(serve_online(cfg, x.web, x.listen)) {
+            if let Err(e) = rt.block_on(serve_online(cfg, x.web, x.listen, stop_signal())) {
                 eprintln!("Vahikosha online server could not start: {e}");
                 std::process::exit(1);
             }
@@ -300,10 +357,13 @@ fn main() {
             }
         }
         "restore" => restore_cmd(cfg, x.from, x.out),
+        "export-key" => export_key_cmd(cfg, x.key_file, x.out),
         #[cfg(windows)]
         "service" => service::run(),
         other => {
-            eprintln!("unknown command: {other} (use: online, setup-code, make-key, run, restore)");
+            eprintln!(
+                "unknown command: {other} (use: online, setup-code, make-key, run, restore, export-key)"
+            );
             std::process::exit(2);
         }
     }
@@ -366,14 +426,35 @@ mod service {
             ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
             0,
         );
-        let cfg = vk_server::Config {
-            data_dir: vk_server::default_data_dir(),
-            dev: false,
+        // The service's own arguments (set by the setup program) choose what it runs:
+        // with --web it is the online server behind the Cloudflare tunnel, otherwise the office server.
+        let (_, cfg, x) = super::parse_args();
+        let _ = std::fs::create_dir_all(cfg.data_dir.join("logs"));
+        if let Ok(f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(cfg.data_dir.join("logs").join("server.log"))
+        {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(
+                    tracing_subscriber::EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| "info".into()),
+                )
+                .with_writer(std::sync::Mutex::new(f))
+                .with_ansi(false)
+                .try_init();
+        }
+        let stop = async move {
+            let _ = rx.await;
         };
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-        let result = rt.block_on(super::serve(cfg, async move {
-            let _ = rx.await;
-        }));
+        let result = rt.block_on(async move {
+            if x.web.is_some() {
+                super::serve_online(cfg, x.web, x.listen, stop).await
+            } else {
+                super::serve(cfg, stop).await
+            }
+        });
         if let Err(e) = &result {
             tracing::error!("server stopped with an error: {e}");
         }

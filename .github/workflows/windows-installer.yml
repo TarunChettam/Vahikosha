@@ -1,0 +1,109 @@
+# Builds VahikoshaSetup.exe (Tally sync, the Vahikosha Sync tray app, and the optional server and
+# internet link) on a Windows machine, and keeps it as a download on the run's page.
+# Unsigned for now: Windows shows "Unknown publisher" until a code-signing certificate is added.
+name: Build Windows installer
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "windows/**"
+      - "server/**"
+      - "shared/**"
+      - "web-app/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/windows-installer.yml"
+  push:
+    branches: [main]
+    paths:
+      - "windows/**"
+      - "server/**"
+      - "shared/**"
+      - "web-app/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/windows-installer.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-installer-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  installer:
+    runs-on: windows-latest
+    env:
+      APP_VERSION: 0.1.${{ github.run_number }}
+      # Pin a cloudflared release here; empty takes the newest at build time (recorded in the summary).
+      CLOUDFLARED_VERSION: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web-app/package-lock.json
+
+      - name: Build the web app
+        working-directory: web-app
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test (Windows key protection and the tray's status lights)
+        run: |
+          cargo test --release -p vk-protect -p vk-sync-app
+          cargo test --release -p vk-server --lib keys
+
+      - name: Build the programs
+        env:
+          VK_RELEASE_PUBKEY: ${{ vars.VK_RELEASE_PUBKEY }}
+        run: cargo build --release -p vk-server -p vk-connector -p vk-sync-app
+
+      - name: Get cloudflared (the Cloudflare internet link)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = $env:CLOUDFLARED_VERSION
+          if (-not $v) { $v = (gh api repos/cloudflare/cloudflared/releases/latest --jq .tag_name) }
+          $url = "https://github.com/cloudflare/cloudflared/releases/download/$v/cloudflared-windows-amd64.exe"
+          New-Item -ItemType Directory -Force dist-windows | Out-Null
+          Invoke-WebRequest -Uri $url -OutFile dist-windows/cloudflared.exe
+          $sig = Get-AuthenticodeSignature dist-windows/cloudflared.exe
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Cloudflare') {
+            throw "cloudflared.exe is not signed by Cloudflare ($($sig.Status))"
+          }
+          $sha = (Get-FileHash dist-windows/cloudflared.exe -Algorithm SHA256).Hash
+          "cloudflared $v, SHA-256 $sha, signed by: $($sig.SignerCertificate.Subject)" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Gather the files
+        shell: pwsh
+        run: |
+          Copy-Item target/release/vahikosha-server.exe, target/release/vahikosha-connector.exe, target/release/vahikosha-sync.exe dist-windows/
+          Copy-Item -Recurse web-app/dist dist-windows/web
+          Get-ChildItem dist-windows | Format-Table Name, Length
+
+      - name: Make the installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --no-progress -y
+          }
+          & $iscc /Qp "/DAppVersion=$env:APP_VERSION" "/DSourceDir=$env:GITHUB_WORKSPACE\dist-windows" windows/installer/vahikosha.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed ($LASTEXITCODE)" }
+          $exe = Get-Item windows/installer/output/VahikoshaSetup-*.exe
+          "Installer: $($exe.Name), $([math]::Round($exe.Length / 1MB, 1)) MB, SHA-256 $((Get-FileHash $exe -Algorithm SHA256).Hash)" >> $env:GITHUB_STEP_SUMMARY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VahikoshaSetup-${{ env.APP_VERSION }}
+          path: windows/installer/output/VahikoshaSetup-*.exe
+          if-no-files-found: error

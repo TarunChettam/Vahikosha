@@ -30,13 +30,50 @@ pub fn unprotect(
     platform::unprotect(blob, purpose.as_bytes(), allow_insecure)
 }
 
+/// Machine-wide protection, for handing a secret from one Windows account to another on the same
+/// PC (the setup program, running as the signed-in user, to a service account). Any account on
+/// this PC can read it back, so keep such a blob only in a folder locked to the receiving account,
+/// and delete it as soon as it has been taken over. Never readable on another PC.
+pub fn protect_for_machine(
+    data: &[u8],
+    purpose: &str,
+    allow_insecure: bool,
+) -> Result<Vec<u8>, ProtectError> {
+    platform::protect_with(data, purpose.as_bytes(), allow_insecure, true)
+}
+
+pub fn unprotect_for_machine(
+    blob: &[u8],
+    purpose: &str,
+    allow_insecure: bool,
+) -> Result<Vec<u8>, ProtectError> {
+    platform::unprotect_with(blob, purpose.as_bytes(), allow_insecure, true)
+}
+
 #[cfg(windows)]
 mod platform {
     use super::ProtectError;
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{
-        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+        CRYPT_INTEGER_BLOB, CRYPTPROTECT_LOCAL_MACHINE, CRYPTPROTECT_UI_FORBIDDEN,
+        CryptProtectData, CryptUnprotectData,
     };
+
+    fn flags(machine: bool) -> u32 {
+        if machine {
+            CRYPTPROTECT_UI_FORBIDDEN | CRYPTPROTECT_LOCAL_MACHINE
+        } else {
+            CRYPTPROTECT_UI_FORBIDDEN
+        }
+    }
+
+    pub fn protect(d: &[u8], e: &[u8], i: bool) -> Result<Vec<u8>, ProtectError> {
+        protect_with(d, e, i, false)
+    }
+
+    pub fn unprotect(d: &[u8], e: &[u8], i: bool) -> Result<Vec<u8>, ProtectError> {
+        unprotect_with(d, e, i, false)
+    }
 
     fn blob(data: &[u8]) -> CRYPT_INTEGER_BLOB {
         CRYPT_INTEGER_BLOB {
@@ -54,10 +91,11 @@ mod platform {
         }
     }
 
-    pub fn protect(
+    pub fn protect_with(
         data: &[u8],
         entropy: &[u8],
         _allow_insecure: bool,
+        machine: bool,
     ) -> Result<Vec<u8>, ProtectError> {
         let (input, ent) = (blob(data), blob(entropy));
         let mut out = CRYPT_INTEGER_BLOB {
@@ -72,7 +110,7 @@ mod platform {
                 &ent,
                 std::ptr::null(),
                 std::ptr::null(),
-                CRYPTPROTECT_UI_FORBIDDEN,
+                flags(machine),
                 &mut out,
             )
         };
@@ -84,10 +122,11 @@ mod platform {
         Ok(take(out))
     }
 
-    pub fn unprotect(
+    pub fn unprotect_with(
         data: &[u8],
         entropy: &[u8],
         _allow_insecure: bool,
+        machine: bool,
     ) -> Result<Vec<u8>, ProtectError> {
         let (input, ent) = (blob(data), blob(entropy));
         let mut out = CRYPT_INTEGER_BLOB {
@@ -102,7 +141,7 @@ mod platform {
                 &ent,
                 std::ptr::null(),
                 std::ptr::null(),
-                CRYPTPROTECT_UI_FORBIDDEN,
+                flags(machine),
                 &mut out,
             )
         };
@@ -117,6 +156,14 @@ mod platform {
 mod platform {
     use super::ProtectError;
     const MAGIC: &[u8] = b"VK-DEV-UNPROTECTED\n";
+
+    pub fn protect_with(d: &[u8], e: &[u8], i: bool, _m: bool) -> Result<Vec<u8>, ProtectError> {
+        protect(d, e, i)
+    }
+
+    pub fn unprotect_with(d: &[u8], e: &[u8], i: bool, _m: bool) -> Result<Vec<u8>, ProtectError> {
+        unprotect(d, e, i)
+    }
 
     pub fn protect(
         data: &[u8],
