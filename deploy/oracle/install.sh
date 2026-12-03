@@ -146,11 +146,17 @@ if [ "$ROOT_DOMAIN" = "$DOMAIN" ]; then
 fi
 
 step "Firewall (Oracle Ubuntu images reject everything except SSH by default)"
+# Insert before Oracle's final REJECT rule; on other clouds (empty INPUT chain) insert at the top.
+pos=$(( $(iptables -S INPUT | grep -c '^-A') >= 4 ? 5 : 1 ))
 for port in 80 443; do
   iptables -C INPUT -p tcp --dport "$port" -m state --state NEW -j ACCEPT 2>/dev/null ||
-    iptables -I INPUT 5 -p tcp --dport "$port" -m state --state NEW -j ACCEPT
+    iptables -I INPUT "$pos" -p tcp --dport "$port" -m state --state NEW -j ACCEPT
 done
 netfilter-persistent save >/dev/null
+# Ubuntu's own firewall, if switched on (DigitalOcean and others): allow the web ports too.
+if command -v ufw >/dev/null && ufw status | grep -q "Status: active"; then
+  ufw allow 80/tcp >/dev/null && ufw allow 443/tcp >/dev/null
+fi
 
 systemctl daemon-reload
 systemctl enable --now vahikosha.service
