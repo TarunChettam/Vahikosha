@@ -1,3 +1,4 @@
+import { ShareBalanceDialog } from "./money/ShareBalance";
 import { useEffect, useState, type ReactNode } from "react";
 import { bridge } from "../../bridge";
 import { Badge, Banner, Button, Card, Dialog, EmptyState, Icon, Loading, PageHeader, Tabs } from "../../ui/kit";
@@ -285,6 +286,7 @@ function BalancesTab({ side, companies, onOpen }: { side: "receivable" | "payabl
 function CombinedParty({ id, onBack }: { id: string; onBack: () => void }) {
   const s = useSession();
   const p = useLoad<PartyView>(s.ws(`/companies/parties/${id}`));
+  const [sharing, setSharing] = useState(false);
   if (p.error) return <><Button variant="ghost" icon="back" onClick={onBack}>All companies</Button><Banner tone="danger">{p.error}</Banner></>;
   if (!p.data) return <Loading />;
   const d = p.data;
@@ -292,7 +294,9 @@ function CombinedParty({ id, onBack }: { id: string; onBack: () => void }) {
   return (
     <div className="form">
       <div><Button variant="ghost" icon="back" onClick={onBack}>All companies</Button></div>
-      <PageHeader title={d.name} subtitle={d.members.length > 1 ? `In ${d.members.length} companies: ${d.members.map((m) => m.company.name).join(", ")}` : d.members[0]?.company.name} />
+      <PageHeader title={d.name} subtitle={d.members.length > 1 ? `In ${d.members.length} companies: ${d.members.map((m) => m.company.name).join(", ")}` : d.members[0]?.company.name}
+        actions={sees ? <Button variant="primary" icon="whatsapp" onClick={() => setSharing(true)}>Share balance</Button> : undefined} />
+      <ShareBalanceDialog partyId={id} open={sharing} onClose={() => setSharing(false)} />
       {sees ? (
         <>
           <div className="grid-cards">

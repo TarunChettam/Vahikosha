@@ -516,7 +516,7 @@ fn view_json(v: &View, token: &str) -> Value {
 }
 
 /// dd-mm-yyyy, as people in India write dates.
-fn indian_date(iso: &str) -> String {
+pub(crate) fn indian_date(iso: &str) -> String {
     match (iso.get(0..4), iso.get(5..7), iso.get(8..10)) {
         (Some(y), Some(m), Some(d)) => format!("{d}-{m}-{y}"),
         _ => iso.to_string(),
@@ -642,7 +642,7 @@ fn render_pdf(v: &View, photo: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Vec<u
     p.finish(&format!("{} - {}", v.business, v.title))
 }
 
-fn pdf_response(name: &str, bytes: Vec<u8>, inline: bool) -> impl IntoResponse + use<> {
+pub(crate) fn pdf_response(name: &str, bytes: Vec<u8>, inline: bool) -> impl IntoResponse + use<> {
     let file: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>().trim_matches('-').chars().take(60).collect();
     (
         [

@@ -242,6 +242,55 @@ async fn a_collector_of_one_company_sees_only_that_company() {
     assert_eq!(st, StatusCode::NOT_FOUND);
 }
 
+/// Part B: share a balance or statement as one message for all companies or one per company,
+/// with the last choice remembered for the party; owed-to and owed-by are never set off.
+#[tokio::test]
+async fn share_balance_one_message_or_one_per_company() {
+    let t = three().await;
+    let b = &t.b;
+    let lakshmi = b.party("Lakshmi Stores").await;
+    let lid = lakshmi["id"].as_str().unwrap();
+    for ws in [&t.vamana, &t.cash] {
+        let other = party_in(b, ws, "Lakshmi Stores").await;
+        let (st, v) = b.post("/companies/links", &b.owner, json!({ "kind": "party", "a": lid, "b": other, "decision": "same" })).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+    }
+    let (st, v) = b.get(&format!("/companies/parties/{lid}/share"), &b.owner).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["companies"].as_array().unwrap().len(), 3, "{v}");
+    assert!(v["last"].is_null());
+
+    let (st, v) = b.post(&format!("/companies/parties/{lid}/share"), &b.owner, json!({ "mode": "one", "content": "balance", "format": "text" })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let msgs = v["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 1);
+    let text = msgs[0]["text"].as_str().unwrap();
+    assert!(text.contains("Demo Group"), "{text}");
+    assert!(text.contains("You owe us ₹11,800.00") && text.contains("We owe you ₹3,000.00"), "{text}");
+    assert!(text.contains("Total you owe us: ₹12,800.00") && text.contains("Total we owe you: ₹3,000.00"), "kept apart: {text}");
+
+    let (_, v) = b.post(&format!("/companies/parties/{lid}/share"), &b.owner, json!({ "mode": "each", "content": "statement", "format": "pdf" })).await;
+    let msgs = v["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 3, "{v}");
+    let vam = msgs.iter().find(|m| m["company"]["name"] == "Vamana Enterprises").unwrap();
+    assert!(vam["text"].as_str().unwrap().contains("Bills we owe you:\n• VP-1"), "{vam}");
+    // The last choice is ticked next time, also when opened from another company.
+    let (_, v) = b.get(&format!("/companies/parties/{lid}/share"), &b.owner).await;
+    assert_eq!(v["last"], json!({ "mode": "each", "content": "statement", "format": "pdf" }));
+    let vl = party_in(b, &t.vamana, "Lakshmi Stores").await;
+    let (_, v) = b.h.get(&format!("/w/{}/companies/parties/{vl}/share", t.vamana), &b.owner).await;
+    assert_eq!(v["last"]["mode"], "each", "{v}");
+
+    // The PDFs.
+    let pdf = vam["pdf"].as_str().unwrap();
+    let r = b.h.get_bytes(pdf, &b.owner).await;
+    assert_eq!(r.0, StatusCode::OK);
+    assert!(r.1.starts_with(b"%PDF"));
+
+    let (st, _) = b.post(&format!("/companies/parties/{lid}/share"), &b.owner, json!({ "mode": "all", "content": "balance", "format": "text" })).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
 /// Tarun, 3 Dec 2026: a party code (route code - city - count) goes to Tally as the ledger's
 /// alias; a new party can be made in the ticked companies at once, with its ledger created in
 /// each on a press by the Owner or an Accountant; the same code never goes to two parties.
