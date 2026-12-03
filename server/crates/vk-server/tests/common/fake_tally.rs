@@ -32,6 +32,8 @@ pub struct Master {
     pub extra: String,
     /// Ledgers: the alias (second name), as Tally keeps it in LANGUAGENAME.LIST.
     pub alias: Option<String>,
+    /// Ledgers: any further aliases (third name on).
+    pub more_aliases: Vec<String>,
     pub deleted: bool,
 }
 
@@ -120,6 +122,7 @@ impl Model {
             qty: None,
             extra: String::new(),
             alias: None,
+            more_aliases: Vec::new(),
             deleted: false,
         });
         self.masters.last_mut().unwrap()
@@ -314,7 +317,8 @@ async fn export(
         return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
     }
     m.requests.push(req.clone());
-    if req.contains("<TALLYREQUEST>Import</TALLYREQUEST>") {
+    // Vahikosha sends imports in Tally's classic shape ("Import Data"), as real Tally accepts.
+    if req.contains("<TALLYREQUEST>Import Data</TALLYREQUEST>") {
         return import(&mut m, &req);
     }
     let id = between(&req, "<ID>", "</ID>").unwrap_or("").to_string();
@@ -413,24 +417,26 @@ fn import(m: &mut Model, req: &str) -> Result<String, axum::http::StatusCode> {
             .replace("&quot;", "\"")
             .replace("&amp;", "&")
     };
-    // The second NAME in the language list is the alias.
-    let alias_in = |req: &str| -> Option<String> {
-        let list = between(req, "<NAME.LIST", "</NAME.LIST>")?;
-        list.split("<NAME>").nth(2).and_then(|x| x.split('<').next()).map(unesc)
+    // The names after the first in the language list are the aliases; Tally takes the list whole.
+    let aliases_in = |req: &str| -> Vec<String> {
+        between(req, "<NAME.LIST", "</NAME.LIST>")
+            .map(|list| list.split("<NAME>").skip(2).filter_map(|x| x.split('<').next()).map(unesc).collect())
+            .unwrap_or_default()
     };
-    if req.contains("<ID>All Masters</ID>") && req.contains("ACTION=\"Alter\"") {
+    if req.contains("<REPORTNAME>All Masters</REPORTNAME>") && req.contains("ACTION=\"Alter\"") {
         let name = unesc(between(req, "<LEDGER NAME=\"", "\"").unwrap_or_default());
-        let alias = alias_in(req);
+        let mut aliases = aliases_in(req).into_iter();
         let Some(i) = m.masters.iter().position(|x| x.tag == "LEDGER" && x.name == name && !x.deleted) else {
             return Ok(format!("<RESPONSE><CREATED>0</CREATED><ALTERED>0</ALTERED><ERRORS>1</ERRORS><LINEERROR>Ledger '{}' does not exist!</LINEERROR></RESPONSE>", esc(&name)));
         };
         let alter = m.bump();
         let x = &mut m.masters[i];
-        x.alias = alias;
+        x.alias = aliases.next();
+        x.more_aliases = aliases.collect();
         x.alter_id = alter;
         return Ok("<RESPONSE><CREATED>0</CREATED><ALTERED>1</ALTERED><DELETED>0</DELETED><ERRORS>0</ERRORS></RESPONSE>".into());
     }
-    if req.contains("<ID>All Masters</ID>") {
+    if req.contains("<REPORTNAME>All Masters</REPORTNAME>") {
         let name = unesc(between(req, "<NAME>", "<").unwrap_or_default());
         let parent = unesc(between(req, "<PARENT>", "<").unwrap_or_default());
         if m.masters.iter().any(|x| x.tag == "LEDGER" && x.name == name && !x.deleted) {
@@ -446,10 +452,11 @@ fn import(m: &mut Model, req: &str) -> Result<String, axum::http::StatusCode> {
             ));
         }
         let gstin = between(req, "<PARTYGSTIN>", "<").map(unesc);
-        let alias = alias_in(req);
+        let mut aliases = aliases_in(req).into_iter();
         let x = m.add_master("LEDGER", &name, &parent);
         x.gstin = gstin;
-        x.alias = alias;
+        x.alias = aliases.next();
+        x.more_aliases = aliases.collect();
         let id = x.master_id;
         if m.lose_import_reply {
             return Err(axum::http::StatusCode::BAD_GATEWAY);
@@ -523,7 +530,8 @@ fn master_xml(x: &Master, flavor: Flavor) -> String {
     match x.tag {
         "LEDGER" => {
             if let Some(a) = &x.alias {
-                s.push_str(&format!("<LANGUAGENAME.LIST><NAME.LIST TYPE=\"String\"><NAME>{}</NAME><NAME>{}</NAME></NAME.LIST></LANGUAGENAME.LIST>", esc(&x.name), esc(a)));
+                let more: String = x.more_aliases.iter().map(|m| format!("<NAME>{}</NAME>", esc(m))).collect();
+                s.push_str(&format!("<LANGUAGENAME.LIST><NAME.LIST TYPE=\"String\"><NAME>{}</NAME><NAME>{}</NAME>{more}</NAME.LIST></LANGUAGENAME.LIST>", esc(&x.name), esc(a)));
             }
             s.push_str(&format!("<CLOSINGBALANCE TYPE=\"Amount\">{}</CLOSINGBALANCE><ISBILLWISEON TYPE=\"Logical\">Yes</ISBILLWISEON>", x.closing));
             if let Some(g) = &x.gstin {

@@ -101,6 +101,13 @@ impl Shared {
 
     /// Link this PC to a business with the one-time code from the web app.
     pub async fn link(&self, server: &str, code: &str) -> Result<String, String> {
+        let name = self.link_quietly(server, code).await?;
+        self.reload.send_modify(|v| *v += 1);
+        Ok(name)
+    }
+
+    /// Link and save, without restarting the running links (the caller restarts them once).
+    async fn link_quietly(&self, server: &str, code: &str) -> Result<String, String> {
         let srv = Server::new(server).map_err(|e| e.to_string())?;
         let reply = srv
             .link(&LinkRequest {
@@ -125,7 +132,6 @@ impl Shared {
             workspace_name: reply.workspace_name.clone(),
         });
         self.store.save(&cfg).map_err(|e| e.to_string())?;
-        self.reload.send_modify(|v| *v += 1);
         Ok(reply.workspace_name)
     }
 
@@ -349,6 +355,26 @@ async fn link_loop(
         });
         if let Some(offer) = orders.update.clone() {
             crate::update::consider(&shared, &server, offer).await;
+        }
+        // The Owner ticked more Tally companies: link this PC to their businesses too, then
+        // restart every link once so the new ones start syncing.
+        if !orders.join.is_empty() {
+            let mut joined = 0;
+            for j in &orders.join {
+                match shared.link_quietly(&link.server, &j.code).await {
+                    Ok(name) => {
+                        tracing::info!(business = %name, "joined a business ticked in Vahikosha");
+                        joined += 1;
+                    }
+                    Err(e) => {
+                        tracing::warn!(business = %j.workspace_name, error = %e, "could not join a business")
+                    }
+                }
+            }
+            if joined > 0 {
+                shared.reload.send_modify(|v| *v += 1);
+                return;
+            }
         }
 
         let mut idle = true;

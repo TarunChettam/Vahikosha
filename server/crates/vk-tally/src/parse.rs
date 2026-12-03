@@ -26,16 +26,17 @@ fn name_of(n: &Node) -> Option<String> {
         .map(str::to_string)
 }
 
-/// A master's first alias: the first name in its language list that is not its own name.
-fn alias_of(n: &Node, name: &str) -> Option<String> {
-    n.child("LANGUAGENAME.LIST")
-        .and_then(|l| l.child("NAME.LIST"))
-        .and_then(|l| {
-            l.all("NAME")
-                .map(|x| x.text.trim())
-                .find(|t| !t.is_empty() && *t != name.trim())
-                .map(str::to_string)
-        })
+/// A master's aliases: the names in its language list other than its own name, in order.
+fn aliases_of(n: &Node, name: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Some(l) = n.child("LANGUAGENAME.LIST").and_then(|l| l.child("NAME.LIST")) {
+        for t in l.all("NAME").map(|x| x.text.trim()) {
+            if !t.is_empty() && t != name.trim() && !out.iter().any(|o| o == t) {
+                out.push(t.to_string());
+            }
+        }
+    }
+    out
 }
 
 fn text(n: &Node, tag: &str) -> Option<String> {
@@ -148,7 +149,8 @@ pub fn ledgers(root: &Node) -> Vec<Ledger> {
             let mail = latest(n, "LEDMAILINGDETAILS.LIST");
             let head = head(n);
             Ledger {
-                alias: alias_of(n, &head.name),
+                alias: aliases_of(n, &head.name).into_iter().next(),
+                aliases: aliases_of(n, &head.name),
                 head,
                 gstin: gst
                     .and_then(|g| text(g, "GSTIN"))

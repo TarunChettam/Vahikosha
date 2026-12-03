@@ -1011,6 +1011,15 @@ fn push_ready(c: &Connection, ws: &str) -> ApiResult<String> {
     Ok(l.company_name.clone().unwrap_or_default())
 }
 
+/// A party code made by Vahikosha (ROUTE-CITY-001): letters and digits in parts joined by '-',
+/// ending in a number. Only such an alias is taken to be the old code when a new one is sent.
+fn looks_like_code(a: &str) -> bool {
+    let parts: Vec<&str> = a.split('-').collect();
+    parts.len() >= 2
+        && parts.last().is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '/'))
+}
+
 /// Queue "create this party's ledger in Tally", with its code as the alias. This is a press of
 /// Push to Tally: callers check tally.approve. Returns the push ID.
 pub fn queue_ledger(tx: &Transaction<'_>, ctx: &WsCtx, pid: &str, company: &str, default_parent: &str) -> ApiResult<String> {
@@ -1077,12 +1086,13 @@ pub async fn push_ledger(State(state): State<AppState>, ctx: WsCtx, Path((_ws, i
                     return Err(ApiError::NotFound);
                 }
                 let company = push_ready(tx, &ws)?;
-                let (code, ledger, alias, parent): (Option<String>, Option<String>, Option<String>, Option<String>) = tx.query_row(
-                    "SELECT p.code, l.name, l.alias, p.tally_parent FROM party p
+                #[allow(clippy::type_complexity)]
+                let (code, ledger, alias, parent, aliases): (Option<String>, Option<String>, Option<String>, Option<String>, Option<String>) = tx.query_row(
+                    "SELECT p.code, l.name, l.alias, p.tally_parent, l.aliases FROM party p
                      LEFT JOIN tally_ledger l ON l.workspace_id = p.workspace_id AND l.guid = p.tally_ledger_guid AND l.deleted_in_tally = 0
                      WHERE p.workspace_id = ?1 AND p.id = ?2",
                     params![ws, id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )?;
                 match ledger {
                     None => {
@@ -1094,11 +1104,17 @@ pub async fn push_ledger(State(state): State<AppState>, ctx: WsCtx, Path((_ws, i
                         if alias.as_deref() == Some(code.as_str()) {
                             return Err(ApiError::BadRequest(format!("Tally already has {code} as this ledger's alias")));
                         }
+                        // Aliases typed in Tally stay; only the old party code is replaced.
+                        let keep: Vec<String> = serde_json::from_str::<Vec<String>>(aliases.as_deref().unwrap_or("[]"))
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|a| *a != code && !(alias.as_deref() == Some(a.as_str()) && looks_like_code(a)))
+                            .collect();
                         let (pid, now) = (new_id(), now_ms());
                         tx.execute(
                             "INSERT INTO tally_push (id, workspace_id, entry_type, entry_id, remote_id, xml, status, requested_by, requested_at, kind, lookup_name)
                              VALUES (?1, ?2, 'party_code', ?3, ?4, ?5, 'queued', ?6, ?7, 'ledger', ?8)",
-                            params![pid, ws, format!("{id}:{code}"), format!("vahikosha-code-{pid}"), vk_tally::push::ledger_alias_alter(&company, &ledger, &code), ctx.auth.user_id, now, ledger],
+                            params![pid, ws, format!("{id}:{code}"), format!("vahikosha-code-{pid}"), vk_tally::push::ledger_alias_alter(&company, &ledger, &code, &keep), ctx.auth.user_id, now, ledger],
                         )
                         .map_err(|e| match ApiError::from(e) {
                             ApiError::Conflict(_) => ApiError::Conflict("this code is already on its way to Tally".into()),

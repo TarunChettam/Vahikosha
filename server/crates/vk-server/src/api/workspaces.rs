@@ -113,6 +113,70 @@ pub async fn update_workspace(
         .await
 }
 
+/// Make a new business in the organisation: its roles, the Owner as a member, and the Owner's
+/// own device attached. The name must be new in the organisation.
+pub(crate) fn insert_workspace(
+    tx: &rusqlite::Connection,
+    org: &str,
+    req: &WorkspaceInput,
+    user_id: &str,
+    device_id: &str,
+) -> ApiResult<String> {
+    let taken: bool = tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM workspace WHERE organisation_id = ?1 AND name = ?2 COLLATE NOCASE)",
+                    params![org, req.name.trim()],
+                    |r| r.get(0),
+                )?;
+    if taken {
+        return Err(ApiError::Conflict(format!(
+            "you already have a company named \"{}\"",
+            req.name.trim()
+        )));
+    }
+    let now = now_ms();
+    let ws_id = new_id();
+    tx.execute(
+        "INSERT INTO workspace (id, organisation_id, name, business_type, gstin, pan, state_code,
+                                            financial_year_start_month, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+        params![
+            ws_id,
+            org,
+            req.name.trim(),
+            req.business_type,
+            clean_upper(&req.gstin),
+            req.pan_or_from_gstin(),
+            req.state_or_from_gstin(),
+            req.financial_year_start_month.unwrap_or(4),
+            now
+        ],
+    )?;
+    let roles = seed_roles(tx, &ws_id)?;
+    tx.execute(
+                    "INSERT INTO workspace_member (id, workspace_id, user_id, role_id, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                    params![new_id(), ws_id, user_id, roles["owner"], now],
+                )?;
+    // The Owner's own, already-approved device joins the new business directly.
+    tx.execute(
+                    "INSERT INTO device_attachment (id, device_id, workspace_id, user_id, status, requested_at, decided_at, decided_by, decision_note, activated_at)
+                     VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?5, ?4, 'Owner device, attached when the business was created', ?5)",
+                    params![new_id(), device_id, ws_id, user_id, now],
+                )?;
+    vk_store::audit::append(
+        tx,
+        &vk_store::audit::AuditEntry {
+            workspace_id: Some(&ws_id),
+            actor_user_id: Some(user_id),
+            actor_device_id: Some(device_id),
+            action: "workspace.created",
+            entity_type: "workspace",
+            entity_id: Some(&ws_id),
+            detail: json!({ "name": req.name.trim() }),
+        },
+    )?;
+    Ok(ws_id)
+}
+
 /// Create another business in the same organisation. Only an Owner of an existing business may do this;
 /// they become Owner of the new one, and their current device is attached to it.
 pub async fn create_workspace(
@@ -134,46 +198,7 @@ pub async fn create_workspace(
                     )
                     .optional()?;
                 let org = org.ok_or(ApiError::Forbidden)?;
-                let taken: bool = tx.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM workspace WHERE organisation_id = ?1 AND name = ?2 COLLATE NOCASE)",
-                    params![org, req.name.trim()],
-                    |r| r.get(0),
-                )?;
-                if taken {
-                    return Err(ApiError::Conflict(format!("you already have a company named \"{}\"", req.name.trim())));
-                }
-                let now = now_ms();
-                let ws_id = new_id();
-                tx.execute(
-                    "INSERT INTO workspace (id, organisation_id, name, business_type, gstin, pan, state_code,
-                                            financial_year_start_month, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
-                    params![ws_id, org, req.name.trim(), req.business_type, clean_upper(&req.gstin), req.pan_or_from_gstin(),
-                            req.state_or_from_gstin(), req.financial_year_start_month.unwrap_or(4), now],
-                )?;
-                let roles = seed_roles(tx, &ws_id)?;
-                tx.execute(
-                    "INSERT INTO workspace_member (id, workspace_id, user_id, role_id, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-                    params![new_id(), ws_id, auth.user_id, roles["owner"], now],
-                )?;
-                // The Owner's own, already-approved device joins the new business directly.
-                tx.execute(
-                    "INSERT INTO device_attachment (id, device_id, workspace_id, user_id, status, requested_at, decided_at, decided_by, decision_note, activated_at)
-                     VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?5, ?4, 'Owner device, attached when the business was created', ?5)",
-                    params![new_id(), auth.device_id, ws_id, auth.user_id, now],
-                )?;
-                vk_store::audit::append(
-                    tx,
-                    &vk_store::audit::AuditEntry {
-                        workspace_id: Some(&ws_id),
-                        actor_user_id: Some(&auth.user_id),
-                        actor_device_id: Some(&auth.device_id),
-                        action: "workspace.created",
-                        entity_type: "workspace",
-                        entity_id: Some(&ws_id),
-                        detail: json!({ "name": req.name.trim() }),
-                    },
-                )?;
+                let ws_id = insert_workspace(tx, &org, &req, &auth.user_id, &auth.device_id)?;
                 Ok(Json(json!({ "id": ws_id, "name": req.name.trim() })))
             })
         })
