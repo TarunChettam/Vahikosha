@@ -134,14 +134,22 @@ pub async fn create_workspace(
                     )
                     .optional()?;
                 let org = org.ok_or(ApiError::Forbidden)?;
+                let taken: bool = tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM workspace WHERE organisation_id = ?1 AND name = ?2 COLLATE NOCASE)",
+                    params![org, req.name.trim()],
+                    |r| r.get(0),
+                )?;
+                if taken {
+                    return Err(ApiError::Conflict(format!("you already have a company named \"{}\"", req.name.trim())));
+                }
                 let now = now_ms();
                 let ws_id = new_id();
                 tx.execute(
                     "INSERT INTO workspace (id, organisation_id, name, business_type, gstin, pan, state_code,
                                             financial_year_start_month, created_at, updated_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
-                    params![ws_id, org, req.name.trim(), req.business_type, clean_upper(&req.gstin), clean_upper(&req.pan),
-                            req.state_code, req.financial_year_start_month.unwrap_or(4), now],
+                    params![ws_id, org, req.name.trim(), req.business_type, clean_upper(&req.gstin), req.pan_or_from_gstin(),
+                            req.state_or_from_gstin(), req.financial_year_start_month.unwrap_or(4), now],
                 )?;
                 let roles = seed_roles(tx, &ws_id)?;
                 tx.execute(

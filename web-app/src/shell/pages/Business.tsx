@@ -1,6 +1,6 @@
 import { FormEvent, useEffect, useState } from "react";
 import { bridge, BridgeError } from "../../bridge";
-import { Banner, Button, Card, Field, Loading, PageHeader, Select, TextInput } from "../../ui/kit";
+import { Banner, Button, Card, Dialog, Field, Loading, PageHeader, Select, TextInput } from "../../ui/kit";
 import { gstinError, MONTHS, panError, STATES, stateFromGstin } from "../../validate";
 import { useSession } from "../session";
 import { useLoad } from "../useLoad";
@@ -57,16 +57,17 @@ export function Business() {
   return (
     <div className="page">
       <PageHeader title="Profile & Business" subtitle="Details used on documents, GST checks and the financial year." />
+      {s.workspace.role_code === "owner" ? <Companies /> : null}
       {error ? <Banner tone="danger">{error}</Banner> : null}
       {!form ? (
         <Loading />
       ) : (
-        <Card title="Business details">
+        <Card title={`${s.workspace.name}: company details`}>
           <form className="form" onSubmit={save} noValidate style={{ maxWidth: 760 }}>
             {msg ? <Banner tone={msg.tone}>{msg.text}</Banner> : null}
             {!canEdit ? <Banner tone="info">You can view these details. Only people allowed to edit the business profile can change them.</Banner> : null}
             <fieldset disabled={!canEdit || busy} style={{ border: 0, padding: 0, margin: 0, display: "grid", gap: 16 }}>
-              <Field label="Business name" required error={errors.name}>
+              <Field label="Company name" required error={errors.name}>
                 {(p) => <TextInput {...p} value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} maxLength={200} />}
               </Field>
               <div className="form-row">
@@ -131,5 +132,131 @@ export function Business() {
         </Card>
       )}
     </div>
+  );
+}
+
+/** The Owner's companies, and "Add a company": each company has its own GSTIN, PAN and Tally
+ *  company (Tarun, 3 Dec 2026: two GST companies plus Cash). */
+function Companies() {
+  const s = useSession();
+  const [open, setOpen] = useState(false);
+  const [made, setMade] = useState<{ id: string; name: string } | null>(null);
+  return (
+    <Card
+      title="Your companies"
+      actions={<Button icon="add" onClick={() => (setOpen(true), setMade(null))}>Add a company</Button>}
+    >
+      <p className="cell-sub">Each company has its own GSTIN, PAN, Tally company and people. All companies adds them up.</p>
+      {made ? (
+        <Banner tone="success" action={<Button size="sm" onClick={() => s.openCompany(made.id, "tally")}>Open {made.name}</Button>}>
+          {made.name} is added. Open it to connect its Tally company and add its people.
+        </Banner>
+      ) : null}
+      <ul className="company-list">
+        {s.sameOrg.map((w) => (
+          <li key={w.id}>
+            <span className="cell-main">{w.name}</span>
+            {w.id === s.workspaceId ? <span className="cell-sub">Open now</span> : <Button size="sm" variant="ghost" onClick={() => s.openCompany(w.id, "business")}>Open</Button>}
+          </li>
+        ))}
+      </ul>
+      <AddCompany open={open} onClose={() => setOpen(false)} onMade={(c) => (setMade(c), setOpen(false))} />
+    </Card>
+  );
+}
+
+function AddCompany({ open, onClose, onMade }: { open: boolean; onClose: () => void; onMade: (c: { id: string; name: string }) => void }) {
+  const s = useSession();
+  const blank = { name: "", gstin: "", pan: "", state: "", type: "trader", fy: 4 };
+  const [f, setF] = useState(blank);
+  const [errors, setErrors] = useState<Record<string, string | null>>({});
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  useEffect(() => {
+    if (open) (setF(blank), setErrors({}), setErr(null));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+  async function save() {
+    const taken = s.sameOrg.some((w) => w.name.trim().toLowerCase() === f.name.trim().toLowerCase());
+    const errs = {
+      name: !f.name.trim() ? "Enter the company name as on its GST certificate." : taken ? "You already have a company with this name." : null,
+      gstin: gstinError(f.gstin),
+      pan: panError(f.pan),
+    };
+    setErrors(errs);
+    if (Object.values(errs).some(Boolean)) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      const g = f.gstin.trim().toUpperCase() || null;
+      const out = await bridge.api<{ id: string; name: string }>("POST", "/workspaces", {
+        name: f.name.trim(),
+        business_type: f.type,
+        gstin: g,
+        pan: f.pan.trim().toUpperCase() || (g ? g.slice(2, 12) : null),
+        state_code: f.state || (g ? g.slice(0, 2) : null),
+        financial_year_start_month: f.fy,
+      });
+      await s.refreshMe();
+      onMade(out);
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <Dialog open={open} title="Add a company" onClose={onClose}
+      footer={<><Button variant="ghost" onClick={onClose}>Cancel</Button><Button variant="primary" busy={busy} onClick={() => void save()}>Add company</Button></>}>
+      {err ? <Banner tone="danger">{err}</Banner> : null}
+      <div className="form">
+        <Field label="Company name" required error={errors.name}>
+          {(p) => <TextInput {...p} value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} maxLength={200} autoFocus />}
+        </Field>
+        <div className="form-row">
+          <Field label="GSTIN" error={errors.gstin} hint="Leave empty for a company without GST, such as Cash.">
+            {(p) => (
+              <TextInput {...p} className="input mono" maxLength={15} value={f.gstin}
+                onChange={(e) => {
+                  const g = e.target.value.toUpperCase();
+                  const st = stateFromGstin(g);
+                  setF({ ...f, gstin: g, state: st ?? f.state, pan: st && !f.pan ? g.slice(2, 12) : f.pan });
+                }} />
+            )}
+          </Field>
+          <Field label="PAN" error={errors.pan}>
+            {(p) => <TextInput {...p} className="input mono" maxLength={10} value={f.pan} onChange={(e) => setF({ ...f, pan: e.target.value.toUpperCase() })} />}
+          </Field>
+        </div>
+        <div className="form-row">
+          <Field label="State">
+            {(p) => (
+              <Select {...p} value={f.state} onChange={(e) => setF({ ...f, state: e.target.value })}>
+                <option value="">Choose a state</option>
+                {STATES.map(([c, n]) => <option key={c} value={c}>{c} · {n}</option>)}
+              </Select>
+            )}
+          </Field>
+          <Field label="Type of business">
+            {(p) => (
+              <Select {...p} value={f.type} onChange={(e) => setF({ ...f, type: e.target.value })}>
+                <option value="trader">Trader</option>
+                <option value="distributor">Distributor or dealer</option>
+                <option value="manufacturer">Manufacturer</option>
+                <option value="service">Service business</option>
+                <option value="other">Other</option>
+              </Select>
+            )}
+          </Field>
+        </div>
+        <Field label="Financial year starts in">
+          {(p) => (
+            <Select {...p} value={f.fy} onChange={(e) => setF({ ...f, fy: Number(e.target.value) })}>
+              {MONTHS.map((m, i) => <option key={m} value={i + 1}>{m}</option>)}
+            </Select>
+          )}
+        </Field>
+      </div>
+    </Dialog>
   );
 }

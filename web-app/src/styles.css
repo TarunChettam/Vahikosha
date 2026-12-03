@@ -545,3 +545,13 @@ button.chip:hover { filter: brightness(0.97); }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) .pub-price { color: #FFF5DF; }
 }
+
+/* First-time setup: one block per company */
+.setup-co { border: var(--vk-border-thin) solid var(--vk-color-border); border-radius: var(--vk-radius-md); padding: var(--vk-space-4); margin: 0; display: grid; gap: 16px; min-width: 0; }
+.setup-co-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.setup-co-head { font: var(--vk-type-subsection); margin: 8px 0 0; }
+.setup-co .setup-co-head { margin: 0; }
+.input-and-button { display: flex; gap: var(--vk-space-2); align-items: stretch; min-width: 0; }
+.input-and-button .input { flex: 1; min-width: 0; }
+.company-list { list-style: none; margin: var(--vk-space-3) 0 0; padding: 0; border-top: var(--vk-border-thin) solid var(--vk-color-border); }
+.company-list li { display: flex; align-items: center; justify-content: space-between; gap: var(--vk-space-3); min-height: 48px; border-bottom: var(--vk-border-thin) solid var(--vk-color-border); }

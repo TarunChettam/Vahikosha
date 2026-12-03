@@ -242,6 +242,150 @@ async fn a_collector_of_one_company_sees_only_that_company() {
     assert_eq!(st, StatusCode::NOT_FOUND);
 }
 
+/// Tarun, 3 Dec 2026: a party code (route code - city - count) goes to Tally as the ledger's
+/// alias; a new party can be made in the ticked companies at once, with its ledger created in
+/// each on a press by the Owner or an Accountant; the same code never goes to two parties.
+#[tokio::test]
+async fn party_code_new_party_in_two_companies_and_ledger_with_alias() {
+    let t = three().await;
+    let b = &t.b;
+    let push_on = |ws: String| async move {
+        let (st, v) = b.h.call(axum::http::Method::PUT, &format!("/w/{ws}/tally/push"), Some(&b.owner), Some(json!({ "enabled": true }))).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+    };
+    push_on(b.ws.clone()).await;
+    push_on(t.vamana.clone()).await;
+
+    // The next free code for a route and city.
+    let (st, v) = b.get("/party-code?route=r1&city=Mysuru", &b.owner).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["code"], "R1-MYSURU-001");
+
+    // No company ticked: refused.
+    let party = json!({ "name": "Sri Ram Traders", "route_code": "R1", "city": "Mysuru", "code": "r1 mysuru 001", "phone": "9876500001" });
+    let (st, _) = b.post("/parties/in-companies", &b.owner, json!({ "party": party, "companies": [] })).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Made in Demo Traders and Vamana, with "Create ledger in Tally" ticked by the Owner.
+    let (st, v) = b.post("/parties/in-companies", &b.owner, json!({ "party": party, "companies": [b.ws, t.vamana], "create_ledger": true })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["code"], "R1-MYSURU-001");
+    let rows = v["parties"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|r| r["ledger"] == "queued"), "{v}");
+    let here = rows.iter().find(|r| r["company"]["id"] == b.ws.as_str()).unwrap()["id"].as_str().unwrap().to_string();
+
+    // The copies are one party in All companies.
+    let (_, c) = b.get(&format!("/companies/parties/{here}"), &b.owner).await;
+    assert_eq!(c["members"].as_array().unwrap().len(), 2, "{c}");
+
+    // The next code counts on; the same code is refused for another party, in any company.
+    let (_, v) = b.get("/party-code?route=R1&city=MYSURU", &b.owner).await;
+    assert_eq!(v["code"], "R1-MYSURU-002");
+    let (st, v) = b.h.post(&format!("/w/{}/parties", t.cash), Some(&b.owner), json!({ "name": "Other Shop", "code": "R1-MYSURU-001" })).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert!(v["message"].as_str().unwrap_or(&v.to_string()).contains("Sri Ram Traders"), "{v}");
+
+    // The connector creates the ledger in Tally with the code as its alias; the sync reads it back.
+    assert_eq!(vk_connector::push::run(&b.pc.client, &b.pc.server).await.unwrap(), 1);
+    assert!(b.tally.with(|m| m.masters.iter().any(|x| x.name == "Sri Ram Traders" && x.alias.as_deref() == Some("R1-MYSURU-001"))));
+    assert_eq!(b.sync().await["status"], "ok");
+    let p = b.party("Sri Ram Traders").await;
+    assert_eq!(p["tally"]["linked"], true, "{p}");
+    assert_eq!(p["code"], "R1-MYSURU-001");
+    assert_eq!(p["code_in_tally"], "R1-MYSURU-001");
+
+    // An existing Tally party gets a code, and Push to Tally rewrites its ledger's alias.
+    let ganesh = b.party("Ganesh Agencies").await;
+    let gid = ganesh["id"].as_str().unwrap();
+    let (st, v) = b.patch(&format!("/parties/{gid}"), &b.owner, json!({ "version": ganesh["version"], "route_code": "R2", "city": "Mysuru", "code": "R2-MYSURU-001" })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(b.tally.with(|m| m.masters.iter().any(|x| x.name == "Ganesh Agencies" && x.alias.is_none())), "nothing goes to Tally without a press");
+    let (st, v) = b.post(&format!("/parties/{gid}/push-ledger"), &b.owner, json!({})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["what"], "code");
+    assert_eq!(vk_connector::push::run(&b.pc.client, &b.pc.server).await.unwrap(), 1);
+    assert!(b.tally.with(|m| m.masters.iter().any(|x| x.name == "Ganesh Agencies" && x.alias.as_deref() == Some("R2-MYSURU-001"))));
+    assert_eq!(b.sync().await["status"], "ok");
+    assert_eq!(b.party("Ganesh Agencies").await["code_in_tally"], "R2-MYSURU-001");
+    let (st, _) = b.post(&format!("/parties/{gid}/push-ledger"), &b.owner, json!({})).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "already in Tally");
+}
+
+#[tokio::test]
+async fn a_ledger_ticked_by_a_salesperson_waits_for_the_owner() {
+    let b = Books::new().await;
+    let (st, v) = b.put("/tally/push", &b.owner, json!({ "enabled": true })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (_, token) = b.member("sita", "Sita", "salesperson").await;
+    let (st, v) = b
+        .post("/parties/in-companies", &token, json!({ "party": { "name": "Hosa Angadi", "city": "Mandya" }, "companies": [b.ws], "create_ledger": true }))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["parties"][0]["ledger"], "waiting");
+    let pid = v["parties"][0]["id"].as_str().unwrap().to_string();
+    let (_, q) = b.get("/tally/pushes", &b.owner).await;
+    assert_eq!(q["pushes"].as_array().unwrap().len(), 0, "nothing queued: {q}");
+    let p = b.party("Hosa Angadi").await;
+    assert_eq!(p["ledger_waiting"], true, "{p}");
+
+    // She cannot press Push to Tally; the Owner can.
+    let (st, _) = b.post(&format!("/parties/{pid}/push-ledger"), &token, json!({})).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, v) = b.post(&format!("/parties/{pid}/push-ledger"), &b.owner, json!({})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["what"], "ledger");
+    assert_eq!(b.party("Hosa Angadi").await["ledger_waiting"], false);
+    let (st, _) = b.post(&format!("/parties/{pid}/push-ledger"), &b.owner, json!({})).await;
+    assert_eq!(st, StatusCode::CONFLICT, "already on its way");
+}
+
+#[tokio::test]
+async fn first_setup_can_make_several_companies() {
+    let h = common::Harness::new();
+    let mut dev = common::Device::new();
+    let (st, v) = h
+        .post("/setup", None, json!({
+            "organisation_name": "Chittam Group",
+            "workspace": { "name": "Chittam Enterprises" },
+            "more_workspaces": [{ "name": "Vamana Enterprises", "gstin": "27AAPFU0939F1ZV" }, { "name": "Cash" }],
+            "owner": { "login_id": "Owner", "display_name": "Tarun", "password": "owner password 1" },
+            "device": dev.info("Office PC", "windows"),
+            "signature": dev.sign(&format!("vahikosha-pair-v1:SETUP:{}", dev.public_key())),
+        }))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    dev.id = Some(v["device_id"].as_str().unwrap().to_string());
+    let (token, _) = h.owner_full_token(&dev).await;
+    let (_, me) = h.get("/me", &token).await;
+    let names: Vec<&str> = me["workspaces"].as_array().unwrap().iter().map(|w| w["name"].as_str().unwrap()).collect();
+    assert_eq!(names.len(), 3, "{me}");
+    for n in ["Chittam Enterprises", "Vamana Enterprises", "Cash"] {
+        assert!(names.contains(&n), "{me}");
+    }
+    let orgs: std::collections::HashSet<&str> = me["workspaces"].as_array().unwrap().iter().map(|w| w["organisation_id"].as_str().unwrap()).collect();
+    assert_eq!(orgs.len(), 1);
+    let vam = me["workspaces"].as_array().unwrap().iter().find(|w| w["name"] == "Vamana Enterprises").unwrap();
+    assert_eq!(vam["role_code"], "owner");
+    let (_, w) = h.get(&format!("/w/{}", vam["id"].as_str().unwrap()), &token).await;
+    assert_eq!(w["gstin"], "27AAPFU0939F1ZV");
+    assert_eq!(w["pan"], "AAPFU0939F");
+
+    // Two companies with one name are refused.
+    let h2 = common::Harness::new();
+    let mut d2 = common::Device::new();
+    let (st, _) = h2
+        .post("/setup", None, json!({
+            "organisation_name": "G", "workspace": { "name": "Cash" }, "more_workspaces": [{ "name": "cash" }],
+            "owner": { "login_id": "Owner", "display_name": "T", "password": "owner password 1" },
+            "device": d2.info("Office PC", "windows"),
+            "signature": d2.sign(&format!("vahikosha-pair-v1:SETUP:{}", d2.public_key())),
+        }))
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let _ = &mut d2;
+}
+
 /// Three companies for screenshots of the web app (not part of the normal test run).
 /// Run: cargo test -p vk-server --test companies demo -- --ignored --nocapture
 /// Serves the API on 127.0.0.1:8480 for 20 minutes; tokens go to $VK_SCREENS_OUT.

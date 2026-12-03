@@ -73,6 +73,7 @@ impl MasterKind {
                     "LEDGERMOBILE",
                     "EMAIL",
                     "BILLALLOCATIONS",
+                    "LANGUAGENAME",
                 ]);
                 match product {
                     Product::TallyPrime => {

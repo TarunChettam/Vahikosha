@@ -118,6 +118,9 @@ pub fn router(state: AppState) -> Router {
         .route("/money/offline-pack", get(money::offline_pack))
         .route("/parties", get(parties::list_parties).post(parties::create_party))
         .route("/parties/{id}", get(parties::get_party).patch(parties::update_party))
+        .route("/parties/in-companies", post(parties::create_in_companies))
+        .route("/parties/{id}/push-ledger", post(parties::push_ledger))
+        .route("/party-code", get(parties::suggest_code))
         .route("/parties/{id}/contacts", post(parties::add_contact))
         .route("/parties/{id}/contacts/{cid}", patch(parties::update_contact))
         .route("/parties/{id}/bills", get(parties::party_bills))
@@ -355,6 +358,14 @@ pub fn clean_upper(v: &Option<String>) -> Option<String> {
 }
 
 impl WorkspaceInput {
+    /// The PAN as given, else the one inside the GSTIN.
+    pub fn pan_or_from_gstin(&self) -> Option<String> {
+        clean_upper(&self.pan).or_else(|| clean_upper(&self.gstin).and_then(|g| g.get(2..12).map(str::to_string)))
+    }
+    /// The state as given, else the GSTIN's first two digits.
+    pub fn state_or_from_gstin(&self) -> Option<String> {
+        self.state_code.clone().filter(|s| !s.trim().is_empty()).or_else(|| clean_upper(&self.gstin).and_then(|g| g.get(0..2).map(str::to_string)))
+    }
     pub fn validate(&self) -> ApiResult<()> {
         if self.name.trim().is_empty() || self.name.len() > 200 {
             return Err(ApiError::BadRequest(

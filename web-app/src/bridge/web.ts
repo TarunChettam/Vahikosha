@@ -209,6 +209,7 @@ export const webBridge: Bridge = {
         organisation_name: req.organisation_name,
         server_name: req.server_name,
         workspace: req.workspace,
+        more_workspaces: req.more_workspaces ?? [],
         owner: {
           login_id: req.owner_login_id,
           display_name: req.owner_display_name,

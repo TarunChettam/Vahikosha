@@ -30,6 +30,8 @@ pub struct Master {
     pub qty: Option<String>,
     /// Stock items: more XML inside the item, as Tally writes it (price lists, GST details).
     pub extra: String,
+    /// Ledgers: the alias (second name), as Tally keeps it in LANGUAGENAME.LIST.
+    pub alias: Option<String>,
     pub deleted: bool,
 }
 
@@ -117,6 +119,7 @@ impl Model {
             opening_bill: None,
             qty: None,
             extra: String::new(),
+            alias: None,
             deleted: false,
         });
         self.masters.last_mut().unwrap()
@@ -410,6 +413,23 @@ fn import(m: &mut Model, req: &str) -> Result<String, axum::http::StatusCode> {
             .replace("&quot;", "\"")
             .replace("&amp;", "&")
     };
+    // The second NAME in the language list is the alias.
+    let alias_in = |req: &str| -> Option<String> {
+        let list = between(req, "<NAME.LIST", "</NAME.LIST>")?;
+        list.split("<NAME>").nth(2).and_then(|x| x.split('<').next()).map(unesc)
+    };
+    if req.contains("<ID>All Masters</ID>") && req.contains("ACTION=\"Alter\"") {
+        let name = unesc(between(req, "<LEDGER NAME=\"", "\"").unwrap_or_default());
+        let alias = alias_in(req);
+        let Some(i) = m.masters.iter().position(|x| x.tag == "LEDGER" && x.name == name && !x.deleted) else {
+            return Ok(format!("<RESPONSE><CREATED>0</CREATED><ALTERED>0</ALTERED><ERRORS>1</ERRORS><LINEERROR>Ledger '{}' does not exist!</LINEERROR></RESPONSE>", esc(&name)));
+        };
+        let alter = m.bump();
+        let x = &mut m.masters[i];
+        x.alias = alias;
+        x.alter_id = alter;
+        return Ok("<RESPONSE><CREATED>0</CREATED><ALTERED>1</ALTERED><DELETED>0</DELETED><ERRORS>0</ERRORS></RESPONSE>".into());
+    }
     if req.contains("<ID>All Masters</ID>") {
         let name = unesc(between(req, "<NAME>", "<").unwrap_or_default());
         let parent = unesc(between(req, "<PARENT>", "<").unwrap_or_default());
@@ -426,8 +446,10 @@ fn import(m: &mut Model, req: &str) -> Result<String, axum::http::StatusCode> {
             ));
         }
         let gstin = between(req, "<PARTYGSTIN>", "<").map(unesc);
+        let alias = alias_in(req);
         let x = m.add_master("LEDGER", &name, &parent);
         x.gstin = gstin;
+        x.alias = alias;
         let id = x.master_id;
         if m.lose_import_reply {
             return Err(axum::http::StatusCode::BAD_GATEWAY);
@@ -500,6 +522,9 @@ fn master_xml(x: &Master, flavor: Flavor) -> String {
     );
     match x.tag {
         "LEDGER" => {
+            if let Some(a) = &x.alias {
+                s.push_str(&format!("<LANGUAGENAME.LIST><NAME.LIST TYPE=\"String\"><NAME>{}</NAME><NAME>{}</NAME></NAME.LIST></LANGUAGENAME.LIST>", esc(&x.name), esc(a)));
+            }
             s.push_str(&format!("<CLOSINGBALANCE TYPE=\"Amount\">{}</CLOSINGBALANCE><ISBILLWISEON TYPE=\"Logical\">Yes</ISBILLWISEON>", x.closing));
             if let Some(g) = &x.gstin {
                 match flavor {

@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use vk_store::clock::now_ms;
 use vk_store::ids::new_id;
-use vk_tally::push::{DraftBill, DraftLine, LedgerDraft, VoucherDraft, explain_error, ledger_import, voucher_import};
+use vk_tally::push::{DraftBill, DraftLine, VoucherDraft, explain_error, voucher_import};
 
 use super::books::{self, PartyScope};
 use super::followups::client_id;
@@ -894,12 +894,7 @@ pub async fn push_entry(State(state): State<AppState>, ctx: WsCtx, Path((_ws, id
                     match party_ledger_name(tx, &ws, &pid)? {
                         Some(n) => Some(n),
                         None => {
-                            let (name, parent, gstin, state_, address, pincode, phone, email, days): PartyForLedger =
-                                tx.query_row(
-                                    "SELECT name, tally_parent, gstin, state, address, pincode, phone, email, credit_days FROM party WHERE id = ?1 AND workspace_id = ?2",
-                                    params![pid, ws],
-                                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
-                                )?;
+                            let name: String = tx.query_row("SELECT name FROM party WHERE id = ?1 AND workspace_id = ?2", params![pid, ws], |r| r.get(0))?;
                             let earlier: Option<(String, String)> = tx
                                 .query_row(
                                     "SELECT id, status FROM tally_push WHERE workspace_id = ?1 AND entry_type = ?2 AND entry_id = ?3
@@ -912,19 +907,8 @@ pub async fn push_entry(State(state): State<AppState>, ctx: WsCtx, Path((_ws, id
                                 Some((_, s)) if s == "created" => {}
                                 Some((lid, _)) => depends_on = Some(lid),
                                 None => {
-                                    let lid = new_id();
-                                    let draft = LedgerDraft {
-                                        name: name.clone(),
-                                        parent: parent.unwrap_or_else(|| if kind == "payment" { "Sundry Creditors".into() } else { "Sundry Debtors".into() }),
-                                        gstin, state: state_, address, pincode, mobile: phone, email, credit_days: days,
-                                    };
-                                    tx.execute(
-                                        "INSERT INTO tally_push (id, workspace_id, entry_type, entry_id, remote_id, xml, status, requested_by, requested_at, kind, lookup_name)
-                                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, ?8, 'ledger', ?9)",
-                                        params![lid, ws, LEDGER_TYPE, pid, format!("vahikosha-ledger-{lid}"), ledger_import(&company, &draft), ctx.auth.user_id, now, name],
-                                    )?;
-                                    ctx.audit(tx, "tally.ledger_push_requested", "party", Some(&pid), json!({ "name": name, "parent": draft.parent }))?;
-                                    depends_on = Some(lid);
+                                    let default_parent = if kind == "payment" { "Sundry Creditors" } else { "Sundry Debtors" };
+                                    depends_on = Some(super::parties::queue_ledger(tx, &ctx, &pid, &company, default_parent)?);
                                 }
                             }
                             Some(name)
@@ -1185,8 +1169,6 @@ pub type ReceivedNotInTally = (HashMap<String, i64>, HashMap<(String, String), i
 
 /// A party's details for its new Tally ledger: name, parent group, GSTIN, state, address,
 /// pincode, phone, email, credit days.
-type PartyForLedger = (String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<i64>);
-
 /// Receipts saved in Vahikosha that Tally does not show yet (waiting, checked, on their way, or
 /// pushed but not in the copy until the next sync): per party, and per party and bill.
 pub fn received_not_in_tally(c: &Connection, ws: &str) -> rusqlite::Result<ReceivedNotInTally> {

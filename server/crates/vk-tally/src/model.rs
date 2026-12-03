@@ -63,6 +63,10 @@ pub struct Ledger {
     pub is_billwise: bool,
     pub credit_period: Option<String>,
     pub opening_bills: Vec<BillRef>,
+    /// The ledger's alias (its second name in Tally), where it has one. Vahikosha writes the
+    /// party code here, on a press of Push to Tally only.
+    #[serde(default)]
+    pub alias: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
