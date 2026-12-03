@@ -42,6 +42,10 @@ pub enum KeyError {
 
 const DB_KEY_FILE: &str = "db.key";
 const RECOVERY_FILE: &str = "db.key.recovery.json";
+/// A key handed over by the Windows setup program when it moves an existing server into the
+/// Windows service. Machine-protected; taken over (and deleted) at the service's first start.
+pub const HANDOVER_FILE: &str = "db.key.handover";
+const HANDOVER_PURPOSE: &str = "vahikosha-db-key-handover-v1";
 
 pub struct KeyStore {
     dir: PathBuf,
@@ -71,6 +75,23 @@ impl KeyStore {
         }
         fs::create_dir_all(&self.dir)?;
         let path = self.dir.join(DB_KEY_FILE);
+        let handover = self.dir.join(HANDOVER_FILE);
+        if handover.exists() {
+            let blob = fs::read(&handover)?;
+            let raw =
+                vk_protect::unprotect_for_machine(&blob, HANDOVER_PURPOSE, self.allow_insecure)
+                    .map_err(|_| KeyError::Unprotect)?;
+            let bytes: [u8; 32] = raw.try_into().map_err(|_| KeyError::Unprotect)?;
+            let key = DbKey::from_bytes(bytes);
+            // Re-protect under this account first; only then remove the handover copy.
+            let blob = platform::protect(key.as_bytes(), self.allow_insecure)?;
+            let tmp = self.dir.join("db.key.new");
+            fs::write(&tmp, &blob)?;
+            fs::rename(&tmp, &path)?;
+            fs::remove_file(&handover)?;
+            tracing::info!("database key taken over from the setup program");
+            return Ok(key);
+        }
         if path.exists() {
             let blob = fs::read(&path)?;
             let raw = platform::unprotect(&blob, self.allow_insecure)?;
@@ -108,6 +129,45 @@ impl KeyStore {
             serde_json::to_vec_pretty(&wrapped).map_err(|e| KeyError::Format(e.to_string()))?,
         )?;
         Ok(code)
+    }
+
+    /// Read the key that already exists (never makes a new one): from `key_file` (64 hex
+    /// characters, as written by make-key) when given, otherwise from this folder's protected
+    /// db.key under the current account.
+    pub fn load_existing(&self, key_file: Option<&Path>) -> Result<DbKey, KeyError> {
+        if let Some(f) = key_file {
+            let text = fs::read_to_string(f)?;
+            let raw = hex::decode(text.trim()).map_err(|_| KeyError::Unprotect)?;
+            let bytes: [u8; 32] = raw.try_into().map_err(|_| KeyError::Unprotect)?;
+            return Ok(DbKey::from_bytes(bytes));
+        }
+        let path = self.dir.join(DB_KEY_FILE);
+        if !path.exists() {
+            return Err(KeyError::Format(format!(
+                "no database key at {}; pass --key-file",
+                path.display()
+            )));
+        }
+        let raw = platform::unprotect(&fs::read(&path)?, self.allow_insecure)?;
+        let bytes: [u8; 32] = raw.try_into().map_err(|_| KeyError::Unprotect)?;
+        Ok(DbKey::from_bytes(bytes))
+    }
+
+    /// Write the handover copy of `key` into the data folder `to_data_dir`, for the Windows
+    /// service to take over at its first start.
+    pub fn write_handover(
+        to_data_dir: &Path,
+        key: &DbKey,
+        allow_insecure: bool,
+    ) -> Result<(), KeyError> {
+        let to_dir = to_data_dir.join("keys");
+        let to_dir = to_dir.as_path();
+        fs::create_dir_all(to_dir)?;
+        let blob =
+            vk_protect::protect_for_machine(key.as_bytes(), HANDOVER_PURPOSE, allow_insecure)
+                .map_err(|e| KeyError::Protect(e.to_string()))?;
+        fs::write(to_dir.join(HANDOVER_FILE), blob)?;
+        Ok(())
     }
 
     pub fn open_recovery(path: &Path, code: &str) -> Result<DbKey, KeyError> {
@@ -354,6 +414,26 @@ mod tests {
             KeyStore::open_recovery(&ks.recovery_file(), "00000-00000-00000-00000-00000-00000"),
             Err(KeyError::WrongRecoveryCode)
         ));
+    }
+
+    #[test]
+    fn handover_is_taken_over_once() {
+        let old = tempfile::tempdir().unwrap();
+        let new = tempfile::tempdir().unwrap();
+        let k1 = KeyStore::new(old.path(), true).load_or_create().unwrap();
+        let k = KeyStore::new(old.path(), true).load_existing(None).unwrap();
+        assert_eq!(k.as_bytes(), k1.as_bytes());
+        KeyStore::write_handover(new.path(), &k, true).unwrap();
+        let ks = KeyStore::new(new.path(), true);
+        assert_eq!(ks.load_or_create().unwrap().as_bytes(), k1.as_bytes());
+        assert!(!new.path().join("keys").join(HANDOVER_FILE).exists());
+        assert_eq!(ks.load_or_create().unwrap().as_bytes(), k1.as_bytes());
+        let empty = tempfile::tempdir().unwrap();
+        assert!(
+            KeyStore::new(empty.path(), true)
+                .load_existing(None)
+                .is_err()
+        );
     }
 
     #[test]

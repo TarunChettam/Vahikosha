@@ -5,6 +5,8 @@
 //!   vahikosha-connector install      (Windows, as administrator)
 //!       install as a Windows service that starts with Windows and restarts if it stops
 //!   vahikosha-connector uninstall
+//!   vahikosha-connector set-address URL [--data DIR]
+//!       the Vahikosha address the link form starts with (the setup program sets it)
 //!   vahikosha-connector make-release-key --out DIR
 //!   vahikosha-connector sign-release --key FILE --file EXE --version V --url URL
 //!       for Vahikosha releases: prints the update offer the server hands to connectors
@@ -79,6 +81,33 @@ fn main() {
         Some("uninstall") => service::uninstall(),
         #[cfg(windows)]
         Some("service") => service::start(),
+        Some("set-address") => {
+            let Some(url) = args.get(1).filter(|a| !a.starts_with("--")) else {
+                eprintln!("usage: vahikosha-connector set-address URL [--data DIR]");
+                std::process::exit(2);
+            };
+            let dir = arg(&args, "--data")
+                .map(PathBuf::from)
+                .unwrap_or_else(config::default_dir);
+            let address = match config::normalise_address(url) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(2);
+                }
+            };
+            let store = config::Store::new(&dir, cfg!(not(windows)));
+            let mut cfg = store.load().unwrap_or_else(|e| {
+                eprintln!("{e}");
+                std::process::exit(1)
+            });
+            cfg.server_address = Some(address.clone());
+            if let Err(e) = store.save(&cfg) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+            println!("Vahikosha address set to {address}");
+        }
         Some("make-release-key") => release::make_key(&need(&args, "--out")),
         Some("sign-release") => release::sign(
             &need(&args, "--key"),

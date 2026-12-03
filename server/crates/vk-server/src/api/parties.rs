@@ -26,22 +26,34 @@ use crate::perms::Scope;
 use crate::state::AppState;
 use crate::ws::WsCtx;
 
-pub const ROLES: &[&str] = &["customer", "dealer", "supplier", "transporter", "service_partner"];
+pub const ROLES: &[&str] = &[
+    "customer",
+    "dealer",
+    "supplier",
+    "transporter",
+    "service_partner",
+];
 
 fn trimmed(v: &Option<String>, max: usize) -> ApiResult<Option<String>> {
     match v.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         None => Ok(None),
-        Some(s) if s.chars().count() > max => Err(ApiError::BadRequest(format!("keep it under {max} characters"))),
+        Some(s) if s.chars().count() > max => Err(ApiError::BadRequest(format!(
+            "keep it under {max} characters"
+        ))),
         Some(s) => Ok(Some(s.to_string())),
     }
 }
 
 fn digits_ok(v: &Option<String>) -> bool {
     // An empty box means "no number".
-    v.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none_or(|s| {
-        let d: String = s.chars().filter(char::is_ascii_digit).collect();
-        (6..=15).contains(&d.len()) && s.chars().all(|c| c.is_ascii_digit() || " +-()".contains(c))
-    })
+    v.as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none_or(|s| {
+            let d: String = s.chars().filter(char::is_ascii_digit).collect();
+            (6..=15).contains(&d.len())
+                && s.chars().all(|c| c.is_ascii_digit() || " +-()".contains(c))
+        })
 }
 
 // ---------- making parties from Tally ----------
@@ -68,7 +80,10 @@ pub fn refresh_from_tally(tx: &Transaction<'_>, ws: &str, now: i64) -> rusqlite:
         params![ws, now],
     )?;
     let mut made = 0;
-    for (reserved, role) in [("Sundry Debtors", "customer"), ("Sundry Creditors", "supplier")] {
+    for (reserved, role) in [
+        ("Sundry Debtors", "customer"),
+        ("Sundry Creditors", "supplier"),
+    ] {
         let sql = format!(
             "SELECT l.guid, l.name, l.parent FROM tally_ledger l
              WHERE l.workspace_id = ?1 AND l.deleted_in_tally = 0 AND l.name IN ({})
@@ -115,11 +130,15 @@ const PARTY_FROM: &str = "FROM party p
 
 fn party_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let roles: Option<String> = r.get(33)?;
-    let mut roles: Vec<&str> = roles.as_deref().map(|s| s.split(',').collect()).unwrap_or_default();
+    let mut roles: Vec<&str> = roles
+        .as_deref()
+        .map(|s| s.split(',').collect())
+        .unwrap_or_default();
     roles.sort_by_key(|x| ROLES.iter().position(|r| r == x));
     let guid: Option<String> = r.get(3)?;
     let ledger: Option<String> = r.get(4)?;
-    let person = |id: Option<String>, name: Option<String>| id.map(|id| json!({ "id": id, "name": name }));
+    let person =
+        |id: Option<String>, name: Option<String>| id.map(|id| json!({ "id": id, "name": name }));
     Ok(json!({
         "id": r.get::<_, String>(0)?,
         "name": r.get::<_, String>(1)?,
@@ -165,7 +184,10 @@ fn party_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
 
 pub fn load_party(c: &Connection, ws: &str, id: &str, scope: &PartyScope) -> ApiResult<Value> {
     c.query_row(
-        &format!("SELECT {PARTY_COLS} {PARTY_FROM} WHERE p.workspace_id = ?1 AND p.id = ?2 AND {}", scope.sql()),
+        &format!(
+            "SELECT {PARTY_COLS} {PARTY_FROM} WHERE p.workspace_id = ?1 AND p.id = ?2 AND {}",
+            scope.sql()
+        ),
         params![ws, id],
         party_json,
     )
@@ -190,7 +212,11 @@ pub struct ListQuery {
     offset: Option<i64>,
 }
 
-pub async fn list_parties(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<ListQuery>) -> ApiResult<Json<Value>> {
+pub async fn list_parties(
+    State(state): State<AppState>,
+    ctx: WsCtx,
+    Query(q): Query<ListQuery>,
+) -> ApiResult<Json<Value>> {
     let scope = PartyScope::new(&ctx, ctx.require("parties", "view")?);
     let ws = ctx.workspace_id.clone();
     state
@@ -244,7 +270,11 @@ pub async fn list_parties(State(state): State<AppState>, ctx: WsCtx, Query(q): Q
         .await
 }
 
-pub async fn get_party(State(state): State<AppState>, ctx: WsCtx, Path((_ws, id)): Path<(String, String)>) -> ApiResult<Json<Value>> {
+pub async fn get_party(
+    State(state): State<AppState>,
+    ctx: WsCtx,
+    Path((_ws, id)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
     let scope = PartyScope::new(&ctx, ctx.require("parties", "view")?);
     let money = ctx.perms.allows("receivables", "view");
     let ws = ctx.workspace_id.clone();
@@ -327,7 +357,10 @@ pub struct PartyInput {
 
 fn check_roles(roles: &[String]) -> ApiResult<()> {
     if roles.is_empty() || roles.iter().any(|r| !ROLES.contains(&r.as_str())) {
-        return Err(ApiError::BadRequest("choose at least one role: customer, dealer, supplier, transporter or service partner".into()));
+        return Err(ApiError::BadRequest(
+            "choose at least one role: customer, dealer, supplier, transporter or service partner"
+                .into(),
+        ));
     }
     Ok(())
 }
@@ -346,10 +379,16 @@ fn check_contact_fields(b: &PartyInput) -> ApiResult<()> {
     if !digits_ok(&b.phone) {
         return Err(ApiError::BadRequest("phone number is not valid".into()));
     }
-    if b.email.as_deref().is_some_and(|e| !e.trim().is_empty() && !e.contains('@')) {
+    if b.email
+        .as_deref()
+        .is_some_and(|e| !e.trim().is_empty() && !e.contains('@'))
+    {
         return Err(ApiError::BadRequest("email is not valid".into()));
     }
-    if b.pincode.as_deref().is_some_and(|p| !p.trim().is_empty() && !(p.trim().len() == 6 && p.trim().bytes().all(|c| c.is_ascii_digit()))) {
+    if b.pincode.as_deref().is_some_and(|p| {
+        !p.trim().is_empty()
+            && !(p.trim().len() == 6 && p.trim().bytes().all(|c| c.is_ascii_digit()))
+    }) {
         return Err(ApiError::BadRequest("PIN code must be 6 digits".into()));
     }
     if let Some(Some(d)) = b.credit_days
@@ -360,7 +399,9 @@ fn check_contact_fields(b: &PartyInput) -> ApiResult<()> {
     if let Some(Some(l)) = b.credit_limit_paise
         && l < 0
     {
-        return Err(ApiError::BadRequest("credit limit cannot be negative".into()));
+        return Err(ApiError::BadRequest(
+            "credit limit cannot be negative".into(),
+        ));
     }
     Ok(())
 }
@@ -368,21 +409,45 @@ fn check_contact_fields(b: &PartyInput) -> ApiResult<()> {
 fn check_refs(c: &Connection, ws: &str, b: &PartyInput) -> ApiResult<()> {
     let exists = |sql: &str, id: &str| -> ApiResult<()> {
         let ok: bool = c.query_row(sql, params![ws, id], |r| r.get(0))?;
-        if ok { Ok(()) } else { Err(ApiError::BadRequest("a chosen group, territory or person is not in this business".into())) }
+        if ok {
+            Ok(())
+        } else {
+            Err(ApiError::BadRequest(
+                "a chosen group, territory or person is not in this business".into(),
+            ))
+        }
     };
     if let Some(Some(g)) = &b.group_id {
-        exists("SELECT EXISTS (SELECT 1 FROM party_group WHERE workspace_id = ?1 AND id = ?2 AND archived_at IS NULL)", g)?;
+        exists(
+            "SELECT EXISTS (SELECT 1 FROM party_group WHERE workspace_id = ?1 AND id = ?2 AND archived_at IS NULL)",
+            g,
+        )?;
     }
     if let Some(Some(t)) = &b.territory_id {
-        exists("SELECT EXISTS (SELECT 1 FROM territory WHERE workspace_id = ?1 AND id = ?2 AND archived_at IS NULL)", t)?;
+        exists(
+            "SELECT EXISTS (SELECT 1 FROM territory WHERE workspace_id = ?1 AND id = ?2 AND archived_at IS NULL)",
+            t,
+        )?;
     }
-    for u in [&b.salesperson_id, &b.collector_id].into_iter().flatten().flatten() {
-        exists("SELECT EXISTS (SELECT 1 FROM workspace_member WHERE workspace_id = ?1 AND user_id = ?2 AND status = 'active')", u)?;
+    for u in [&b.salesperson_id, &b.collector_id]
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        exists(
+            "SELECT EXISTS (SELECT 1 FROM workspace_member WHERE workspace_id = ?1 AND user_id = ?2 AND status = 'active')",
+            u,
+        )?;
     }
     Ok(())
 }
 
-fn name_taken(c: &Connection, ws: &str, name: &str, except: Option<&str>) -> rusqlite::Result<bool> {
+fn name_taken(
+    c: &Connection,
+    ws: &str,
+    name: &str,
+    except: Option<&str>,
+) -> rusqlite::Result<bool> {
     c.query_row(
         "SELECT EXISTS (SELECT 1 FROM party WHERE workspace_id = ?1 AND name = ?2 COLLATE NOCASE AND id <> ?3 AND archived_at IS NULL)
              OR EXISTS (SELECT 1 FROM tally_ledger WHERE workspace_id = ?1 AND name = ?2 COLLATE NOCASE AND deleted_in_tally = 0
@@ -393,15 +458,24 @@ fn name_taken(c: &Connection, ws: &str, name: &str, except: Option<&str>) -> rus
 }
 
 /// Make a party in Vahikosha (it reaches Tally only through "Push to Tally").
-pub async fn create_party(State(state): State<AppState>, ctx: WsCtx, Json(b): Json<PartyInput>) -> ApiResult<Json<Value>> {
+pub async fn create_party(
+    State(state): State<AppState>,
+    ctx: WsCtx,
+    Json(b): Json<PartyInput>,
+) -> ApiResult<Json<Value>> {
     let scope_kind = ctx.require("parties", "create")?;
-    let name = trimmed(&b.name, 200)?.ok_or_else(|| ApiError::BadRequest("party name is required".into()))?;
+    let name = trimmed(&b.name, 200)?
+        .ok_or_else(|| ApiError::BadRequest("party name is required".into()))?;
     let roles = b.roles.clone().unwrap_or_else(|| vec!["customer".into()]);
     check_roles(&roles)?;
     check_contact_fields(&b)?;
     let full = scope_kind == Scope::Workspace;
     let parent = trimmed(&b.tally_parent, 100)?.unwrap_or_else(|| {
-        if roles.iter().all(|r| r == "supplier" || r == "transporter") { "Sundry Creditors".into() } else { "Sundry Debtors".into() }
+        if roles.iter().all(|r| r == "supplier" || r == "transporter") {
+            "Sundry Creditors".into()
+        } else {
+            "Sundry Debtors".into()
+        }
     });
     let ws = ctx.workspace_id.clone();
     let me = ctx.auth.user_id.clone();
@@ -469,7 +543,11 @@ pub async fn update_party(
         check_roles(r)?;
     }
     if !full && (b.salesperson_id.is_some() || b.collector_id.is_some() || b.archived.is_some()) {
-        return Err(ApiError::Denied("parties_assign", "only someone who sees every party can change who is in charge or archive a party".into()));
+        return Err(ApiError::Denied(
+            "parties_assign",
+            "only someone who sees every party can change who is in charge or archive a party"
+                .into(),
+        ));
     }
     let ws = ctx.workspace_id.clone();
     let view = PartyScope::new(&ctx, ctx.require("parties", "view")?);
@@ -582,12 +660,21 @@ pub async fn update_contact(
     save_contact(state, ctx, party, Some(cid), b).await
 }
 
-async fn save_contact(state: AppState, ctx: WsCtx, party: String, cid: Option<String>, b: ContactInput) -> ApiResult<Json<Value>> {
+async fn save_contact(
+    state: AppState,
+    ctx: WsCtx,
+    party: String,
+    cid: Option<String>,
+    b: ContactInput,
+) -> ApiResult<Json<Value>> {
     let scope = PartyScope::new(&ctx, ctx.require("parties", "edit")?);
     if !digits_ok(&b.mobile) || !digits_ok(&b.phone) {
         return Err(ApiError::BadRequest("phone number is not valid".into()));
     }
-    if b.email.as_deref().is_some_and(|e| !e.trim().is_empty() && !e.contains('@')) {
+    if b.email
+        .as_deref()
+        .is_some_and(|e| !e.trim().is_empty() && !e.contains('@'))
+    {
         return Err(ApiError::BadRequest("email is not valid".into()));
     }
     let ws = ctx.workspace_id.clone();
@@ -678,19 +765,33 @@ pub struct NameInput {
     archived: bool,
 }
 
-pub async fn create_group(State(state): State<AppState>, ctx: WsCtx, Json(b): Json<NameInput>) -> ApiResult<Json<Value>> {
+pub async fn create_group(
+    State(state): State<AppState>,
+    ctx: WsCtx,
+    Json(b): Json<NameInput>,
+) -> ApiResult<Json<Value>> {
     add_list_item(state, ctx, "party_group", b).await
 }
 
-pub async fn create_territory(State(state): State<AppState>, ctx: WsCtx, Json(b): Json<NameInput>) -> ApiResult<Json<Value>> {
+pub async fn create_territory(
+    State(state): State<AppState>,
+    ctx: WsCtx,
+    Json(b): Json<NameInput>,
+) -> ApiResult<Json<Value>> {
     add_list_item(state, ctx, "territory", b).await
 }
 
-async fn add_list_item(state: AppState, ctx: WsCtx, table: &'static str, b: NameInput) -> ApiResult<Json<Value>> {
+async fn add_list_item(
+    state: AppState,
+    ctx: WsCtx,
+    table: &'static str,
+    b: NameInput,
+) -> ApiResult<Json<Value>> {
     if ctx.require("parties", "edit")? != Scope::Workspace {
         return Err(ApiError::Forbidden);
     }
-    let name = trimmed(&Some(b.name.clone()), 100)?.ok_or_else(|| ApiError::BadRequest("name is required".into()))?;
+    let name = trimmed(&Some(b.name.clone()), 100)?
+        .ok_or_else(|| ApiError::BadRequest("name is required".into()))?;
     let ws = ctx.workspace_id.clone();
     state
         .db(move |s| {
@@ -720,7 +821,11 @@ pub struct SearchQuery {
 }
 
 /// The top bar's search (Ctrl K): parties by name, GSTIN, phone or contact.
-pub async fn search(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<SearchQuery>) -> ApiResult<Json<Value>> {
+pub async fn search(
+    State(state): State<AppState>,
+    ctx: WsCtx,
+    Query(q): Query<SearchQuery>,
+) -> ApiResult<Json<Value>> {
     let products = ctx.perms.allows("inventory", "view");
     let term = q.q.trim().replace(['%', '_'], "");
     if term.chars().count() < 2 {
@@ -768,12 +873,21 @@ pub async fn search(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<S
 
 // ---------- the party's bills, ledger and activity ----------
 
-fn party_ledger_name(c: &Connection, ws: &str, id: &str, scope: &PartyScope) -> ApiResult<Option<String>> {
+fn party_ledger_name(
+    c: &Connection,
+    ws: &str,
+    id: &str,
+    scope: &PartyScope,
+) -> ApiResult<Option<String>> {
     let p = load_party(c, ws, id, scope)?;
     Ok(p["tally"]["ledger"].as_str().map(str::to_string))
 }
 
-pub async fn party_bills(State(state): State<AppState>, ctx: WsCtx, Path((_ws, id)): Path<(String, String)>) -> ApiResult<Json<Value>> {
+pub async fn party_bills(
+    State(state): State<AppState>,
+    ctx: WsCtx,
+    Path((_ws, id)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
     ctx.require("receivables", "view")?;
     let scope = PartyScope::new(&ctx, ctx.require("parties", "view")?);
     let ws = ctx.workspace_id.clone();
@@ -790,7 +904,12 @@ pub async fn party_bills(State(state): State<AppState>, ctx: WsCtx, Path((_ws, i
                     .iter()
                     .map(|b| {
                         let mut v = b.json();
-                        v["received_not_in_tally_paise"] = json!(by_bill.get(&(id.clone(), b.bill.clone())).copied().unwrap_or(0));
+                        v["received_not_in_tally_paise"] = json!(
+                            by_bill
+                                .get(&(id.clone(), b.bill.clone()))
+                                .copied()
+                                .unwrap_or(0)
+                        );
                         v
                     })
                     .collect();
@@ -862,7 +981,11 @@ pub async fn party_ledger(
 }
 
 /// Everything that happened with a party, newest first: follow-ups and Tally vouchers.
-pub async fn party_activity(State(state): State<AppState>, ctx: WsCtx, Path((_ws, id)): Path<(String, String)>) -> ApiResult<Json<Value>> {
+pub async fn party_activity(
+    State(state): State<AppState>,
+    ctx: WsCtx,
+    Path((_ws, id)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
     let scope = PartyScope::new(&ctx, ctx.require("parties", "view")?);
     let money = ctx.perms.allows("receivables", "view");
     let ws = ctx.workspace_id.clone();
@@ -916,8 +1039,14 @@ pub async fn party_activity(State(state): State<AppState>, ctx: WsCtx, Path((_ws
 }
 
 /// Ledger names a person may see (for filtering Tally figures to their parties).
-pub fn ledger_names(c: &Connection, ws: &str, scope: &PartyScope) -> rusqlite::Result<HashSet<String>> {
-    Ok(books::parties_by_ledger(c, ws, scope)?.into_keys().collect())
+pub fn ledger_names(
+    c: &Connection,
+    ws: &str,
+    scope: &PartyScope,
+) -> rusqlite::Result<HashSet<String>> {
+    Ok(books::parties_by_ledger(c, ws, scope)?
+        .into_keys()
+        .collect())
 }
 
 // ---------- party codes, and creating a party in several companies ----------
@@ -930,24 +1059,52 @@ pub fn ledger_names(c: &Connection, ws: &str, scope: &PartyScope) -> rusqlite::R
 
 /// One part of a code: upper case letters and digits only.
 pub fn code_part(v: &Option<String>) -> Option<String> {
-    let s: String = v.as_deref().unwrap_or("").chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_uppercase();
+    let s: String = v
+        .as_deref()
+        .unwrap_or("")
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect::<String>()
+        .to_uppercase();
     (!s.is_empty()).then_some(s)
 }
 
 /// A code as typed: trimmed, upper case, spaces turned into dashes. Letters, digits, - and / only.
 pub fn clean_code(v: &Option<String>) -> ApiResult<Option<String>> {
-    let Some(raw) = v.as_deref().map(str::trim).filter(|s| !s.is_empty()) else { return Ok(None) };
-    let s: String = raw.split_whitespace().collect::<Vec<_>>().join("-").to_uppercase();
-    if s.chars().count() > 30 || !s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '/') {
-        return Err(ApiError::BadRequest("a party code may have letters, digits, - and / only (up to 30)".into()));
+    let Some(raw) = v.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let s: String = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("-")
+        .to_uppercase();
+    if s.chars().count() > 30
+        || !s
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '/')
+    {
+        return Err(ApiError::BadRequest(
+            "a party code may have letters, digits, - and / only (up to 30)".into(),
+        ));
     }
     Ok(Some(s))
 }
 
 /// The next free code for a route and city across every company of the organisation:
 /// ROUTE-CITY-001, then 002... (CITY-001 when there is no route code).
-pub fn next_code(c: &Connection, org: &str, route: Option<&str>, city: Option<&str>) -> rusqlite::Result<String> {
-    let prefix: String = [route, city].into_iter().flatten().filter(|p| !p.is_empty()).map(|p| format!("{p}-")).collect();
+pub fn next_code(
+    c: &Connection,
+    org: &str,
+    route: Option<&str>,
+    city: Option<&str>,
+) -> rusqlite::Result<String> {
+    let prefix: String = [route, city]
+        .into_iter()
+        .flatten()
+        .filter(|p| !p.is_empty())
+        .map(|p| format!("{p}-"))
+        .collect();
     let used: Vec<String> = c
         .prepare(
             "SELECT p.code FROM party p JOIN workspace w ON w.id = p.workspace_id WHERE w.organisation_id = ?1 AND p.code LIKE ?2 || '%'
@@ -957,7 +1114,10 @@ pub fn next_code(c: &Connection, org: &str, route: Option<&str>, city: Option<&s
         .collect::<rusqlite::Result<_>>()?;
     let top = used
         .iter()
-        .filter_map(|u| u.get(prefix.len()..).filter(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())))
+        .filter_map(|u| {
+            u.get(prefix.len()..)
+                .filter(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+        })
         .filter_map(|n| n.parse::<u32>().ok())
         .max()
         .unwrap_or(0);
@@ -965,7 +1125,11 @@ pub fn next_code(c: &Connection, org: &str, route: Option<&str>, city: Option<&s
 }
 
 fn org_of(c: &Connection, ws: &str) -> rusqlite::Result<String> {
-    c.query_row("SELECT organisation_id FROM workspace WHERE id = ?1", [ws], |r| r.get(0))
+    c.query_row(
+        "SELECT organisation_id FROM workspace WHERE id = ?1",
+        [ws],
+        |r| r.get(0),
+    )
 }
 
 /// Two different parties never share a code. The same party in another company (linked in All
@@ -986,9 +1150,20 @@ pub fn check_code_free(c: &Connection, ctx: &WsCtx, code: &str, me: &[String]) -
     }
     let (_, all) = super::companies::companies(c, ctx)?;
     let links = super::companies::party_links_all(c, &org, &all)?;
-    let groups: HashSet<usize> = me.iter().filter_map(|id| links.find(id)).map(|i| links.group[i]).collect();
+    let groups: HashSet<usize> = me
+        .iter()
+        .filter_map(|id| links.find(id))
+        .map(|i| links.group[i])
+        .collect();
     for (ws, id, name) in others {
-        let same = links.find(&id).is_some_and(|i| groups.contains(&links.group[i]) && !me.iter().any(|m| links.find(m).is_some_and(|j| links.recs[j].company == links.recs[i].company)));
+        let same = links.find(&id).is_some_and(|i| {
+            groups.contains(&links.group[i])
+                && !me.iter().any(|m| {
+                    links
+                        .find(m)
+                        .is_some_and(|j| links.recs[j].company == links.recs[i].company)
+                })
+        });
         if !same {
             let co = all.iter().find(|c| c.ctx.workspace_id == ws);
             return Err(ApiError::Conflict(match co {
@@ -1004,16 +1179,29 @@ pub fn check_code_free(c: &Connection, ctx: &WsCtx, code: &str, me: &[String]) -
 fn push_ready(c: &Connection, ws: &str) -> ApiResult<String> {
     let link = crate::tally::load_link(c, ws)?;
     let l = crate::tally::ensure_configured(link.as_ref())?;
-    let on: bool = c.query_row("SELECT push_enabled FROM tally_link WHERE workspace_id = ?1", [ws], |r| r.get(0))?;
+    let on: bool = c.query_row(
+        "SELECT push_enabled FROM tally_link WHERE workspace_id = ?1",
+        [ws],
+        |r| r.get(0),
+    )?;
     if !on {
-        return Err(ApiError::Denied("tally_push_off", "Push to Tally is switched off for this business".into()));
+        return Err(ApiError::Denied(
+            "tally_push_off",
+            "Push to Tally is switched off for this business".into(),
+        ));
     }
     Ok(l.company_name.clone().unwrap_or_default())
 }
 
 /// Queue "create this party's ledger in Tally", with its code as the alias. This is a press of
 /// Push to Tally: callers check tally.approve. Returns the push ID.
-pub fn queue_ledger(tx: &Transaction<'_>, ctx: &WsCtx, pid: &str, company: &str, default_parent: &str) -> ApiResult<String> {
+pub fn queue_ledger(
+    tx: &Transaction<'_>,
+    ctx: &WsCtx,
+    pid: &str,
+    company: &str,
+    default_parent: &str,
+) -> ApiResult<String> {
     let ws = &ctx.workspace_id;
     #[allow(clippy::type_complexity)]
     let (name, parent, gstin, state, address, pincode, phone, email, days, code): (
@@ -1026,7 +1214,14 @@ pub fn queue_ledger(tx: &Transaction<'_>, ctx: &WsCtx, pid: &str, company: &str,
     let draft = vk_tally::push::LedgerDraft {
         name: name.clone(),
         parent: parent.unwrap_or_else(|| default_parent.to_string()),
-        gstin, state, address, pincode, mobile: phone, email, credit_days: days, alias: code,
+        gstin,
+        state,
+        address,
+        pincode,
+        mobile: phone,
+        email,
+        credit_days: days,
+        alias: code,
     };
     let (lid, now) = (new_id(), now_ms());
     tx.execute(
@@ -1039,7 +1234,13 @@ pub fn queue_ledger(tx: &Transaction<'_>, ctx: &WsCtx, pid: &str, company: &str,
         other => other,
     })?;
     tx.execute("UPDATE party SET ledger_wanted_at = NULL, ledger_wanted_by = NULL WHERE id = ?1 AND workspace_id = ?2", params![pid, ws])?;
-    ctx.audit(tx, "tally.ledger_push_requested", "party", Some(pid), json!({ "name": name, "parent": draft.parent, "alias": draft.alias }))?;
+    ctx.audit(
+        tx,
+        "tally.ledger_push_requested",
+        "party",
+        Some(pid),
+        json!({ "name": name, "parent": draft.parent, "alias": draft.alias }),
+    )?;
     Ok(lid)
 }
 
@@ -1050,13 +1251,22 @@ pub struct CodeQ {
 }
 
 /// The next free code for this route and city.
-pub async fn suggest_code(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<CodeQ>) -> ApiResult<Json<Value>> {
+pub async fn suggest_code(
+    State(state): State<AppState>,
+    ctx: WsCtx,
+    Query(q): Query<CodeQ>,
+) -> ApiResult<Json<Value>> {
     ctx.require("parties", "view")?;
     state
         .db(move |s| {
             s.store.read(|c| {
                 let org = org_of(c, &ctx.workspace_id)?;
-                let code = next_code(c, &org, code_part(&q.route).as_deref(), code_part(&q.city).as_deref())?;
+                let code = next_code(
+                    c,
+                    &org,
+                    code_part(&q.route).as_deref(),
+                    code_part(&q.city).as_deref(),
+                )?;
                 Ok::<_, ApiError>(Json(json!({ "code": code })))
             })
         })
@@ -1065,7 +1275,11 @@ pub async fn suggest_code(State(state): State<AppState>, ctx: WsCtx, Query(q): Q
 
 /// Push to Tally pressed on a party: create its ledger (with the code as alias), or, for a party
 /// already in Tally, set its code as the ledger's alias. Owner or Accountant (tally.approve).
-pub async fn push_ledger(State(state): State<AppState>, ctx: WsCtx, Path((_ws, id)): Path<(String, String)>) -> ApiResult<Json<Value>> {
+pub async fn push_ledger(
+    State(state): State<AppState>,
+    ctx: WsCtx,
+    Path((_ws, id)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
     ctx.require("tally", "approve")?;
     let scope = PartyScope::new(&ctx, ctx.require("parties", "view")?);
     let ws = ctx.workspace_id.clone();
@@ -1127,9 +1341,14 @@ pub struct NewInCompanies {
 /// New party, made in each ticked company at once and linked across them. With "Create ledger
 /// in Tally" ticked, the ledger is queued where the person may push (that tick is their press),
 /// and waits for the Owner or an Accountant elsewhere.
-pub async fn create_in_companies(State(state): State<AppState>, ctx: WsCtx, Json(b): Json<NewInCompanies>) -> ApiResult<Json<Value>> {
+pub async fn create_in_companies(
+    State(state): State<AppState>,
+    ctx: WsCtx,
+    Json(b): Json<NewInCompanies>,
+) -> ApiResult<Json<Value>> {
     let p = b.party;
-    let name = trimmed(&p.name, 200)?.ok_or_else(|| ApiError::BadRequest("party name is required".into()))?;
+    let name = trimmed(&p.name, 200)?
+        .ok_or_else(|| ApiError::BadRequest("party name is required".into()))?;
     let roles = p.roles.clone().unwrap_or_else(|| vec!["customer".into()]);
     check_roles(&roles)?;
     check_contact_fields(&p)?;
@@ -1140,10 +1359,16 @@ pub async fn create_in_companies(State(state): State<AppState>, ctx: WsCtx, Json
         }
     }
     if wanted.is_empty() {
-        return Err(ApiError::BadRequest("tick at least one company to make the party in".into()));
+        return Err(ApiError::BadRequest(
+            "tick at least one company to make the party in".into(),
+        ));
     }
     let parent = trimmed(&p.tally_parent, 100)?.unwrap_or_else(|| {
-        if roles.iter().all(|r| r == "supplier" || r == "transporter") { "Sundry Creditors".into() } else { "Sundry Debtors".into() }
+        if roles.iter().all(|r| r == "supplier" || r == "transporter") {
+            "Sundry Creditors".into()
+        } else {
+            "Sundry Debtors".into()
+        }
     });
     let me = ctx.auth.user_id.clone();
     let (out, wake) = state

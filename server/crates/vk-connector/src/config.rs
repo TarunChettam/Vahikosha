@@ -27,7 +27,7 @@ impl Default for TallyAddress {
 /// One business this PC sends Tally data to.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Link {
-    /// The Vahikosha server, e.g. https://app.vahikosha.in
+    /// The Vahikosha server, e.g. https://app.vahikosha.space
     pub server: String,
     pub connector_id: String,
     /// The secret, protected by the OS, base64.
@@ -36,12 +36,50 @@ pub struct Link {
     pub workspace_name: String,
 }
 
+/// The Vahikosha address the link form starts with when nothing else was chosen.
+pub const DEFAULT_SERVER: &str = "https://app.vahikosha.space";
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Config {
     #[serde(default)]
     pub tally: TallyAddress,
     #[serde(default)]
     pub links: Vec<Link>,
+    /// The Vahikosha address to link to, set by the setup program or Settings
+    /// (`vahikosha-connector set-address URL`), and remembered after each link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_address: Option<String>,
+}
+
+impl Config {
+    pub fn server_address(&self) -> String {
+        self.server_address
+            .clone()
+            .filter(|a| !a.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_SERVER.to_string())
+    }
+}
+
+/// Tidy an address typed by a person: add https:// when missing, drop a trailing slash, and
+/// allow plain http only for this PC.
+pub fn normalise_address(input: &str) -> Result<String, String> {
+    let t = input.trim().trim_end_matches('/');
+    if t.is_empty() {
+        return Err("type the Vahikosha address".into());
+    }
+    let full = if t.contains("://") {
+        t.to_string()
+    } else {
+        format!("https://{t}")
+    };
+    let local = full.starts_with("http://127.0.0.1") || full.starts_with("http://localhost");
+    if !(full.starts_with("https://") || local) {
+        return Err("the address must start with https://".into());
+    }
+    if full.contains(char::is_whitespace) {
+        return Err("the address has a space in it".into());
+    }
+    Ok(full)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -121,5 +159,26 @@ impl Store {
             .map_err(|_| vk_protect::ProtectError::Unprotect)?;
         let raw = vk_protect::unprotect(&blob, SECRET_PURPOSE, self.insecure)?;
         String::from_utf8(raw).map_err(|_| vk_protect::ProtectError::Unprotect.into())
+    }
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::*;
+
+    #[test]
+    fn addresses_are_tidied() {
+        assert_eq!(
+            normalise_address(" app.vahikosha.space/ ").unwrap(),
+            "https://app.vahikosha.space"
+        );
+        assert_eq!(
+            normalise_address("https://app.vahikosha.in").unwrap(),
+            "https://app.vahikosha.in"
+        );
+        assert!(normalise_address("http://example.com").is_err());
+        assert!(normalise_address("http://127.0.0.1:8480").is_ok());
+        assert!(normalise_address("").is_err());
+        assert_eq!(Config::default().server_address(), DEFAULT_SERVER);
     }
 }

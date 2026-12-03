@@ -339,9 +339,7 @@ async fn godown_stock(
             Ok(n)
         }
         // Tally itself is gone: the whole sync fails as it would anywhere else.
-        Err(e @ (TallyError::NotRunning(_) | TallyError::CompanyNotLoaded(_))) => {
-            Err(e.into())
-        }
+        Err(e @ (TallyError::NotRunning(_) | TallyError::CompanyNotLoaded(_))) => Err(e.into()),
         Err(e) => {
             server
                 .present(

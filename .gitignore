@@ -16,3 +16,7 @@ android-app/**/build/
 android-app/local.properties
 *.apk
 *.aab
+
+# Windows installer build output
+/dist-windows/
+/windows/installer/output/

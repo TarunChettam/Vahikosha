@@ -68,6 +68,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/link", post(link))
         .route("/forget", post(forget))
         .route("/tally", post(set_tally))
+        .route("/address", post(set_address))
         .layer(middleware::from_fn(guard))
         .with_state(shared)
 }
@@ -116,12 +117,21 @@ async fn set_tally(State(s): State<Arc<Shared>>, Json(b): Json<TallyAddress>) ->
     answer(s.set_tally(b).map(|_| json!({ "ok": true })))
 }
 
+#[derive(Deserialize)]
+struct AddressBody {
+    server: String,
+}
+
+async fn set_address(State(s): State<Arc<Shared>>, Json(b): Json<AddressBody>) -> Response {
+    answer(s.set_address(&b.server).map(|a| json!({ "server": a })))
+}
+
 const PAGE: &str = r##"<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Vahikosha Tally connector</title>
+<title>Vahikosha Sync</title>
 <style>
   :root { --brand:#24458F; --ink:#14234B; --gold:#E9A51A; --cream:#FFF5DF; --bg:#F6F7FB; --line:#D8DCE8;
           --muted:#4A5573; --ok:#1F7A4D; --warn:#8A5A00; --bad:#B42318; }
@@ -148,7 +158,7 @@ const PAGE: &str = r##"<!doctype html>
 </style>
 </head>
 <body>
-<header><span class="gold" aria-hidden="true"></span><b>Vahikosha Tally connector</b><span class="muted" style="color:#C9D2EA" id="ver"></span></header>
+<header><span class="gold" aria-hidden="true"></span><b>Vahikosha Sync</b><span class="muted" style="color:#C9D2EA" id="ver"></span></header>
 <main>
   <section aria-labelledby="t1">
     <h2 id="t1">Tally on this PC</h2>
@@ -163,7 +173,7 @@ const PAGE: &str = r##"<!doctype html>
     <p class="muted">In Vahikosha, open Tally, then "Link the Tally PC", and type the code it shows here.</p>
     <form id="link">
       <label for="server">Vahikosha address</label>
-      <input id="server" name="server" value="https://app.vahikosha.in" autocomplete="url" required>
+      <input id="server" name="server" value="https://app.vahikosha.space" autocomplete="url" required>
       <label for="code">Link code</label>
       <input id="code" name="code" placeholder="ABCDE-12345" autocomplete="off" required>
       <button type="submit">Link</button>
@@ -197,7 +207,8 @@ async function refresh() {
   let s;
   try { s = await (await fetch("/status.json")).json(); } catch { return; }
   $("ver").textContent = "version " + s.version + " on " + s.pc_name;
-  if (!filled) { $("host").value = s.tally_address.host; $("port").value = s.tally_address.port; filled = true; }
+  if (!filled) { $("host").value = s.tally_address.host; $("port").value = s.tally_address.port;
+                 if (s.server_address) $("server").value = s.server_address; filled = true; }
   const t = s.tally;
   $("tally").innerHTML = t.reachable
     ? `<span class="badge ok">Tally answers</span> <span class="muted">${esc(t.product === "tally_erp9" ? "Tally.ERP 9" : "TallyPrime")}</span>` +

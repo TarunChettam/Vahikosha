@@ -30,8 +30,22 @@ async fn with_stock() -> Books {
         nut.closing = "0.00".into();
         nut.qty = Some(" 0 Nos".into());
         m.batches = vec![
-            Batch { item: "Bolt M8".into(), godown: "Main Location".into(), batch: "Primary Batch".into(), qty: "6 Nos".into(), value: "720.00".into(), expiry: None },
-            Batch { item: "Bolt M8".into(), godown: "Mysuru Store".into(), batch: "B-24".into(), qty: "4 Nos".into(), value: "480.00".into(), expiry: Some(expiry.clone()) },
+            Batch {
+                item: "Bolt M8".into(),
+                godown: "Main Location".into(),
+                batch: "Primary Batch".into(),
+                qty: "6 Nos".into(),
+                value: "720.00".into(),
+                expiry: None,
+            },
+            Batch {
+                item: "Bolt M8".into(),
+                godown: "Mysuru Store".into(),
+                batch: "B-24".into(),
+                qty: "4 Nos".into(),
+                value: "480.00".into(),
+                expiry: Some(expiry.clone()),
+            },
         ];
     });
     let run = b.sync().await;
@@ -40,9 +54,16 @@ async fn with_stock() -> Books {
 }
 
 async fn product(b: &Books, name: &str, token: &str) -> Value {
-    let (st, v) = b.get(&format!("/products?q={}", name.replace(' ', "%20")), token).await;
+    let (st, v) = b
+        .get(&format!("/products?q={}", name.replace(' ', "%20")), token)
+        .await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    let id = v["products"].as_array().unwrap().iter().find(|p| p["name"] == name).unwrap_or_else(|| panic!("no product {name}: {v}"))["id"]
+    let id = v["products"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == name)
+        .unwrap_or_else(|| panic!("no product {name}: {v}"))["id"]
         .as_str()
         .unwrap()
         .to_string();
@@ -75,7 +96,11 @@ async fn products_follow_tally_with_godown_stock_and_expiry() {
     assert_eq!(godowns[1]["qty"], 4_000);
     assert_eq!(bolt["godown_check"]["adds_up"], true, "{bolt}");
     let batches = bolt["batches"].as_array().unwrap();
-    assert_eq!(batches.len(), 1, "only the real batch, not Tally's Primary Batch: {bolt}");
+    assert_eq!(
+        batches.len(),
+        1,
+        "only the real batch, not Tally's Primary Batch: {bolt}"
+    );
     assert_eq!(batches[0]["batch"], "B-24");
     assert_eq!(batches[0]["expiry"], in_days(30));
     assert_eq!(batches[0]["days_left"], 30);
@@ -92,7 +117,13 @@ async fn products_follow_tally_with_godown_stock_and_expiry() {
     assert_eq!(list["summary"]["near_expiry"], 1);
 
     // A minimum level makes it "low stock".
-    let (st, v) = b.patch(&format!("/products/{}", bolt["id"].as_str().unwrap()), &b.owner, json!({ "min_stock_qty": 20_000 })).await;
+    let (st, v) = b
+        .patch(
+            &format!("/products/{}", bolt["id"].as_str().unwrap()),
+            &b.owner,
+            json!({ "min_stock_qty": 20_000 }),
+        )
+        .await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(v["stock"]["state"], "low");
     let (_, alerts) = b.get("/stock/alerts", &b.owner).await;
@@ -142,7 +173,13 @@ async fn godown_figures_that_do_not_add_up_or_fail_are_flagged_not_hidden() {
     assert_eq!(run["status"], "ok", "{run}");
     let bolt = product(&b, "Bolt M8", &b.owner).await;
     assert_eq!(bolt["godowns"].as_array().unwrap().len(), 2);
-    assert!(bolt["godown_check"]["error"].as_str().unwrap().contains("Batch : Godown"), "{bolt}");
+    assert!(
+        bolt["godown_check"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("Batch : Godown"),
+        "{bolt}"
+    );
 
     // Once Tally answers again, the error clears and removed batches go.
     b.tally.with(|m| {
@@ -163,9 +200,21 @@ async fn godown_figures_that_do_not_add_up_or_fail_are_flagged_not_hidden() {
 #[tokio::test]
 async fn products_made_in_vahikosha_are_not_in_tally_until_linked() {
     let b = with_stock().await;
-    let (st, v) = b.post("/products", &b.owner, json!({ "name": "Bolt M8", "unit": "Nos" })).await;
-    assert_eq!(st, StatusCode::CONFLICT, "the name is a Tally stock item: {v}");
-    let (st, v) = b.post("/products", &b.owner, json!({ "name": "Brass Valve 15mm" })).await;
+    let (st, v) = b
+        .post(
+            "/products",
+            &b.owner,
+            json!({ "name": "Bolt M8", "unit": "Nos" }),
+        )
+        .await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "the name is a Tally stock item: {v}"
+    );
+    let (st, v) = b
+        .post("/products", &b.owner, json!({ "name": "Brass Valve 15mm" }))
+        .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "unit is required: {v}");
     let (st, valve) = b
         .post("/products", &b.owner, json!({
@@ -178,7 +227,13 @@ async fn products_made_in_vahikosha_are_not_in_tally_until_linked() {
     assert_eq!(valve["tally"]["linked"], false);
     assert_eq!(valve["stock"]["state"], "none");
     assert_eq!(valve["other_names"], json!(["Pittale valve"]));
-    let (st, v) = b.post("/products", &b.owner, json!({ "name": "Brass Valve 20mm", "unit": "Nos", "barcode": "8901234567890" })).await;
+    let (st, v) = b
+        .post(
+            "/products",
+            &b.owner,
+            json!({ "name": "Brass Valve 20mm", "unit": "Nos", "barcode": "8901234567890" }),
+        )
+        .await;
     assert_eq!(st, StatusCode::CONFLICT, "barcode already used: {v}");
     let (_, nit) = b.get("/products?stock=not_in_tally", &b.owner).await;
     assert_eq!(nit["total"], 1);
@@ -191,15 +246,28 @@ async fn products_made_in_vahikosha_are_not_in_tally_until_linked() {
 
     // A linked product's name comes from Tally.
     let bolt = product(&b, "Bolt M8", &b.owner).await;
-    let (st, v) = b.patch(&format!("/products/{}", bolt["id"].as_str().unwrap()), &b.owner, json!({ "name": "Bolt" })).await;
+    let (st, v) = b
+        .patch(
+            &format!("/products/{}", bolt["id"].as_str().unwrap()),
+            &b.owner,
+            json!({ "name": "Bolt" }),
+        )
+        .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
     // A stale version is refused.
-    let (st, _) = b.patch(&format!("/products/{}", bolt["id"].as_str().unwrap()), &b.owner, json!({ "brand": "X", "version": 0 })).await;
+    let (st, _) = b
+        .patch(
+            &format!("/products/{}", bolt["id"].as_str().unwrap()),
+            &b.owner,
+            json!({ "brand": "X", "version": 0 }),
+        )
+        .await;
     assert_eq!(st, StatusCode::CONFLICT);
 
     // When Tally gets a stock item of the same name, the product links to it.
     b.tally.with(|m| {
-        m.add_master("STOCKITEM", "Brass Valve 15mm", "Fasteners").closing = "0.00".into();
+        m.add_master("STOCKITEM", "Brass Valve 15mm", "Fasteners")
+            .closing = "0.00".into();
     });
     b.sync().await;
     let linked = product(&b, "Brass Valve 15mm", &b.owner).await;
@@ -210,7 +278,13 @@ async fn products_made_in_vahikosha_are_not_in_tally_until_linked() {
     assert_eq!(all["total"], 3, "no second product for the same item");
 
     // Hidden products leave the catalogue but are kept.
-    let (st, _) = b.patch(&format!("/products/{}", linked["id"].as_str().unwrap()), &b.owner, json!({ "hidden": true })).await;
+    let (st, _) = b
+        .patch(
+            &format!("/products/{}", linked["id"].as_str().unwrap()),
+            &b.owner,
+            json!({ "hidden": true }),
+        )
+        .await;
     assert_eq!(st, StatusCode::OK);
     let (_, all) = b.get("/products", &b.owner).await;
     assert_eq!(all["total"], 2);
@@ -234,15 +308,25 @@ async fn salespeople_see_stock_but_not_cost_and_cannot_change_products() {
     assert_eq!(list["sees_cost"], false);
 
     let id = bolt["id"].as_str().unwrap();
-    let (st, _) = b.patch(&format!("/products/{id}"), &sales, json!({ "brand": "X" })).await;
+    let (st, _) = b
+        .patch(&format!("/products/{id}"), &sales, json!({ "brand": "X" }))
+        .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
-    let (st, _) = b.post("/products", &sales, json!({ "name": "X", "unit": "Nos" })).await;
+    let (st, _) = b
+        .post("/products", &sales, json!({ "name": "X", "unit": "Nos" }))
+        .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 
     // The Accountant sees cost and can add details, but cannot make new products by default.
     let bolt = product(&b, "Bolt M8", &accountant).await;
     assert_eq!(bolt["stock"]["value_paise"], 120_000);
-    let (st, v) = b.patch(&format!("/products/{id}"), &accountant, json!({ "brand": "Unbrako", "pack_size": "Box of 100" })).await;
+    let (st, v) = b
+        .patch(
+            &format!("/products/{id}"),
+            &accountant,
+            json!({ "brand": "Unbrako", "pack_size": "Box of 100" }),
+        )
+        .await;
     assert_eq!(st, StatusCode::OK, "{v}");
 
     // Movements show rates only to people who may see prices (salespeople may).
@@ -262,46 +346,102 @@ async fn photos_are_added_ordered_and_hidden_never_deleted() {
     let b = with_stock().await;
     let bolt = product(&b, "Bolt M8", &b.owner).await;
     let id = bolt["id"].as_str().unwrap();
-    let (st, v) = b.post(&format!("/products/{id}/photos"), &b.owner, json!({ "mime": "image/png", "data": jpeg(100), "thumb": jpeg(10) })).await;
+    let (st, v) = b
+        .post(
+            &format!("/products/{id}/photos"),
+            &b.owner,
+            json!({ "mime": "image/png", "data": jpeg(100), "thumb": jpeg(10) }),
+        )
+        .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "says PNG but is JPEG: {v}");
-    let (st, v) = b.post(&format!("/products/{id}/photos"), &b.owner, json!({ "mime": "image/jpeg", "data": jpeg(1000), "thumb": jpeg(100) })).await;
+    let (st, v) = b
+        .post(
+            &format!("/products/{id}/photos"),
+            &b.owner,
+            json!({ "mime": "image/jpeg", "data": jpeg(1000), "thumb": jpeg(100) }),
+        )
+        .await;
     assert_eq!(st, StatusCode::OK, "{v}");
     let first = v["photos"][0]["id"].as_str().unwrap().to_string();
-    let (_, v) = b.post(&format!("/products/{id}/photos"), &b.owner, json!({ "mime": "image/jpeg", "data": jpeg(2000), "thumb": jpeg(100) })).await;
+    let (_, v) = b
+        .post(
+            &format!("/products/{id}/photos"),
+            &b.owner,
+            json!({ "mime": "image/jpeg", "data": jpeg(2000), "thumb": jpeg(100) }),
+        )
+        .await;
     let second = v["photos"][1]["id"].as_str().unwrap().to_string();
 
-    let (st, _) = b.get(&format!("/product-photos/{first}?size=thumb"), &b.owner).await;
+    let (st, _) = b
+        .get(&format!("/product-photos/{first}?size=thumb"), &b.owner)
+        .await;
     assert_eq!(st, StatusCode::OK);
 
     // Make the second the main photo; the list shows it first.
-    let (st, v) = b.post(&format!("/products/{id}/photos/{second}/first"), &b.owner, json!({})).await;
+    let (st, v) = b
+        .post(
+            &format!("/products/{id}/photos/{second}/first"),
+            &b.owner,
+            json!({}),
+        )
+        .await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(v["photos"][0]["id"], second);
     let (_, list) = b.get("/products?q=Bolt", &b.owner).await;
     assert_eq!(list["products"][0]["image_id"], second);
 
     // Removing hides it; the photo stays in the database.
-    let (_, v) = b.post(&format!("/products/{id}/photos/{second}/remove"), &b.owner, json!({})).await;
+    let (_, v) = b
+        .post(
+            &format!("/products/{id}/photos/{second}/remove"),
+            &b.owner,
+            json!({}),
+        )
+        .await;
     assert_eq!(v["photos"].as_array().unwrap().len(), 1);
-    let kept: i64 = b
-        .h
-        .state
-        .db(move |s| s.store.read(|c| Ok::<_, vk_server::error::ApiError>(c.query_row("SELECT COUNT(*) FROM product_image", [], |r| r.get(0))?)))
-        .await
-        .unwrap();
+    let kept: i64 =
+        b.h.state
+            .db(move |s| {
+                s.store.read(|c| {
+                    Ok::<_, vk_server::error::ApiError>(c.query_row(
+                        "SELECT COUNT(*) FROM product_image",
+                        [],
+                        |r| r.get(0),
+                    )?)
+                })
+            })
+            .await
+            .unwrap();
     assert_eq!(kept, 2);
 
     // A salesperson can look at photos but not add them.
     let (_, sales) = b.member("ravi", "Ravi", "salesperson").await;
     let (st, _) = b.get(&format!("/product-photos/{first}"), &sales).await;
     assert_eq!(st, StatusCode::OK);
-    let (st, _) = b.post(&format!("/products/{id}/photos"), &sales, json!({ "mime": "image/jpeg", "data": jpeg(10), "thumb": jpeg(10) })).await;
+    let (st, _) = b
+        .post(
+            &format!("/products/{id}/photos"),
+            &sales,
+            json!({ "mime": "image/jpeg", "data": jpeg(10), "thumb": jpeg(10) }),
+        )
+        .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 
     // Up to 8 photos.
     for _ in 0..7 {
-        b.post(&format!("/products/{id}/photos"), &b.owner, json!({ "mime": "image/jpeg", "data": jpeg(10), "thumb": jpeg(10) })).await;
+        b.post(
+            &format!("/products/{id}/photos"),
+            &b.owner,
+            json!({ "mime": "image/jpeg", "data": jpeg(10), "thumb": jpeg(10) }),
+        )
+        .await;
     }
-    let (st, v) = b.post(&format!("/products/{id}/photos"), &b.owner, json!({ "mime": "image/jpeg", "data": jpeg(10), "thumb": jpeg(10) })).await;
+    let (st, v) = b
+        .post(
+            &format!("/products/{id}/photos"),
+            &b.owner,
+            json!({ "mime": "image/jpeg", "data": jpeg(10), "thumb": jpeg(10) }),
+        )
+        .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
 }

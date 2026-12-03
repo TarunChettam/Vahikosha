@@ -5,18 +5,18 @@ pub mod backups;
 pub mod books;
 pub mod catalogue;
 pub mod companies;
-pub mod share;
 pub mod connector;
 mod devices;
 pub mod followups;
 mod members;
-pub mod parties;
-pub mod products;
-pub mod prices;
 pub mod money;
+pub mod parties;
+pub mod prices;
+pub mod products;
 pub mod push;
 pub mod receivables;
 pub mod setup;
+pub mod share;
 pub mod tally;
 mod workspaces;
 
@@ -104,9 +104,18 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/tally/push", put(push::put_push_setting))
         .route("/tally/pushes/{id}/cancel", post(push::cancel_push))
-        .route("/money/settings", get(money::get_settings).put(money::put_settings))
-        .route("/money/entries", get(money::list_entries).post(money::create_entry))
-        .route("/money/entries/{id}", get(money::get_entry).patch(money::update_entry))
+        .route(
+            "/money/settings",
+            get(money::get_settings).put(money::put_settings),
+        )
+        .route(
+            "/money/entries",
+            get(money::list_entries).post(money::create_entry),
+        )
+        .route(
+            "/money/entries/{id}",
+            get(money::get_entry).patch(money::update_entry),
+        )
         .route("/money/entries/{id}/push", post(money::push_entry))
         .route(
             "/money/entries/{id}/attachments",
@@ -117,13 +126,22 @@ pub fn router(state: AppState) -> Router {
         .route("/money/cash", get(money::cash_held))
         .route("/money/handovers", post(money::create_handover))
         .route("/money/offline-pack", get(money::offline_pack))
-        .route("/parties", get(parties::list_parties).post(parties::create_party))
-        .route("/parties/{id}", get(parties::get_party).patch(parties::update_party))
+        .route(
+            "/parties",
+            get(parties::list_parties).post(parties::create_party),
+        )
+        .route(
+            "/parties/{id}",
+            get(parties::get_party).patch(parties::update_party),
+        )
         .route("/parties/in-companies", post(parties::create_in_companies))
         .route("/parties/{id}/push-ledger", post(parties::push_ledger))
         .route("/party-code", get(parties::suggest_code))
         .route("/parties/{id}/contacts", post(parties::add_contact))
-        .route("/parties/{id}/contacts/{cid}", patch(parties::update_contact))
+        .route(
+            "/parties/{id}/contacts/{cid}",
+            patch(parties::update_contact),
+        )
         .route("/parties/{id}/bills", get(parties::party_bills))
         .route("/parties/{id}/ledger", get(parties::party_ledger))
         .route("/parties/{id}/activity", get(parties::party_activity))
@@ -135,22 +153,37 @@ pub fn router(state: AppState) -> Router {
         .route("/follow-ups/{id}/close", post(followups::close))
         .route("/receivables", get(receivables::list))
         .route("/dashboard", get(receivables::dashboard))
-        .route("/products", get(products::list_products).post(products::create_product))
-        .route("/products/{id}", get(products::get_product).patch(products::update_product))
+        .route(
+            "/products",
+            get(products::list_products).post(products::create_product),
+        )
+        .route(
+            "/products/{id}",
+            get(products::get_product).patch(products::update_product),
+        )
         .route("/products/{id}/movements", get(products::product_movements))
         .route(
             "/products/{id}/photos",
             post(products::add_image).layer(DefaultBodyLimit::max(6 * 1024 * 1024)),
         )
-        .route("/products/{id}/photos/{iid}/{action}", post(products::image_action))
+        .route(
+            "/products/{id}/photos/{iid}/{action}",
+            post(products::image_action),
+        )
         .route("/product-photos/{iid}", get(products::get_image))
         .route("/product-lists", get(products::product_lists))
         .route("/product-categories", post(products::create_category))
         .route("/stock/alerts", get(products::stock_alerts))
         .route("/products/{id}/prices", get(prices::product_prices))
-        .route("/price-lists", get(prices::list_price_lists).post(prices::create_price_list))
+        .route(
+            "/price-lists",
+            get(prices::list_price_lists).post(prices::create_price_list),
+        )
         .route("/price-lists/{id}", patch(prices::update_price_list))
-        .route("/price-lists/{id}/prices", get(prices::list_prices).post(prices::set_prices))
+        .route(
+            "/price-lists/{id}/prices",
+            get(prices::list_prices).post(prices::set_prices),
+        )
         .route("/price-lists/{id}/export", get(prices::export_list))
         .route(
             "/price-lists/{id}/import",
@@ -164,18 +197,30 @@ pub fn router(state: AppState) -> Router {
         .route("/parties/{id}/products", get(prices::party_products))
         .route("/party-groups/{id}/price-list", put(prices::set_group_list))
         .route("/catalogue/offline-pack", get(catalogue::offline_pack))
-        .route("/catalogue-shares", get(catalogue::list_shares).post(catalogue::create_share))
+        .route(
+            "/catalogue-shares",
+            get(catalogue::list_shares).post(catalogue::create_share),
+        )
         .route("/catalogue-shares/{id}", patch(catalogue::update_share))
         .route("/catalogue-shares/{id}/pdf", get(catalogue::share_pdf))
         .route("/companies", get(companies::list).put(companies::choose))
         .route("/companies/overview", get(companies::overview))
         .route("/companies/balances", get(companies::balances))
         .route("/companies/parties/{id}", get(companies::party))
-        .route("/companies/parties/{id}/share", get(share::get_share).post(share::share))
-        .route("/companies/parties/{id}/statement.pdf", get(share::statement_pdf))
+        .route(
+            "/companies/parties/{id}/share",
+            get(share::get_share).post(share::share),
+        )
+        .route(
+            "/companies/parties/{id}/statement.pdf",
+            get(share::statement_pdf),
+        )
         .route("/companies/stock", get(companies::stock))
         .route("/companies/products/{id}", get(companies::product))
-        .route("/companies/links", get(companies::links).post(companies::decide));
+        .route(
+            "/companies/links",
+            get(companies::links).post(companies::decide),
+        );
 
     // The Tally connector's own calls. Uploads of a month of vouchers can be several megabytes.
     let connector = Router::new()
@@ -207,9 +252,15 @@ pub fn router(state: AppState) -> Router {
         .route("/workspaces", post(workspaces::create_workspace))
         .route("/pair", post(devices::pair))
         // A shared catalogue, opened from its link without signing in (while the link is on).
-        .route("/public/catalogue/{token}", get(catalogue::public_catalogue))
+        .route(
+            "/public/catalogue/{token}",
+            get(catalogue::public_catalogue),
+        )
         .route("/public/catalogue/{token}/pdf", get(catalogue::public_pdf))
-        .route("/public/catalogue/{token}/photos/{iid}", get(catalogue::public_photo))
+        .route(
+            "/public/catalogue/{token}/photos/{iid}",
+            get(catalogue::public_photo),
+        )
         .nest("/w/{ws}", ws)
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .nest("/connector", connector);
@@ -363,11 +414,15 @@ pub fn clean_upper(v: &Option<String>) -> Option<String> {
 impl WorkspaceInput {
     /// The PAN as given, else the one inside the GSTIN.
     pub fn pan_or_from_gstin(&self) -> Option<String> {
-        clean_upper(&self.pan).or_else(|| clean_upper(&self.gstin).and_then(|g| g.get(2..12).map(str::to_string)))
+        clean_upper(&self.pan)
+            .or_else(|| clean_upper(&self.gstin).and_then(|g| g.get(2..12).map(str::to_string)))
     }
     /// The state as given, else the GSTIN's first two digits.
     pub fn state_or_from_gstin(&self) -> Option<String> {
-        self.state_code.clone().filter(|s| !s.trim().is_empty()).or_else(|| clean_upper(&self.gstin).and_then(|g| g.get(0..2).map(str::to_string)))
+        self.state_code
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| clean_upper(&self.gstin).and_then(|g| g.get(0..2).map(str::to_string)))
     }
     pub fn validate(&self) -> ApiResult<()> {
         if self.name.trim().is_empty() || self.name.len() > 200 {

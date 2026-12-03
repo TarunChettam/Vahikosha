@@ -45,23 +45,40 @@ fn gather(c: &Connection, ctx: &WsCtx, id: &str) -> ApiResult<(Vec<Company>, Sha
     ctx.require("receivables", "view")?;
     let (org, all) = companies(c, ctx)?;
     let v = party_view(c, &org, &all, id)?;
-    let group: String = c.query_row("SELECT name FROM organisation WHERE id = ?1", [&org], |r| r.get(0))?;
+    let group: String =
+        c.query_row("SELECT name FROM organisation WHERE id = ?1", [&org], |r| {
+            r.get(0)
+        })?;
     let mut parts = Vec::new();
     let mut member_ids = Vec::new();
     let mut phone = None;
     for m in v["members"].as_array().into_iter().flatten() {
         let ws = m["company"]["id"].as_str().unwrap_or_default().to_string();
-        member_ids.push((ws.clone(), m["party"]["id"].as_str().unwrap_or_default().to_string()));
+        member_ids.push((
+            ws.clone(),
+            m["party"]["id"].as_str().unwrap_or_default().to_string(),
+        ));
         if phone.is_none() {
-            phone = m["party"]["phone"].as_str().filter(|p| !p.trim().is_empty()).map(str::to_string);
+            phone = m["party"]["phone"]
+                .as_str()
+                .filter(|p| !p.trim().is_empty())
+                .map(str::to_string);
         }
         if m["sees_balances"] != true {
             continue;
         }
-        let gstin: Option<String> = c.query_row("SELECT gstin FROM workspace WHERE id = ?1", [&ws], |r| r.get(0)).optional()?.flatten();
+        let gstin: Option<String> = c
+            .query_row("SELECT gstin FROM workspace WHERE id = ?1", [&ws], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .flatten();
         parts.push(Part {
             id: ws,
-            name: m["company"]["name"].as_str().unwrap_or_default().to_string(),
+            name: m["company"]["name"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
             gstin,
             receivable: m["receivable_paise"].as_i64().unwrap_or(0),
             payable: m["payable_paise"].as_i64().unwrap_or(0),
@@ -97,7 +114,11 @@ fn wa_number(p: &str) -> Option<String> {
 fn amounts(p: &Part) -> Vec<String> {
     let mut v = Vec::new();
     if p.receivable > 0 {
-        let od = if p.overdue > 0 { format!(" ({} overdue)", inr(p.overdue)) } else { String::new() };
+        let od = if p.overdue > 0 {
+            format!(" ({} overdue)", inr(p.overdue))
+        } else {
+            String::new()
+        };
         v.push(format!("You owe us {}{od}", inr(p.receivable)));
     }
     if p.payable > 0 {
@@ -110,15 +131,36 @@ fn amounts(p: &Part) -> Vec<String> {
 }
 
 fn bill_line(b: &Value) -> String {
-    let bill = b["bill"].as_str().filter(|s| !s.is_empty()).unwrap_or("On account");
-    let date = b["bill_date"].as_str().map(indian_date).map(|d| format!(" dated {d}")).unwrap_or_default();
-    let due = b["due_date"].as_str().map(indian_date).map(|d| format!(", due {d}")).unwrap_or_default();
-    let od = b["overdue_days"].as_i64().filter(|d| *d > 0).map(|d| format!(" ({d} days overdue)")).unwrap_or_default();
-    format!("{bill}{date}{due}: {}{od}", inr(b["pending_paise"].as_i64().unwrap_or(0)))
+    let bill = b["bill"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("On account");
+    let date = b["bill_date"]
+        .as_str()
+        .map(indian_date)
+        .map(|d| format!(" dated {d}"))
+        .unwrap_or_default();
+    let due = b["due_date"]
+        .as_str()
+        .map(indian_date)
+        .map(|d| format!(", due {d}"))
+        .unwrap_or_default();
+    let od = b["overdue_days"]
+        .as_i64()
+        .filter(|d| *d > 0)
+        .map(|d| format!(" ({d} days overdue)"))
+        .unwrap_or_default();
+    format!(
+        "{bill}{date}{due}: {}{od}",
+        inr(b["pending_paise"].as_i64().unwrap_or(0))
+    )
 }
 
 fn statement_lines(p: &Part, out: &mut Vec<String>) {
-    for (side, head) in [("receivable", "Bills you owe us"), ("payable", "Bills we owe you")] {
+    for (side, head) in [
+        ("receivable", "Bills you owe us"),
+        ("payable", "Bills we owe you"),
+    ] {
         let bills: Vec<&Value> = p.bills.iter().filter(|b| b["side"] == side).collect();
         if bills.is_empty() {
             continue;
@@ -131,7 +173,15 @@ fn statement_lines(p: &Part, out: &mut Vec<String>) {
 }
 
 fn text_one(s: &Shared, statement: bool) -> String {
-    let mut l = vec![format!("Dear {},", s.party), format!("Your balance with {} as on {}:", s.group, indian_date(&s.today)), String::new()];
+    let mut l = vec![
+        format!("Dear {},", s.party),
+        format!(
+            "Your balance with {} as on {}:",
+            s.group,
+            indian_date(&s.today)
+        ),
+        String::new(),
+    ];
     for p in &s.parts {
         if statement {
             l.push(format!("*{}*", p.name));
@@ -145,7 +195,10 @@ fn text_one(s: &Shared, statement: bool) -> String {
     if !statement {
         l.push(String::new());
     }
-    let (r, py): (i64, i64) = (s.parts.iter().map(|p| p.receivable).sum(), s.parts.iter().map(|p| p.payable).sum());
+    let (r, py): (i64, i64) = (
+        s.parts.iter().map(|p| p.receivable).sum(),
+        s.parts.iter().map(|p| p.payable).sum(),
+    );
     if s.parts.len() > 1 {
         if r > 0 {
             l.push(format!("Total you owe us: {}", inr(r)));
@@ -159,7 +212,14 @@ fn text_one(s: &Shared, statement: bool) -> String {
 }
 
 fn text_each(s: &Shared, p: &Part, statement: bool) -> String {
-    let mut l = vec![format!("Dear {},", s.party), format!("Your balance with {} as on {}:", p.name, indian_date(&s.today))];
+    let mut l = vec![
+        format!("Dear {},", s.party),
+        format!(
+            "Your balance with {} as on {}:",
+            p.name,
+            indian_date(&s.today)
+        ),
+    ];
     l.extend(amounts(p));
     if statement {
         statement_lines(p, &mut l);
@@ -172,7 +232,12 @@ fn text_each(s: &Shared, p: &Part, statement: bool) -> String {
 /// A4 PDF: a block per company with what each side owes and, for a statement, its pending bills.
 fn render_pdf(s: &Shared, parts: &[&Part], title_co: &str, statement: bool) -> Vec<u8> {
     let (navy, blue, gold) = (hex("#14234B"), hex("#24458F"), hex("#E9A51A"));
-    let (ink, muted, line, red) = (hex("#1F2937"), hex("#6B7280"), hex("#E5E7EB"), hex("#B91C1C"));
+    let (ink, muted, line, red) = (
+        hex("#1F2937"),
+        hex("#6B7280"),
+        hex("#E5E7EB"),
+        hex("#B91C1C"),
+    );
     let m = 40.0;
     let w = A4.0 - 2.0 * m;
     let bottom = m + 30.0;
@@ -183,8 +248,17 @@ fn render_pdf(s: &Shared, parts: &[&Part], title_co: &str, statement: bool) -> V
     let t = p.fit(title_co, 18.0, true, w);
     p.text(m, y, 18.0, true, navy, &t);
     y -= 20.0;
-    let what = if statement { "Statement of pending bills" } else { "Balance" };
-    let sub = p.fit(&format!("{what} for {}  ·  as on {}", s.party, indian_date(&s.today)), 11.0, false, w);
+    let what = if statement {
+        "Statement of pending bills"
+    } else {
+        "Balance"
+    };
+    let sub = p.fit(
+        &format!("{what} for {}  ·  as on {}", s.party, indian_date(&s.today)),
+        11.0,
+        false,
+        w,
+    );
     p.text(m, y, 11.0, false, blue, &sub);
     y -= 14.0;
     p.rect(m, y, w, 0.8, Some(line), None);
@@ -192,7 +266,11 @@ fn render_pdf(s: &Shared, parts: &[&Part], title_co: &str, statement: bool) -> V
     let cols = [m, m + 90.0, m + 190.0, m + 280.0];
     let (rx, px) = (m + w - 90.0, m + w);
     for part in parts {
-        let need = if statement { 70.0 + 14.0 * part.bills.len().min(3) as f32 } else { 60.0 };
+        let need = if statement {
+            70.0 + 14.0 * part.bills.len().min(3) as f32
+        } else {
+            60.0
+        };
         if y - need < bottom {
             p.new_page();
             y = A4.1 - m - 10.0;
@@ -223,16 +301,40 @@ fn render_pdf(s: &Shared, parts: &[&Part], title_co: &str, statement: bool) -> V
                     p.new_page();
                     y = A4.1 - m - 10.0;
                 }
-                let bill = b["bill"].as_str().filter(|s| !s.is_empty()).unwrap_or("On account");
-                p.text(cols[0], y, 9.0, false, ink, &b["bill_date"].as_str().map(indian_date).unwrap_or_default());
+                let bill = b["bill"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("On account");
+                p.text(
+                    cols[0],
+                    y,
+                    9.0,
+                    false,
+                    ink,
+                    &b["bill_date"].as_str().map(indian_date).unwrap_or_default(),
+                );
                 let bill = p.fit(bill, 9.0, false, 95.0);
                 p.text(cols[1], y, 9.0, false, ink, &bill);
-                p.text(cols[2], y, 9.0, false, ink, &b["due_date"].as_str().map(indian_date).unwrap_or_default());
+                p.text(
+                    cols[2],
+                    y,
+                    9.0,
+                    false,
+                    ink,
+                    &b["due_date"].as_str().map(indian_date).unwrap_or_default(),
+                );
                 if let Some(d) = b["overdue_days"].as_i64().filter(|d| *d > 0) {
                     p.text(cols[3], y, 9.0, false, red, &format!("{d} days"));
                 }
                 let amt = inr(b["pending_paise"].as_i64().unwrap_or(0));
-                p.text_right(if b["side"] == "receivable" { rx } else { px }, y, 9.0, false, ink, &amt);
+                p.text_right(
+                    if b["side"] == "receivable" { rx } else { px },
+                    y,
+                    9.0,
+                    false,
+                    ink,
+                    &amt,
+                );
                 y -= 13.0;
             }
         }
@@ -241,23 +343,55 @@ fn render_pdf(s: &Shared, parts: &[&Part], title_co: &str, statement: bool) -> V
         y -= 20.0;
     }
     if parts.len() > 1 {
-        let (r, py): (i64, i64) = (parts.iter().map(|p| p.receivable).sum(), parts.iter().map(|p| p.payable).sum());
+        let (r, py): (i64, i64) = (
+            parts.iter().map(|p| p.receivable).sum(),
+            parts.iter().map(|p| p.payable).sum(),
+        );
         if y - 40.0 < bottom {
             p.new_page();
             y = A4.1 - m - 10.0;
         }
-        p.text(m, y, 11.0, true, navy, &format!("Total you owe us: {}", inr(r)));
+        p.text(
+            m,
+            y,
+            11.0,
+            true,
+            navy,
+            &format!("Total you owe us: {}", inr(r)),
+        );
         y -= 15.0;
-        p.text(m, y, 11.0, true, navy, &format!("Total we owe you: {}", inr(py)));
+        p.text(
+            m,
+            y,
+            11.0,
+            true,
+            navy,
+            &format!("Total we owe you: {}", inr(py)),
+        );
     }
     let n = p.page_count();
-    let foot = format!("{} pages  ·  as on {}  ·  Made with Vahikosha", n, indian_date(&s.today));
-    p.text_right(A4.0 - m, m - 10.0, 7.5, false, muted, if n == 1 { "Made with Vahikosha" } else { &foot });
+    let foot = format!(
+        "{} pages  ·  as on {}  ·  Made with Vahikosha",
+        n,
+        indian_date(&s.today)
+    );
+    p.text_right(
+        A4.0 - m,
+        m - 10.0,
+        7.5,
+        false,
+        muted,
+        if n == 1 { "Made with Vahikosha" } else { &foot },
+    );
     p.finish(&format!("{title_co} - {}", s.party))
 }
 
 /// What the share box needs: the party's companies, phone, and the last choice for this party.
-pub async fn get_share(State(state): State<AppState>, ctx: WsCtx, Path((_, id)): Path<(String, String)>) -> ApiResult<Json<Value>> {
+pub async fn get_share(
+    State(state): State<AppState>,
+    ctx: WsCtx,
+    Path((_, id)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
     state
         .db(move |s| {
             s.store.read(|c| {
@@ -287,9 +421,19 @@ pub struct ShareReq {
 }
 
 /// Make the message(s), and remember the choice for this party (in every company it is in).
-pub async fn share(State(state): State<AppState>, ctx: WsCtx, Path((_, id)): Path<(String, String)>, Json(b): Json<ShareReq>) -> ApiResult<Json<Value>> {
-    if !matches!(b.mode.as_str(), "one" | "each") || !matches!(b.content.as_str(), "balance" | "statement") || !matches!(b.format.as_str(), "text" | "pdf") {
-        return Err(ApiError::BadRequest("choose one message or one per company, balance or statement, text or PDF".into()));
+pub async fn share(
+    State(state): State<AppState>,
+    ctx: WsCtx,
+    Path((_, id)): Path<(String, String)>,
+    Json(b): Json<ShareReq>,
+) -> ApiResult<Json<Value>> {
+    if !matches!(b.mode.as_str(), "one" | "each")
+        || !matches!(b.content.as_str(), "balance" | "statement")
+        || !matches!(b.format.as_str(), "text" | "pdf")
+    {
+        return Err(ApiError::BadRequest(
+            "choose one message or one per company, balance or statement, text or PDF".into(),
+        ));
     }
     state
         .db(move |s| {
@@ -339,16 +483,35 @@ pub struct PdfQ {
     company: Option<String>,
 }
 
-pub async fn statement_pdf(State(state): State<AppState>, ctx: WsCtx, Path((_, id)): Path<(String, String)>, Query(q): Query<PdfQ>) -> ApiResult<impl IntoResponse> {
+pub async fn statement_pdf(
+    State(state): State<AppState>,
+    ctx: WsCtx,
+    Path((_, id)): Path<(String, String)>,
+    Query(q): Query<PdfQ>,
+) -> ApiResult<impl IntoResponse> {
     let (bytes, name) = state
         .db(move |s| {
             s.store.read(|c| {
                 let (_, sh) = gather(c, &ctx, &id)?;
                 let statement = q.content.as_deref() == Some("statement");
-                let parts: Vec<&Part> = sh.parts.iter().filter(|p| q.company.as_deref().is_none_or(|w| w == p.id)).collect();
-                let Some(first) = parts.first() else { return Err(ApiError::NotFound) };
-                let title = if parts.len() == 1 { first.name.clone() } else { sh.group.clone() };
-                let name = format!("{} {}", sh.party, if statement { "statement" } else { "balance" });
+                let parts: Vec<&Part> = sh
+                    .parts
+                    .iter()
+                    .filter(|p| q.company.as_deref().is_none_or(|w| w == p.id))
+                    .collect();
+                let Some(first) = parts.first() else {
+                    return Err(ApiError::NotFound);
+                };
+                let title = if parts.len() == 1 {
+                    first.name.clone()
+                } else {
+                    sh.group.clone()
+                };
+                let name = format!(
+                    "{} {}",
+                    sh.party,
+                    if statement { "statement" } else { "balance" }
+                );
                 Ok::<_, ApiError>((render_pdf(&sh, &parts, &title, statement), name))
             })
         })
@@ -364,7 +527,10 @@ mod tests {
     fn whatsapp_numbers() {
         assert_eq!(wa_number("98450 12345").as_deref(), Some("919845012345"));
         assert_eq!(wa_number("09845012345").as_deref(), Some("919845012345"));
-        assert_eq!(wa_number("+91 98450 12345").as_deref(), Some("919845012345"));
+        assert_eq!(
+            wa_number("+91 98450 12345").as_deref(),
+            Some("919845012345")
+        );
         assert_eq!(wa_number("12345"), None);
     }
 }
