@@ -555,3 +555,11 @@ button.chip:hover { filter: brightness(0.97); }
 .input-and-button .input { flex: 1; min-width: 0; }
 .company-list { list-style: none; margin: var(--vk-space-3) 0 0; padding: 0; border-top: var(--vk-border-thin) solid var(--vk-color-border); }
 .company-list li { display: flex; align-items: center; justify-content: space-between; gap: var(--vk-space-3); min-height: 48px; border-bottom: var(--vk-border-thin) solid var(--vk-color-border); }
+/* Share a balance or statement */
+.share-choice { display: grid; gap: var(--vk-space-2); min-width: 0; }
+.share-cos { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--vk-space-1); }
+.share-cos li { display: flex; justify-content: space-between; gap: var(--vk-space-3); flex-wrap: wrap; }
+.share-msg { border: var(--vk-border-thin) solid var(--vk-color-border); border-radius: var(--vk-radius-md); padding: var(--vk-space-3); display: grid; gap: var(--vk-space-2); min-width: 0; }
+.share-msg-head { display: flex; justify-content: space-between; gap: var(--vk-space-2); flex-wrap: wrap; }
+.share-text { white-space: pre-wrap; word-break: break-word; margin: 0; font: var(--vk-type-body-small); background: var(--vk-color-surface-sunken); padding: var(--vk-space-3); border-radius: var(--vk-radius-sm); max-height: 240px; overflow: auto; }
+a.btn { text-decoration: none; }

@@ -5,6 +5,7 @@ pub mod backups;
 pub mod books;
 pub mod catalogue;
 pub mod companies;
+pub mod share;
 pub mod connector;
 mod devices;
 pub mod followups;
@@ -170,6 +171,8 @@ pub fn router(state: AppState) -> Router {
         .route("/companies/overview", get(companies::overview))
         .route("/companies/balances", get(companies::balances))
         .route("/companies/parties/{id}", get(companies::party))
+        .route("/companies/parties/{id}/share", get(share::get_share).post(share::share))
+        .route("/companies/parties/{id}/statement.pdf", get(share::statement_pdf))
         .route("/companies/stock", get(companies::stock))
         .route("/companies/products/{id}", get(companies::product))
         .route("/companies/links", get(companies::links).post(companies::decide));

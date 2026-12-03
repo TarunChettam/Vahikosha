@@ -8,6 +8,7 @@ import { useLoad } from "../useLoad";
 import { PartyPricingCard, PartyProductsTab } from "./products/prices";
 import { FreshnessBadge, type Freshness } from "./Tally";
 import { EntryDialog, EntryView } from "./money/Entries";
+import { ShareBalanceDialog } from "./money/ShareBalance";
 import {
   Ageing, AgeingBars, BillRow, CloseFollowUpDialog, FollowUp, FollowUpDialog, FollowUpRow, inr, Lists, toPaise,
 } from "./money/shared";
@@ -182,6 +183,7 @@ function PartyPage({ id, onBack }: { id: string; onBack: () => void }) {
   const [follow, setFollow] = useState<FollowUp["kind"] | null>(null);
   const [receiving, setReceiving] = useState(false);
   const [viewing, setViewing] = useState<string | null>(null);
+  const [sharing, setSharing] = useState(false);
   const money = s.can("receivables");
   const canFollow = s.can("receivables", "create") || s.can("parties", "edit");
   const bills = useLoad<{ bills: BillRow[] }>(money ? s.ws(`/parties/${id}/bills`) : null);
@@ -217,6 +219,7 @@ function PartyPage({ id, onBack }: { id: string; onBack: () => void }) {
             {tel ? <a className="btn btn-secondary btn-md" href={`tel:${tel}`}><Icon name="phone" /> <span>Call</span></a> : null}
             {wa ? <a className="btn btn-secondary btn-md" href={`https://wa.me/${wa.length === 10 ? `91${wa}` : wa}`} target="_blank" rel="noreferrer"><Icon name="whatsapp" /> <span>WhatsApp</span></a> : null}
             {s.can("receivables", "create") ? <Button variant="primary" icon="receipt" onClick={() => setReceiving(true)}>Receive payment</Button> : null}
+            {money && d.tally.linked ? <Button icon="share" onClick={() => setSharing(true)}>Share balance</Button> : null}
             {canFollow ? <Button icon="follow-up" onClick={() => setFollow("call")}>Add follow-up</Button> : null}
             {s.can("parties", "edit") ? <Button icon="edit" onClick={() => setEditing(true)}>Edit</Button> : null}
             <LedgerPushButton d={d} onDone={() => void p.reload()} />
@@ -248,6 +251,7 @@ function PartyPage({ id, onBack }: { id: string; onBack: () => void }) {
       {tab === "follow" ? <PartyFollowUps id={id} onAdd={canFollow ? (k) => setFollow(k) : undefined} /> : null}
       {tab === "activity" ? <Activity id={id} /> : null}
       <EntryDialog open={receiving} kind="receipt" party={{ id: d.id, name: d.name }} onClose={() => setReceiving(false)} onSaved={(e) => { void p.reload(); void bills.reload(); setViewing(e.id); }} />
+      {sharing ? <ShareBalanceDialog partyId={d.id} open onClose={() => setSharing(false)} /> : null}
       <EntryView id={viewing} onClose={() => setViewing(null)} onChanged={() => { void p.reload(); void bills.reload(); }} />
       <PartyDialog open={editing} party={d} lists={lists.data} onClose={() => setEditing(false)} onSaved={() => { setEditing(false); void p.reload(); }} />
       {follow ? (

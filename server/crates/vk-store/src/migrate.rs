@@ -73,6 +73,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "party codes",
         sql: include_str!("../migrations/0011_party_codes.sql"),
     },
+    Migration {
+        version: 12,
+        name: "share choice",
+        sql: include_str!("../migrations/0012_share_choice.sql"),
+    },
 ];
 
 pub fn latest_version() -> i64 {
