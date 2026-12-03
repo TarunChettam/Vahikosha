@@ -83,6 +83,17 @@ pub struct Orders {
     pub poll_s: u64,
     /// A newer connector is available.
     pub update: Option<UpdateOffer>,
+    /// More businesses this PC should link itself to (the Owner ticked their Tally companies).
+    /// Each carries a fresh one-time code for the normal link call on the same server.
+    #[serde(default)]
+    pub join: Vec<JoinOffer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JoinOffer {
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub code: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

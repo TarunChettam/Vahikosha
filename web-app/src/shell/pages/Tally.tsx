@@ -1,6 +1,6 @@
 import { FormEvent, useEffect, useState } from "react";
 import { bridge, BridgeError } from "../../bridge";
-import { Badge, Banner, Button, Card, Dialog, EmptyState, Field, formatDateTime, Icon, Loading, PageHeader, Select, Tabs, CopyButton } from "../../ui/kit";
+import { Badge, Banner, Button, Card, Dialog, EmptyState, Field, formatDateTime, Icon, Loading, PageHeader, Select, Tabs, TextInput, CopyButton } from "../../ui/kit";
 import { IconName } from "../../ui/icons";
 import { dmy, drCr, percent, qty, rupees } from "../../ui/money";
 import { useSession } from "../session";
@@ -675,6 +675,7 @@ function Settings({ st, onSaved, onChanged }: { st: Status; onSaved: () => void;
   return (
     <div className="form" style={{ maxWidth: 720 }}>
       <TallyPc st={st} onChanged={onChanged} />
+      {st.connector ? <SyncCompanies onChanged={onChanged} /> : null}
       {st.connector ? (
         <Card title="Company for this business">
           <form className="form" onSubmit={save} noValidate>
@@ -732,6 +733,140 @@ function Settings({ st, onSaved, onChanged }: { st: Status; onSaved: () => void;
       ) : null}
       {l?.company_name && s.workspace.role_code === "owner" ? <PushSetting /> : null}
     </div>
+  );
+}
+
+type OpenRow = { name: string; guid: string; books_from: string | null; business_id: string | null; business_name: string | null };
+type BizRow = { id: string; name: string; tally_company: string | null; has_data: boolean; pc_name: string | null; same_pc: boolean; joining: boolean };
+type CompaniesView = { pc: { name: string } | null; open: OpenRow[]; businesses: BizRow[]; can_create: boolean };
+type Pick = { on: boolean; target: string; newName: string };
+const NEW = "__new__";
+
+/** Tick the Tally companies open on the Tally PC; each ticked one syncs into its own business. */
+function SyncCompanies({ onChanged }: { onChanged: () => void }) {
+  const s = useSession();
+  const view = useLoad<CompaniesView>(s.ws("/tally/companies"));
+  const [picks, setPicks] = useState<Record<string, Pick>>({});
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [done, setDone] = useState<string | null>(null);
+  const { reload } = view;
+
+  // The open companies change when Tally does; a joining PC finishes within a minute.
+  useEffect(() => {
+    const t = setInterval(() => void reload(), 10000);
+    return () => clearInterval(t);
+  }, [reload]);
+
+  const v = view.data;
+  if (!v) return view.error ? <Banner tone="danger">{view.error}</Banner> : null;
+  if (v.open.length === 0) return null;
+
+  const here = s.workspace.id;
+  // Businesses still free for a company: no Tally company yet, or one never synced.
+  const free = v.businesses.filter((b) => !b.tally_company || (!b.has_data && !v.open.some((o) => o.business_id === b.id)));
+  const freeHereFirst = [...free].sort((a, b) => (a.id === here ? -1 : b.id === here ? 1 : a.name.localeCompare(b.name)));
+  const waiting = v.open.filter((o) => !o.business_id);
+  const joining = v.businesses.filter((b) => b.joining);
+
+  function defaultTarget(o: OpenRow): string {
+    const same = free.find((b) => b.name.trim().toLowerCase() === o.name.trim().toLowerCase());
+    if (same) return same.id;
+    if (free.some((b) => b.id === here) && !Object.values(picks).some((p) => p.on && p.target === here)) return here;
+    return v!.can_create ? NEW : (freeHereFirst[0]?.id ?? "");
+  }
+  function pick(o: OpenRow): Pick {
+    return picks[o.guid] ?? { on: false, target: defaultTarget(o), newName: o.name };
+  }
+  function setPick(o: OpenRow, p: Partial<Pick>) {
+    setPicks((x) => ({ ...x, [o.guid]: { ...pick(o), ...p } }));
+  }
+
+  const ticked = waiting.filter((o) => pick(o).on);
+  const targets = ticked.map((o) => pick(o).target).filter((t) => t !== NEW);
+  const clash = targets.find((t, i) => targets.indexOf(t) !== i);
+
+  async function save() {
+    setBusy(true);
+    setError(null);
+    setDone(null);
+    try {
+      const r = await bridge.api<{ results: { company: string; business_name: string; created: boolean; joining: boolean }[] }>("POST", s.ws("/tally/companies"), {
+        picks: ticked.map((o) => {
+          const p = pick(o);
+          return p.target === NEW ? { name: o.name, guid: o.guid, new_name: p.newName.trim() || o.name } : { name: o.name, guid: o.guid, business_id: p.target };
+        }),
+      });
+      const made = r.results.filter((x) => x.created).map((x) => x.business_name);
+      setDone(
+        `${r.results.map((x) => x.company).join(", ")} now sync${r.results.length === 1 ? "s" : ""} from ${v!.pc?.name ?? "the Tally PC"}.` +
+          (made.length ? ` New business${made.length > 1 ? "es" : ""}: ${made.join(", ")}.` : ""),
+      );
+      setPicks({});
+      await s.refreshMe();
+      await reload();
+      onChanged();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Card title="Tally companies on this PC">
+      <p className="muted">Tick each company you want in Vahikosha. Each one syncs into its own business, all from {v.pc?.name ?? "this Tally PC"}.</p>
+      {error ? <Banner tone="danger">{error}</Banner> : null}
+      {done ? <Banner tone="success">{done}</Banner> : null}
+      {joining.length ? <Banner tone="info" title="Linking the Tally PC">{joining.map((b) => b.name).join(", ")}: the Tally PC links itself on its next check-in. Keep the Vahikosha Sync program running.</Banner> : null}
+      <ul className="tally-cos">
+        {v.open.map((o) => {
+          const p = pick(o);
+          const synced = !!o.business_id;
+          return (
+            <li key={o.guid} className={synced ? "synced" : p.on ? "on" : undefined}>
+              <label className="check">
+                <input type="checkbox" checked={synced || p.on} disabled={synced} onChange={(e) => setPick(o, { on: e.target.checked })} />
+                <span>
+                  <strong>{o.name}</strong>
+                  {o.books_from ? <span className="muted"> · books from {dmy(o.books_from)}</span> : null}
+                </span>
+              </label>
+              {synced ? (
+                <Badge tone="success"><Icon name="sync-ok" size={16} /> {o.business_id === here ? "This business" : o.business_name}</Badge>
+              ) : p.on ? (
+                <div className="tally-co-target">
+                  <Field label="Sync into">
+                    {(fp) => (
+                      <Select {...fp} value={p.target} onChange={(e) => setPick(o, { target: e.target.value })}>
+                        {v.can_create ? <option value={NEW}>A new business</option> : null}
+                        {freeHereFirst.map((b) => <option key={b.id} value={b.id}>{b.id === here ? `This business (${b.name})` : b.name}</option>)}
+                      </Select>
+                    )}
+                  </Field>
+                  {p.target === NEW ? (
+                    <Field label="New business name">
+                      {(fp) => <TextInput {...fp} value={p.newName} maxLength={200} onChange={(e) => setPick(o, { newName: e.target.value })} />}
+                    </Field>
+                  ) : null}
+                </div>
+              ) : null}
+            </li>
+          );
+        })}
+      </ul>
+      {clash ? <Banner tone="warning">One business takes one Tally company. Choose a different business for each ticked company.</Banner> : null}
+      {waiting.length ? (
+        <div className="panel-actions">
+          <span className="muted">{ticked.length ? `${ticked.length} ticked` : "Tick at least one company"}</span>
+          <Button variant="primary" icon="sync-ok" busy={busy} disabled={!ticked.length || !!clash || ticked.some((o) => !pick(o).target)} onClick={save}>
+            Sync ticked companies
+          </Button>
+        </div>
+      ) : (
+        <p className="muted">Every company open in Tally is synced. Open another company in Tally to add it here.</p>
+      )}
+    </Card>
   );
 }
 

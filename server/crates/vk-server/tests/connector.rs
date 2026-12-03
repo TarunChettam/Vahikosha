@@ -416,3 +416,270 @@ async fn push_to_tally_only_when_pressed_and_never_twice() {
     );
     assert!(h.state.0.store.read(vk_store::audit::verify).unwrap() > 0);
 }
+
+fn open_three() -> Hello {
+    let co = |name: &str, guid: &str| vk_tally::wire::OpenCompany {
+        name: name.into(),
+        guid: guid.into(),
+        books_from: Some("2025-04-01".into()),
+        last_voucher_date: None,
+    };
+    Hello {
+        tally: TallyState {
+            reachable: true,
+            product: Some("prime".into()),
+            companies: vec![
+                co("Chittam Enterprises - 2025", "g-chittam"),
+                co("Chittam Traders", "g-traders"),
+                co("Cash", "g-cash"),
+            ],
+            ..Default::default()
+        },
+        ..hello()
+    }
+}
+
+#[tokio::test]
+async fn ticked_tally_companies_each_get_a_business_and_the_pc_joins_them_without_codes() {
+    let (h, ws, token, base) = owner().await;
+    let reply = Server::new(&base)
+        .unwrap()
+        .link(&link_req(&code(&h, &ws, &token).await))
+        .await
+        .unwrap();
+    let pc = Server::new(&base)
+        .unwrap()
+        .with_credentials(&reply.connector_id, &reply.secret);
+    let first = pc.hello(&open_three()).await.unwrap();
+    assert!(first.join.is_empty());
+
+    // The Tally page lists every company open on the PC, none synced yet.
+    let (st, v) = h.get(&format!("/w/{ws}/tally/companies"), &token).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["pc"]["name"], "TALLY-PC");
+    assert_eq!(v["open"].as_array().unwrap().len(), 3);
+    assert!(
+        v["open"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|o| o["business_id"].is_null())
+    );
+    assert_eq!(v["can_create"], true);
+
+    // A company that is not open in Tally is refused.
+    let (st, v) = h
+        .post(
+            &format!("/w/{ws}/tally/companies"),
+            Some(&token),
+            json!({ "picks": [{ "name": "Old Books", "guid": "g-old" }] }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+
+    // Tick all three: the first into this business, the others into new businesses.
+    let (st, v) = h
+        .post(
+            &format!("/w/{ws}/tally/companies"),
+            Some(&token),
+            json!({ "picks": [
+            { "name": "Chittam Enterprises - 2025", "guid": "g-chittam", "business_id": ws },
+            { "name": "Chittam Traders", "guid": "g-traders" },
+            { "name": "Cash", "guid": "g-cash", "new_name": "Cash Book" },
+        ] }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let r = v["results"].as_array().unwrap();
+    assert_eq!(r[0]["joining"], false);
+    assert_eq!(r[1]["business_name"], "Chittam Traders");
+    assert_eq!(
+        (r[1]["created"].clone(), r[1]["joining"].clone()),
+        (json!(true), json!(true))
+    );
+    assert_eq!(r[2]["business_name"], "Cash Book");
+    let traders = r[1]["business_id"].as_str().unwrap().to_string();
+    let cash = r[2]["business_id"].as_str().unwrap().to_string();
+
+    // The PC hears about both new businesses on its next check-in, with one-time codes.
+    let o = pc.hello(&open_three()).await.unwrap();
+    assert_eq!(
+        o.company.as_ref().unwrap().name,
+        "Chittam Enterprises - 2025"
+    );
+    assert_eq!(o.join.len(), 2);
+    let mut joined = Vec::new();
+    for j in &o.join {
+        let rep = Server::new(&base)
+            .unwrap()
+            .link(&link_req(&j.code))
+            .await
+            .unwrap();
+        assert_eq!(rep.workspace_id, j.workspace_id);
+        joined.push(
+            Server::new(&base)
+                .unwrap()
+                .with_credentials(&rep.connector_id, &rep.secret),
+        );
+    }
+    // Joined: nothing more to join, and each new link syncs its own company.
+    assert!(pc.hello(&open_three()).await.unwrap().join.is_empty());
+    let mut names = Vec::new();
+    for s in &joined {
+        names.push(s.hello(&open_three()).await.unwrap().company.unwrap().name);
+    }
+    names.sort();
+    assert_eq!(names, vec!["Cash", "Chittam Traders"]);
+    // The first link is still there: joining added links, it did not replace the PC's own one.
+    assert!(pc.hello(&open_three()).await.is_ok());
+
+    let (_, v) = h.get(&format!("/w/{ws}/tally/companies"), &token).await;
+    let by: Vec<_> = v["open"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["business_id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(by, vec![ws.clone(), traders.clone(), cash.clone()]);
+    assert!(
+        v["businesses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|b| b["same_pc"] == true && b["joining"] == false)
+    );
+
+    // One Tally company feeds one business.
+    let (st, v) = h
+        .post(
+            &format!("/w/{traders}/tally/companies"),
+            Some(&token),
+            json!({ "picks": [{ "name": "Cash", "guid": "g-cash" }] }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert!(v.to_string().contains("Cash Book"), "{v}");
+    // Ticking again what is already set up changes nothing and needs no join.
+    let (st, v) = h
+        .post(&format!("/w/{ws}/tally/companies"), Some(&token),
+            json!({ "picks": [{ "name": "Chittam Traders", "guid": "g-traders", "business_id": traders }] }))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["results"][0]["joining"], false);
+    assert!(pc.hello(&open_three()).await.unwrap().join.is_empty());
+}
+
+#[tokio::test]
+async fn the_running_connector_joins_a_ticked_company_by_itself() {
+    let (h, ws, token, base) = owner().await;
+    let tally = FakeTally::start(Flavor::Prime).await;
+    let dir = tempfile::tempdir().unwrap();
+    let shared =
+        vk_connector::agent::Shared::new(vk_connector::config::Store::new(dir.path(), true), None);
+    shared
+        .set_tally(vk_connector::config::TallyAddress {
+            host: "127.0.0.1".into(),
+            port: tally.port,
+        })
+        .unwrap();
+    shared
+        .link(&base, &code(&h, &ws, &token).await)
+        .await
+        .unwrap();
+    let agent = tokio::spawn(vk_connector::agent::run(shared.clone()));
+
+    // Wait until the PC has told the server which companies are open.
+    let start = Instant::now();
+    loop {
+        let (_, v) = h.get(&format!("/w/{ws}/tally/companies"), &token).await;
+        if v["open"].as_array().is_some_and(|a| a.len() == 1) {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "no companies reported: {v}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (st, v) = h
+        .post(&format!("/w/{ws}/tally/companies"), Some(&token),
+            json!({ "picks": [{ "name": "Demo Traders", "guid": "co-guid-1", "new_name": "Demo Traders Books" }] }))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let new_ws = v["results"][0]["business_id"].as_str().unwrap().to_string();
+
+    // The connector hears about it at once (its waiting call is woken) and links itself.
+    let start = Instant::now();
+    loop {
+        let links = shared.store.load().unwrap().links;
+        if links.iter().any(|l| l.workspace_id == new_ws) {
+            assert_eq!(links.len(), 2);
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "the PC did not join"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (_, v) = h.get(&format!("/w/{new_ws}/tally/connector"), &token).await;
+    assert!(v["connector"]["pc_name"].is_string(), "{v}");
+    agent.abort();
+}
+
+#[tokio::test]
+#[ignore = "serves a demo on port 8480 for screenshots"]
+async fn demo_tally_companies_for_screenshots() {
+    let (h, ws, token, base) = owner().await;
+    let (_, w) = h.get(&format!("/w/{ws}"), &token).await;
+    h.call(
+        Method::PATCH,
+        &format!("/w/{ws}"),
+        Some(&token),
+        Some(json!({ "name": "Chittam Enterprises", "version": w["version"] })),
+    )
+    .await;
+    let reply = Server::new(&base)
+        .unwrap()
+        .link(&link_req(&code(&h, &ws, &token).await))
+        .await
+        .unwrap();
+    let pc = Server::new(&base)
+        .unwrap()
+        .with_credentials(&reply.connector_id, &reply.secret);
+    let mut four = open_three();
+    four.tally.companies.push(vk_tally::wire::OpenCompany {
+        name: "Chittam Enterprises - 2024".into(),
+        guid: "g-2024".into(),
+        books_from: Some("2024-04-01".into()),
+        last_voucher_date: None,
+    });
+    pc.hello(&four).await.unwrap();
+    let (st, v) = h
+        .call(Method::PUT, &format!("/w/{ws}/tally/settings"), Some(&token),
+            Some(json!({ "company_name": "Chittam Enterprises - 2025", "company_guid": "g-chittam" })))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    tokio::spawn(async move {
+        loop {
+            let _ = pc.hello(&four).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    });
+    let app = vk_server::api::router(h.state.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:8480")
+        .await
+        .expect("port 8480 is free");
+    let out = std::env::var("VK_SCREENS_OUT").unwrap_or_else(|_| "screens-env.json".into());
+    let (_, me) = h.get("/me", &token).await;
+    std::fs::write(
+        &out,
+        json!({ "ws": ws, "owner": token, "device_id": me["device_id"] }).to_string(),
+    )
+    .unwrap();
+    let serve = axum::serve(
+        l,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(1200), serve).await;
+}

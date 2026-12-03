@@ -78,6 +78,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "share choice",
         sql: include_str!("../migrations/0012_share_choice.sql"),
     },
+    Migration {
+        version: 13,
+        name: "tally join",
+        sql: include_str!("../migrations/0013_tally_join.sql"),
+    },
 ];
 
 pub fn latest_version() -> i64 {

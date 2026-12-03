@@ -16,7 +16,8 @@ use vk_store::audit::{self, AuditEntry};
 use vk_store::clock::now_ms;
 use vk_store::ids::new_id;
 use vk_tally::wire::{
-    Finish, Hello, LinkReply, LinkRequest, Orders, Present, Rows, RunStarted, StartRun, TallyState,
+    Finish, Hello, JoinOffer, LinkReply, LinkRequest, Orders, Present, Rows, RunStarted, StartRun,
+    TallyState,
 };
 
 use super::devices::{code_hash, new_pairing_code};
@@ -132,6 +133,11 @@ pub async fn link(
                     "UPDATE tally_link_code SET used_at = ?2, connector_id = ?3 WHERE code_sha256 = ?1",
                     params![hash, now, id],
                 )?;
+                // A PC asked to join this business (ticked on the Tally page) has now joined.
+                tx.execute(
+                    "UPDATE tally_join SET done_at = ?2, connector_id = ?3 WHERE workspace_id = ?1 AND done_at IS NULL",
+                    params![ws, now, id],
+                )?;
                 audit::append(
                     tx,
                     &AuditEntry {
@@ -200,6 +206,45 @@ fn update_offer(data_dir: &std::path::Path, version: &str) -> Option<vk_tally::w
     newer(&offer.version, version).then_some(offer)
 }
 
+/// A join waits a week for its PC; after that the Owner ticks the company again.
+pub const JOIN_WAIT_MS: i64 = 7 * 24 * 3600 * 1000;
+
+/// Businesses this connector's PC was asked to join, each with a fresh one-time code. Only the
+/// code's hash is kept, as for codes typed by hand; older unused codes for the business stop
+/// working, so a code lost on the way is simply replaced on the next hello.
+fn join_offers(
+    tx: &rusqlite::Connection,
+    connector_id: &str,
+    now: i64,
+) -> ApiResult<Vec<JoinOffer>> {
+    let rows: Vec<(String, String, String)> = tx
+        .prepare(
+            "SELECT j.workspace_id, w.name, j.created_by FROM tally_join j JOIN workspace w ON w.id = j.workspace_id
+             WHERE j.source_connector_id = ?1 AND j.done_at IS NULL AND j.created_at > ?2 AND w.deleted_at IS NULL
+             ORDER BY j.created_at LIMIT 50",
+        )?
+        .query_map(params![connector_id, now - JOIN_WAIT_MS], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut out = Vec::new();
+    for (ws, name, by) in rows {
+        tx.execute(
+            "UPDATE tally_link_code SET expires_at = ?2 WHERE workspace_id = ?1 AND used_at IS NULL AND expires_at > ?2",
+            params![ws, now],
+        )?;
+        let code = new_pairing_code();
+        tx.execute(
+            "INSERT INTO tally_link_code (code_sha256, workspace_id, created_by, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![code_hash(&code), ws, by, now, now + LINK_CODE_MS],
+        )?;
+        out.push(JoinOffer {
+            workspace_id: ws,
+            workspace_name: name,
+            code,
+        });
+    }
+    Ok(out)
+}
+
 /// Report in (what Tally on the PC looks like now) and get orders.
 pub async fn hello(
     State(state): State<AppState>,
@@ -209,19 +254,20 @@ pub async fn hello(
     let id = ctx.connector_id.clone();
     let tstate = tally_state_json(&h.tally);
     let offer = update_offer(&state.0.data_dir, &h.version);
-    state
+    let join = state
         .db(move |s| {
             s.store.write(|tx| {
                 tx.execute(
                     "UPDATE tally_connector SET last_seen_at = ?2, version = ?3, os = ?4, pc_name = ?5, tally_state = ?6 WHERE id = ?1",
                     params![id, now_ms(), clean(&h.version, 30), clean(&h.os, 60), clean(&h.pc_name, 60), tstate],
-                )
-                .map_err(ApiError::from)
+                )?;
+                join_offers(tx, &id, now_ms())
             })
         })
         .await?;
     let mut o = current_orders(&state, ctx.workspace_id).await?;
     o.update = offer;
+    o.join = join;
     Ok(Json(o))
 }
 

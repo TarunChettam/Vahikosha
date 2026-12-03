@@ -18,6 +18,7 @@ pub mod push;
 pub mod receivables;
 pub mod setup;
 pub mod tally;
+pub mod tally_companies;
 mod workspaces;
 
 use std::collections::HashMap;
@@ -85,6 +86,10 @@ pub fn router(state: AppState) -> Router {
         .route("/tally", get(tally::get_status))
         .route("/tally/settings", put(tally::put_settings))
         .route("/tally/sync", post(tally::sync_now))
+        .route(
+            "/tally/companies",
+            get(tally_companies::list).post(tally_companies::sync_picked),
+        )
         .route("/tally/runs", get(tally::list_runs))
         .route("/tally/summary", get(tally::summary))
         .route("/tally/ledgers", get(tally::list_ledgers))
