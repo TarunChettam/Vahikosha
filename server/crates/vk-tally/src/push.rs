@@ -169,6 +169,32 @@ pub struct LedgerDraft {
     pub mobile: Option<String>,
     pub email: Option<String>,
     pub credit_days: Option<i64>,
+    /// The party code, written as the ledger's alias.
+    #[serde(default)]
+    pub alias: Option<String>,
+}
+
+/// The ledger's names: its name, and its alias when it has one.
+fn names(name: &str, alias: Option<&str>) -> String {
+    let alias = alias.map(str::trim).filter(|a| !a.is_empty() && *a != name.trim());
+    let mut x = format!("<NAME>{}</NAME>", escape(name.trim()));
+    if let Some(a) = alias {
+        x.push_str(&format!("<NAME>{}</NAME>", escape(a)));
+    }
+    format!("<LANGUAGENAME.LIST><NAME.LIST TYPE=\"String\">{x}</NAME.LIST></LANGUAGENAME.LIST>")
+}
+
+/// The import request that sets an existing ledger's alias to the party code (on a press only).
+/// The language list is replaced whole, so an older code does not stay behind as a second alias.
+pub fn ledger_alias_alter(company: &str, name: &str, alias: &str) -> String {
+    format!(
+        "<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>Import</TALLYREQUEST><TYPE>Data</TYPE><ID>All Masters</ID></HEADER>\
+<BODY><DESC><STATICVARIABLES><SVCURRENTCOMPANY>{company}</SVCURRENTCOMPANY></STATICVARIABLES></DESC>\
+<DATA><TALLYMESSAGE xmlns:UDF=\"TallyUDF\"><LEDGER NAME=\"{n}\" ACTION=\"Alter\">{names}</LEDGER></TALLYMESSAGE></DATA></BODY></ENVELOPE>",
+        company = escape(company),
+        n = escape(name.trim()),
+        names = names(name, Some(alias)).replacen("<LANGUAGENAME.LIST>", "<LANGUAGENAME.LIST ACTION=\"Replace\">", 1),
+    )
 }
 
 /// The import request that creates one ledger. Bill-wise details are switched on, so receipts
@@ -206,10 +232,11 @@ pub fn ledger_import(company: &str, l: &LedgerDraft) -> String {
     format!(
         "<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>Import</TALLYREQUEST><TYPE>Data</TYPE><ID>All Masters</ID></HEADER>\
 <BODY><DESC><STATICVARIABLES><SVCURRENTCOMPANY>{company}</SVCURRENTCOMPANY></STATICVARIABLES></DESC>\
-<DATA><TALLYMESSAGE xmlns:UDF=\"TallyUDF\"><LEDGER NAME=\"{name}\" ACTION=\"Create\"><NAME.LIST TYPE=\"String\"><NAME>{name}</NAME></NAME.LIST>\
+<DATA><TALLYMESSAGE xmlns:UDF=\"TallyUDF\"><LEDGER NAME=\"{name}\" ACTION=\"Create\">{names}\
 <PARENT>{parent}</PARENT><ISBILLWISEON>Yes</ISBILLWISEON>{credit}{address}{state}{pincode}{mobile}{email}{gst}</LEDGER></TALLYMESSAGE></DATA></BODY></ENVELOPE>",
         company = escape(company),
         name = escape(l.name.trim()),
+        names = names(&l.name, l.alias.as_deref()),
         parent = escape(&l.parent),
         state = opt("LEDSTATENAME", &l.state),
         pincode = opt("PINCODE", &l.pincode),
@@ -380,9 +407,13 @@ mod tests {
                 mobile: Some("9800000000".into()),
                 email: None,
                 credit_days: Some(30),
+                alias: Some("R1-MYSURU-001".into()),
             },
         );
         assert!(x.contains("<ID>All Masters</ID>"));
+        assert!(x.contains("<NAME>New &amp; Co</NAME><NAME>R1-MYSURU-001</NAME>"), "{x}");
+        let a = ledger_alias_alter("My Co", "New & Co", "R1-MYSURU-002");
+        assert!(a.contains("ACTION=\"Alter\"") && a.contains("<LANGUAGENAME.LIST ACTION=\"Replace\">"), "{a}");
         assert!(x.contains("<LEDGER NAME=\"New &amp; Co\" ACTION=\"Create\">"));
         assert!(x.contains("<ISBILLWISEON>Yes</ISBILLWISEON>"));
         assert!(x.contains("<ADDRESS>Mysuru</ADDRESS>"));

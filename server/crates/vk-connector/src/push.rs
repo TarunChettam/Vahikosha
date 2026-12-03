@@ -73,7 +73,11 @@ async fn ledger(
     company: &str,
 ) -> Result<(), SyncError> {
     let name = job.lookup_name.clone().unwrap_or_default();
+    // Setting a code on an existing ledger can safely be sent again; only a "create" is looked
+    // for first.
+    let alter = job.xml.contains("ACTION=\"Alter\"");
     if job.retry
+        && !alter
         && let Some((_, master_id)) = tally.find_ledger_by_name(company, &name).await?
     {
         let r = PushResult::Created { voucher_number: None, master_id: Some(master_id) };

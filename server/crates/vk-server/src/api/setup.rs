@@ -34,6 +34,10 @@ pub struct SetupRequest {
     pub organisation_name: String,
     pub server_name: Option<String>,
     pub workspace: WorkspaceInput,
+    /// More companies run by the same Owner, each with its own GSTIN and PAN (Tarun, 3 Dec 2026:
+    /// "I have 2 different GST No and PAN, and along with Cash"). Made together with the first.
+    #[serde(default)]
+    pub more_workspaces: Vec<WorkspaceInput>,
     pub owner: OwnerInput,
     pub device: DeviceInfo,
     /// Signature over "vahikosha-pair-v1:SETUP:<public_key>" proving the device holds its private key.
@@ -123,6 +127,18 @@ pub async fn setup(
         return Err(ApiError::BadRequest("organisation name is required".into()));
     }
     req.workspace.validate()?;
+    let mut names = vec![req.workspace.name.trim().to_lowercase()];
+    for w in &req.more_workspaces {
+        w.validate()?;
+        let n = w.name.trim().to_lowercase();
+        if names.contains(&n) {
+            return Err(ApiError::BadRequest(format!("two companies are named \"{}\"", w.name.trim())));
+        }
+        names.push(n);
+    }
+    if req.more_workspaces.len() > 49 {
+        return Err(ApiError::BadRequest("up to 50 companies can be added at setup".into()));
+    }
     req.device.validate()?;
     let login_id = validate_login_id(&req.owner.login_id)?;
     if req.owner.display_name.trim().is_empty() {
@@ -173,8 +189,8 @@ pub async fn setup(
                         w.name.trim(),
                         w.business_type,
                         clean_upper(&w.gstin),
-                        clean_upper(&w.pan),
-                        w.state_code,
+                        w.pan_or_from_gstin(),
+                        w.state_or_from_gstin(),
                         w.financial_year_start_month.unwrap_or(4),
                         now
                     ],
@@ -200,6 +216,34 @@ pub async fn setup(
                     params![att_id, device_id, ws_id, user_id, now],
                 )?;
                 device_event(tx, &device_id, Some(&ws_id), "attached_at_setup", Some(&user_id), json!({ "attachment_id": att_id }))?;
+                for m in &req.more_workspaces {
+                    let mid = new_id();
+                    tx.execute(
+                        "INSERT INTO workspace (id, organisation_id, name, business_type, gstin, pan, state_code,
+                                                financial_year_start_month, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+                        params![mid, org_id, m.name.trim(), m.business_type, clean_upper(&m.gstin), m.pan_or_from_gstin(), m.state_or_from_gstin(),
+                                m.financial_year_start_month.or(w.financial_year_start_month).unwrap_or(4), now],
+                    )?;
+                    let r = seed_roles(tx, &mid)?;
+                    tx.execute(
+                        "INSERT INTO workspace_member (id, workspace_id, user_id, role_id, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                        params![new_id(), mid, user_id, r["owner"], now],
+                    )?;
+                    let a = new_id();
+                    tx.execute(
+                        "INSERT INTO device_attachment (id, device_id, workspace_id, user_id, status, requested_at,
+                                                        decided_at, decided_by, decision_note, activated_at)
+                         VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?5, ?4, 'Owner device, attached at setup', ?5)",
+                        params![a, device_id, mid, user_id, now],
+                    )?;
+                    device_event(tx, &device_id, Some(&mid), "attached_at_setup", Some(&user_id), json!({ "attachment_id": a }))?;
+                    audit::append(tx, &AuditEntry {
+                        workspace_id: Some(&mid), actor_user_id: Some(&user_id), actor_device_id: Some(&device_id),
+                        action: "workspace.created", entity_type: "workspace", entity_id: Some(&mid),
+                        detail: json!({ "name": m.name.trim(), "at_setup": true }),
+                    })?;
+                }
                 audit::append(
                     tx,
                     &AuditEntry {

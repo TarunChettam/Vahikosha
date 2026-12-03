@@ -24,6 +24,8 @@ type Party = {
   credit_days: number | null; credit_limit_paise: number | null; group: { id: string; name: string } | null; territory: { id: string; name: string } | null;
   salesperson: { id: string; name: string } | null; collector: { id: string; name: string } | null; notes: string | null; archived: boolean; version: number;
   receivable_paise?: number; payable_paise?: number;
+  /** Party code (route code - city - count): Vahikosha's, else the Tally ledger's alias. */
+  code: string | null; code_in_tally: string | null; route_code: string | null; city: string | null; ledger_waiting: boolean;
 };
 type Contact = { id: string; name: string; designation: string | null; mobile: string | null; phone: string | null; email: string | null; whatsapp: boolean; is_primary: boolean };
 type PartyDetail = Party & { contacts: Contact[]; receivable?: Ageing; payable?: Ageing; received_not_in_tally_paise?: number; open: { promises: number; disputes: number; follow_ups: number } };
@@ -71,7 +73,7 @@ function PartyList() {
         }
       />
       <div className="toolbar">
-        <SearchBox value={q} onChange={setQ} placeholder="Search name, phone, GSTIN or contact" />
+        <SearchBox value={q} onChange={setQ} placeholder="Search name, code, phone, GSTIN or contact" />
         <div className="filters">
           <label className="sr-only" htmlFor="f-role">Role</label>
           <Select id="f-role" value={role} onChange={(e) => setRole(e.target.value)}>
@@ -139,6 +141,7 @@ function PartyList() {
                     <td>
                       <div className="cell-main">{p.name}</div>
                       <div className="cell-sub">
+                        {p.code ? <span className="mono">{p.code} · </span> : null}
                         {p.tally.linked ? (p.tally.group ?? "Tally") : "Not in Tally yet"}
                         {p.group ? ` · ${p.group.name}` : ""}{p.territory ? ` · ${p.territory.name}` : ""}
                       </div>
@@ -208,7 +211,7 @@ function PartyPage({ id, onBack }: { id: string; onBack: () => void }) {
       <div><Button icon="back" variant="ghost" onClick={onBack}>All parties</Button></div>
       <PageHeader
         title={d.name}
-        subtitle={[d.roles.map((r) => ROLE_LABEL[r] ?? r).join(", "), d.tally.linked ? `Tally: ${d.tally.group ?? "ledger"}` : "Not in Tally yet"].filter(Boolean).join(" · ")}
+        subtitle={[d.code, d.roles.map((r) => ROLE_LABEL[r] ?? r).join(", "), d.tally.linked ? `Tally: ${d.tally.group ?? "ledger"}` : "Not in Tally yet"].filter(Boolean).join(" · ")}
         actions={
           <>
             {tel ? <a className="btn btn-secondary btn-md" href={`tel:${tel}`}><Icon name="phone" /> <span>Call</span></a> : null}
@@ -216,10 +219,16 @@ function PartyPage({ id, onBack }: { id: string; onBack: () => void }) {
             {s.can("receivables", "create") ? <Button variant="primary" icon="receipt" onClick={() => setReceiving(true)}>Receive payment</Button> : null}
             {canFollow ? <Button icon="follow-up" onClick={() => setFollow("call")}>Add follow-up</Button> : null}
             {s.can("parties", "edit") ? <Button icon="edit" onClick={() => setEditing(true)}>Edit</Button> : null}
+            <LedgerPushButton d={d} onDone={() => void p.reload()} />
           </>
         }
       />
       {d.archived ? <Banner tone="warning">This party is archived. Its history stays.</Banner> : null}
+      {d.ledger_waiting && !d.tally.linked ? (
+        <Banner tone="info" title="Ledger waiting for Push to Tally">
+          Someone asked for this party's ledger to be created in Tally. It goes when the Owner or an Accountant presses Push ledger to Tally.
+        </Banner>
+      ) : null}
       {d.tally.linked && !d.tally.found ? <Banner tone="warning">This party's Tally ledger is not in the copy any more (it may have been deleted in Tally).</Banner> : null}
       {d.tally.deleted_in_tally ? <Banner tone="warning">This party's ledger was deleted in Tally. Vahikosha keeps it for history.</Banner> : null}
       {money && d.receivable ? (
@@ -262,6 +271,12 @@ function Summary({ d, reload }: { d: PartyDetail; reload: () => void }) {
     <div className="two-col">
       <Card title="Details">
         <dl className="kv">
+          <dt>Party code</dt>
+          <dd>
+            <span className="mono">{d.code ?? "—"}</span>{" "}
+            {d.code ? (d.code === d.code_in_tally ? <Badge tone="success">In Tally</Badge> : <Badge tone="warning">Not in Tally yet</Badge>) : null}
+          </dd>
+          {d.route_code || d.city ? <><dt>Route · City</dt><dd>{[d.route_code, d.city].filter(Boolean).join(" · ")}</dd></> : null}
           <dt>GSTIN</dt><dd className="mono">{d.gstin ?? "—"}</dd>
           {d.pan ? <><dt>PAN</dt><dd className="mono">{d.pan}</dd></> : null}
           <dt>Phone</dt><dd>{d.phone ?? "—"}</dd>
@@ -275,7 +290,8 @@ function Summary({ d, reload }: { d: PartyDetail; reload: () => void }) {
           {d.notes ? <><dt>Notes</dt><dd style={{ whiteSpace: "pre-line" }}>{d.notes}</dd></> : null}
         </dl>
         {d.tally.linked ? <p className="cell-sub" style={{ marginTop: 12 }}>Name, GSTIN, address and phone come from Tally. Change them in Tally and they follow here after the next sync.</p> : null}
-        {!d.tally.linked ? <p className="cell-sub" style={{ marginTop: 12 }}>This party is not in Tally yet. When one of its entries is pushed to Tally, its ledger is created under {d.tally.parent_for_new ?? "Sundry Debtors"} at the same time.</p> : null}
+        {!d.tally.linked ? <p className="cell-sub" style={{ marginTop: 12 }}>This party is not in Tally yet. Its ledger is created under {d.tally.parent_for_new ?? "Sundry Debtors"}{d.code ? `, with ${d.code} as its alias,` : ""} when the Owner or an Accountant presses Push ledger to Tally, or pushes one of its entries.</p> : null}
+        {d.tally.linked && d.code && d.code !== d.code_in_tally ? <p className="cell-sub" style={{ marginTop: 12 }}>The code {d.code} goes to Tally as this ledger's alias when the Owner or an Accountant presses Write code to Tally.{d.code_in_tally ? ` Tally now has ${d.code_in_tally}.` : ""}</p> : null}
       </Card>
       <Card title="Contacts" actions={s.can("parties", "edit") ? <Button size="sm" icon="add" onClick={() => setContact("new")}>Add contact</Button> : null}>
         {d.contacts.length === 0 ? <p className="muted">No contacts yet. Add the people you call at this party.</p> : (
@@ -438,6 +454,36 @@ function Activity({ id }: { id: string }) {
   );
 }
 
+/** Push to Tally on one party, for the Owner or an Accountant: create its ledger (code as alias),
+ *  or write its code to the ledger it already has. */
+function LedgerPushButton({ d, onDone }: { d: PartyDetail; onDone: () => void }) {
+  const s = useSession();
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<string | null>(null);
+  if (!s.can("tally", "approve") || d.archived) return null;
+  const create = !d.tally.linked;
+  if (!create && (!d.code || d.code === d.code_in_tally)) return null;
+  async function go() {
+    setBusy(true);
+    setMsg(null);
+    try {
+      await bridge.api("POST", s.ws(`/parties/${d.id}/push-ledger`), {});
+      setMsg(create ? "Ledger queued for Tally." : "Code queued for Tally.");
+      onDone();
+    } catch (err) {
+      setMsg((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <>
+      <Button icon="tally" busy={busy} onClick={() => void go()}>{create ? "Push ledger to Tally" : "Write code to Tally"}</Button>
+      {msg ? <span className="cell-sub" role="status">{msg}</span> : null}
+    </>
+  );
+}
+
 // ---------- dialogs ----------
 
 function PartyDialog({ open, party, lists, onClose, onSaved }: { open: boolean; party?: PartyDetail; lists: Lists | null; onClose: () => void; onSaved: (p: Party) => void }) {
@@ -448,23 +494,44 @@ function PartyDialog({ open, party, lists, onClose, onSaved }: { open: boolean; 
   const [f, setF] = useState(() => init(party));
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // New party: the companies to make it in (none ticked at first) and "Create ledger in Tally".
+  const many = !party && s.sameOrg.length > 1;
+  const [companies, setCompanies] = useState<string[]>([]);
+  const [ledger, setLedger] = useState(false);
+  const [making, setMaking] = useState(false);
   useEffect(() => {
     if (open) {
       setF(init(party));
       setError(null);
+      setCompanies([]);
+      setLedger(false);
     }
   }, [open, party]);
+  async function makeCode() {
+    setMaking(true);
+    try {
+      const q = new URLSearchParams({ route: f.route_code, city: f.city });
+      const out = await bridge.api<{ code: string }>("GET", s.ws(`/party-code?${q}`));
+      setF((x) => ({ ...x, code: out.code }));
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setMaking(false);
+    }
+  }
   const set = (k: keyof ReturnType<typeof init>) => (e: { target: { value: string } }) => setF((x) => ({ ...x, [k]: e.target.value }));
 
   async function submit(e: FormEvent) {
     e.preventDefault();
     setError(null);
     if (!f.roles.length) return setError("Choose at least one role.");
+    if (many && !companies.length) return setError("Tick at least one company to make this party in.");
     const limit = f.credit_limit.trim() ? toPaise(f.credit_limit) : null;
     if (f.credit_limit.trim() && limit == null) return setError("Credit limit is not a valid amount.");
     const body: Record<string, unknown> = {
       roles: f.roles, notes: f.notes, credit_days: f.credit_days.trim() ? Number(f.credit_days) : null, credit_limit_paise: limit,
       group_id: f.group_id || null, territory_id: f.territory_id || null, pan: f.pan,
+      code: f.code, route_code: f.route_code, city: f.city,
     };
     if (full && s.scope("parties", "edit") === "workspace") {
       body.salesperson_id = f.salesperson_id || null;
@@ -474,8 +541,18 @@ function PartyDialog({ open, party, lists, onClose, onSaved }: { open: boolean; 
     if (party) body.version = party.version;
     setBusy(true);
     try {
-      const out = await bridge.api<Party>(party ? "PATCH" : "POST", party ? s.ws(`/parties/${party.id}`) : s.ws("/parties"), body);
-      onSaved(out);
+      if (party) {
+        onSaved(await bridge.api<Party>("PATCH", s.ws(`/parties/${party.id}`), body));
+      } else {
+        type Made = { company: { id: string; name: string }; id: string; ledger: "queued" | "waiting" | "not_asked" };
+        const out = await bridge.api<{ parties: Made[] }>("POST", s.ws("/parties/in-companies"), {
+          party: body, companies: many ? companies : [s.workspaceId], create_ledger: ledger,
+        });
+        const here = out.parties.find((m) => m.company.id === s.workspaceId) ?? null;
+        const first = out.parties[0];
+        if (here) onSaved({ id: here.id } as Party);
+        else if (first) s.openCompany(first.company.id, "parties", { party: first.id });
+      }
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -491,7 +568,7 @@ function PartyDialog({ open, party, lists, onClose, onSaved }: { open: boolean; 
         {linked ? <Banner tone="info">Name, GSTIN, address and phone come from Tally. Change them in Tally.</Banner> : null}
         {!linked ? (
           <>
-            <Field label="Party name" required hint={party ? undefined : "Use the name you want as its Tally ledger. It is created in Tally only when you push one of its entries."}>
+            <Field label="Party name" required hint={party ? undefined : "Use the name you want as its Tally ledger. It goes to Tally only on a Push to Tally press, or when you tick Create its ledger in Tally below."}>
               {(p) => <TextInput {...p} value={f.name} maxLength={200} onChange={set("name")} autoFocus />}
             </Field>
             <div className="form-row">
@@ -513,6 +590,50 @@ function PartyDialog({ open, party, lists, onClose, onSaved }: { open: boolean; 
               </Field>
             </div>
           </>
+        ) : null}
+        <div className="form-row">
+          <Field label="Route code" hint="For example R1.">
+            {(p) => <TextInput {...p} className="input mono" value={f.route_code} maxLength={10} onChange={(e) => setF((x) => ({ ...x, route_code: e.target.value.toUpperCase() }))} />}
+          </Field>
+          <Field label="City">{(p) => <TextInput {...p} value={f.city} maxLength={60} onChange={set("city")} />}</Field>
+        </div>
+        <div className="form-row">
+          <Field label="Party code" hint={linked ? "Goes to Tally as the ledger's alias when the Owner or an Accountant presses Write code to Tally." : "Goes to Tally as the ledger's alias. No two parties share a code."}>
+            {(p) => (
+              <div className="input-and-button">
+                <TextInput {...p} className="input mono" value={f.code} maxLength={30} onChange={(e) => setF((x) => ({ ...x, code: e.target.value.toUpperCase() }))} placeholder="R1-MYSURU-001" />
+                <Button onClick={() => void makeCode()} busy={making} disabled={!f.route_code.trim() && !f.city.trim()}>Make code</Button>
+              </div>
+            )}
+          </Field>
+        </div>
+        {!party ? (
+          <fieldset className="fieldset">
+            {many ? (
+              <>
+                <legend className="field-label">Make this party in</legend>
+                <div className="filters">
+                  {s.sameOrg.map((w) => (
+                    <label key={w.id} className="check">
+                      <input type="checkbox" checked={companies.includes(w.id)} onChange={(e) => setCompanies((c) => (e.target.checked ? [...c, w.id] : c.filter((x) => x !== w.id)))} /> {w.name}
+                    </label>
+                  ))}
+                </div>
+                <p className="field-hint">Tick each company that deals with this party. The copies are linked as one party in All companies. Party group, territory and people are set only in {s.workspace.name}.</p>
+              </>
+            ) : null}
+            <label className="check">
+              <input type="checkbox" checked={ledger} onChange={(e) => setLedger(e.target.checked)} />
+              <span>
+                Create its ledger in Tally{many ? " in each ticked company" : ""}
+                <span className="field-hint" style={{ display: "block" }}>
+                  {s.can("tally", "approve")
+                    ? "Ticking this is your Push to Tally press: the ledger goes to Tally with the party code as its alias."
+                    : "The ledger waits until the Owner or an Accountant presses Push ledger to Tally."}
+                </span>
+              </span>
+            </label>
+          </fieldset>
         ) : null}
         <fieldset className="fieldset">
           <legend className="field-label">Roles</legend>
@@ -583,6 +704,7 @@ function init(p?: PartyDetail) {
     salesperson_id: p?.salesperson?.id ?? "", collector_id: p?.collector?.id ?? "", notes: p?.notes ?? "",
     credit_days: p?.credit_days != null ? String(p.credit_days) : "",
     credit_limit: p?.credit_limit_paise != null ? String(p.credit_limit_paise / 100) : "",
+    code: p?.code ?? "", route_code: p?.route_code ?? "", city: p?.city ?? "",
   };
 }
 

@@ -5,6 +5,7 @@ import { gstinError, loginIdError, MONTHS, panError, passwordError, STATES, stat
 import { Welcome } from "./Welcome";
 
 type Business = { name: string; group: string; type: string; gstin: string; pan: string; state: string; fyMonth: number };
+type Company = { name: string; gstin: string; pan: string; state: string; type: string };
 type Owner = { name: string; loginId: string; password: string; confirm: string; email: string; mobile: string };
 
 export function Setup({ status, needsCode, onDone, onBack }: { status: Status; needsCode: boolean; onDone: (loginId: string) => void; onBack: () => void }) {
@@ -17,17 +18,39 @@ export function Setup({ status, needsCode, onDone, onBack }: { status: Status; n
   const [recovery, setRecovery] = useState<string | null>(null);
   const [kept, setKept] = useState(false);
   const [setupCode, setSetupCode] = useState("");
+  // More companies run by the same Owner, each with its own GSTIN and PAN (for example a second
+  // GST company and a Cash book).
+  const [more, setMore] = useState<Company[]>([]);
+  const [moreErrors, setMoreErrors] = useState<Record<string, string | null>[]>([]);
+  const setCo = (i: number, c: Partial<Company>) => setMore(more.map((m, j) => (j === i ? { ...m, ...c } : m)));
 
   function nextFromBusiness(e: FormEvent) {
     e.preventDefault();
     const errs = {
       setupCode: !needsCode || setupCode.replace(/[^a-z0-9]/gi, "").length === 10 ? null : "The setup code has 10 letters and digits. It is in the Vahikosha server's log.",
-      name: biz.name.trim() ? null : "Enter your business name as it appears on your GST certificate.",
+      name: biz.name.trim() ? null : "Enter your company name as it appears on its GST certificate.",
+      group: /[,;]/.test(biz.group)
+        ? "This looks like a list of companies. Type one name for the group, and add each company with \"Add another company\"."
+        : more.length && !biz.group.trim()
+          ? "Give your group of companies one name, for example Chittam Group."
+          : null,
       gstin: gstinError(biz.gstin),
       pan: panError(biz.pan),
     };
+    const names = [biz.name.trim().toLowerCase()];
+    const mErrs = more.map((m) => {
+      const n = m.name.trim().toLowerCase();
+      const e = {
+        name: !n ? "Enter this company's name, or remove it." : names.includes(n) ? "Two companies cannot have the same name." : null,
+        gstin: gstinError(m.gstin),
+        pan: panError(m.pan),
+      };
+      names.push(n);
+      return e;
+    });
     setErrors(errs);
-    if (!Object.values(errs).some(Boolean)) setStep(2);
+    setMoreErrors(mErrs);
+    if (!Object.values(errs).some(Boolean) && !mErrs.some((e) => Object.values(e).some(Boolean))) setStep(2);
   }
 
   async function createBusiness(e: FormEvent) {
@@ -44,7 +67,19 @@ export function Setup({ status, needsCode, onDone, onBack }: { status: Status; n
     setError(null);
     try {
       const gstin = biz.gstin.trim().toUpperCase() || null;
+      const company = (c: Company) => {
+        const g = c.gstin.trim().toUpperCase() || null;
+        return {
+          name: c.name.trim(),
+          business_type: c.type,
+          gstin: g,
+          pan: c.pan.trim().toUpperCase() || (g ? g.slice(2, 12) : null),
+          state_code: c.state || (g ? g.slice(0, 2) : null),
+          financial_year_start_month: biz.fyMonth,
+        };
+      };
       const out = await bridge.runSetup({
+        more_workspaces: more.map(company),
         organisation_name: biz.group.trim() || biz.name.trim(),
         server_name: null,
         workspace: {
@@ -85,18 +120,23 @@ export function Setup({ status, needsCode, onDone, onBack }: { status: Status; n
           <form className="form" onSubmit={nextFromBusiness} noValidate>
             <div className="panel-head">
               <h1>Your business</h1>
-              <p>Step 1 of 3. You can change these later in Profile &amp; Business.</p>
+              <p>Step 1 of 3. Add every company you run, each with its own GSTIN and PAN. You can change these, or add more companies, later.</p>
             </div>
             {needsCode ? (
               <Field label="Setup code" required error={errors.setupCode} hint="10 letters and digits, shown in the Vahikosha server's log when it first starts. It works once.">
                 {(p) => <TextInput {...p} className="input code-input" value={setupCode} onChange={(e) => setSetupCode(e.target.value.toUpperCase())} autoFocus autoComplete="off" spellCheck={false} maxLength={11} />}
               </Field>
             ) : null}
-            <Field label="Business name" required error={errors.name}>
-              {(p) => <TextInput {...p} value={biz.name} onChange={(e) => setBiz({ ...biz, name: e.target.value })} autoFocus={!needsCode} maxLength={200} />}
+            <Field
+              label="Group name"
+              error={errors.group}
+              hint="One name for all your companies together, for example Chittam Group. Leave empty if you run only one company. Do not list the companies here."
+            >
+              {(p) => <TextInput {...p} value={biz.group} onChange={(e) => (setBiz({ ...biz, group: e.target.value }), setErrors({ ...errors, group: null }))} autoFocus={!needsCode} maxLength={200} placeholder="Chittam Group" />}
             </Field>
-            <Field label="Group name" hint="Only if you run more than one business. Leave empty to use the business name.">
-              {(p) => <TextInput {...p} value={biz.group} onChange={(e) => setBiz({ ...biz, group: e.target.value })} maxLength={200} />}
+            <h2 className="setup-co-head">{more.length ? "Company 1" : "Your company"}</h2>
+            <Field label="Company name" required error={errors.name} hint="As it appears on its GST certificate.">
+              {(p) => <TextInput {...p} value={biz.name} onChange={(e) => setBiz({ ...biz, name: e.target.value })} maxLength={200} />}
             </Field>
             <div className="form-row">
               <Field label="GSTIN" error={errors.gstin} hint="Optional. Fills the state for you.">
@@ -149,6 +189,68 @@ export function Setup({ status, needsCode, onDone, onBack }: { status: Status; n
                   </Select>
                 )}
               </Field>
+            </div>
+            {more.map((m, i) => (
+              <fieldset key={i} className="setup-co">
+                <div className="setup-co-top">
+                  <h2 className="setup-co-head">Company {i + 2}</h2>
+                  <Button variant="ghost" size="sm" icon="delete" onClick={() => { setMore(more.filter((_, j) => j !== i)); setMoreErrors(moreErrors.filter((_, j) => j !== i)); }}>
+                    Remove
+                  </Button>
+                </div>
+                <Field label="Company name" required error={moreErrors[i]?.name}>
+                  {(p) => <TextInput {...p} value={m.name} onChange={(e) => setCo(i, { name: e.target.value })} maxLength={200} />}
+                </Field>
+                <div className="form-row">
+                  <Field label="GSTIN" error={moreErrors[i]?.gstin} hint="Leave empty for a company without GST, such as Cash.">
+                    {(p) => (
+                      <TextInput
+                        {...p}
+                        className="input mono"
+                        value={m.gstin}
+                        maxLength={15}
+                        onChange={(e) => {
+                          const g = e.target.value.toUpperCase();
+                          const st = stateFromGstin(g);
+                          setCo(i, { gstin: g, state: st ?? m.state, pan: st && !m.pan ? g.slice(2, 12) : m.pan });
+                        }}
+                      />
+                    )}
+                  </Field>
+                  <Field label="PAN" error={moreErrors[i]?.pan}>
+                    {(p) => <TextInput {...p} className="input mono" value={m.pan} maxLength={10} onChange={(e) => setCo(i, { pan: e.target.value.toUpperCase() })} />}
+                  </Field>
+                </div>
+                <div className="form-row">
+                  <Field label="State">
+                    {(p) => (
+                      <Select {...p} value={m.state} onChange={(e) => setCo(i, { state: e.target.value })}>
+                        <option value="">Choose a state</option>
+                        {STATES.map(([c, n]) => (
+                          <option key={c} value={c}>{c} · {n}</option>
+                        ))}
+                      </Select>
+                    )}
+                  </Field>
+                  <Field label="Type of business">
+                    {(p) => (
+                      <Select {...p} value={m.type} onChange={(e) => setCo(i, { type: e.target.value })}>
+                        <option value="trader">Trader</option>
+                        <option value="distributor">Distributor or dealer</option>
+                        <option value="manufacturer">Manufacturer</option>
+                        <option value="service">Service business</option>
+                        <option value="other">Other</option>
+                      </Select>
+                    )}
+                  </Field>
+                </div>
+              </fieldset>
+            ))}
+            <div>
+              <Button icon="add" onClick={() => setMore([...more, { name: "", gstin: "", pan: "", state: biz.state, type: biz.type }])}>
+                Add another company
+              </Button>
+              <p className="field-hint">Run more than one company, with a different GSTIN and PAN, or a Cash book? Add each one here.</p>
             </div>
             <div className="panel-actions">
               <Button variant="ghost" icon="back" onClick={onBack}>Back</Button>

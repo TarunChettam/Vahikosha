@@ -37,7 +37,8 @@ fn trimmed(v: &Option<String>, max: usize) -> ApiResult<Option<String>> {
 }
 
 fn digits_ok(v: &Option<String>) -> bool {
-    v.as_deref().is_none_or(|s| {
+    // An empty box means "no number".
+    v.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none_or(|s| {
         let d: String = s.chars().filter(char::is_ascii_digit).collect();
         (6..=15).contains(&d.len()) && s.chars().all(|c| c.is_ascii_digit() || " +-()".contains(c))
     })
@@ -102,7 +103,8 @@ const PARTY_COLS: &str = "p.id, p.name, p.source, p.tally_ledger_guid, l.name, l
     COALESCE(l.mobile, l.phone, p.phone), COALESCE(l.email, p.email), p.pan, p.credit_days, p.credit_limit_paise,
     p.group_id, g.name, p.territory_id, t.name, p.branch_id, p.salesperson_id, us.display_name, p.collector_id, uc.display_name,
     p.notes, p.archived_at, p.created_at, p.updated_at, p.version, l.closing_paise, l.credit_period, p.tally_parent,
-    (SELECT GROUP_CONCAT(role) FROM party_role r WHERE r.party_id = p.id)";
+    (SELECT GROUP_CONCAT(role) FROM party_role r WHERE r.party_id = p.id),
+    p.code, l.alias, p.route_code, p.city, p.ledger_wanted_at";
 
 const PARTY_FROM: &str = "FROM party p
     LEFT JOIN tally_ledger l ON l.workspace_id = p.workspace_id AND l.guid = p.tally_ledger_guid
@@ -152,6 +154,12 @@ fn party_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "updated_at": r.get::<_, i64>(28)?,
         "version": r.get::<_, i64>(29)?,
         "roles": roles,
+        // The party code: Vahikosha's, or the alias Tally has for the ledger.
+        "code": r.get::<_, Option<String>>(34)?.or(r.get::<_, Option<String>>(35)?),
+        "code_in_tally": r.get::<_, Option<String>>(35)?,
+        "route_code": r.get::<_, Option<String>>(36)?,
+        "city": r.get::<_, Option<String>>(37)?,
+        "ledger_waiting": r.get::<_, Option<i64>>(38)?.is_some(),
     }))
 }
 
@@ -192,6 +200,7 @@ pub async fn list_parties(State(state): State<AppState>, ctx: WsCtx, Query(q): Q
                 let mut filter = format!(
                     "p.workspace_id = ?1 AND {} AND (p.archived_at IS NULL) <> ?2
                      AND (p.name LIKE ?3 OR IFNULL(COALESCE(l.gstin, p.gstin), '') LIKE ?3 OR IFNULL(COALESCE(l.mobile, l.phone, p.phone), '') LIKE ?3
+                          OR IFNULL(COALESCE(p.code, l.alias), '') LIKE ?3
                           OR EXISTS (SELECT 1 FROM party_contact pc WHERE pc.party_id = p.id AND pc.archived_at IS NULL AND (pc.name LIKE ?3 OR IFNULL(pc.mobile, '') LIKE ?3)))
                      AND (?4 = '' OR EXISTS (SELECT 1 FROM party_role r WHERE r.party_id = p.id AND r.role = ?4))
                      AND (?5 = '' OR p.group_id = ?5) AND (?6 = '' OR p.territory_id = ?6)
@@ -219,8 +228,8 @@ pub async fn list_parties(State(state): State<AppState>, ctx: WsCtx, Query(q): Q
                     ))?
                     .query_map(args, |r| {
                         let mut v = party_json(r)?;
-                        v["receivable_paise"] = json!(r.get::<_, i64>(34)?);
-                        v["payable_paise"] = json!(r.get::<_, i64>(35)?);
+                        v["receivable_paise"] = json!(r.get::<_, i64>(39)?);
+                        v["payable_paise"] = json!(r.get::<_, i64>(40)?);
                         Ok(v)
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -290,6 +299,11 @@ fn contacts(c: &Connection, party: &str) -> rusqlite::Result<Vec<Value>> {
 #[derive(Deserialize, Default)]
 pub struct PartyInput {
     name: Option<String>,
+    /// Party code (route code, city, running number), sent to Tally as the ledger's alias.
+    /// An empty string clears it.
+    code: Option<String>,
+    route_code: Option<String>,
+    city: Option<String>,
     roles: Option<Vec<String>>,
     /// For a party made in Vahikosha: the Tally group its ledger will go under.
     tally_parent: Option<String>,
@@ -399,6 +413,10 @@ pub async fn create_party(State(state): State<AppState>, ctx: WsCtx, Json(b): Js
                 if name_taken(tx, &ws, &name, None)? {
                     return Err(ApiError::Conflict(format!("a party or Tally ledger named \"{name}\" already exists")));
                 }
+                let code = clean_code(&b.code)?;
+                if let Some(code) = &code {
+                    check_code_free(tx, &ctx, code, &[])?;
+                }
                 // Someone who sees only their own parties is put in charge of the new one.
                 let (mut sp, mut col) = (b.salesperson_id.clone().flatten(), b.collector_id.clone().flatten());
                 if !full {
@@ -424,7 +442,11 @@ pub async fn create_party(State(state): State<AppState>, ctx: WsCtx, Json(b): Js
                 for r in &roles {
                     tx.execute("INSERT INTO party_role (workspace_id, party_id, role) VALUES (?1, ?2, ?3)", params![ws, id, r])?;
                 }
-                ctx.audit(tx, "party.created", "party", Some(&id), json!({ "name": name, "roles": roles }))?;
+                tx.execute(
+                    "UPDATE party SET code = ?3, route_code = ?4, city = ?5 WHERE workspace_id = ?1 AND id = ?2",
+                    params![ws, id, code, code_part(&b.route_code), trimmed(&b.city, 60)?],
+                )?;
+                ctx.audit(tx, "party.created", "party", Some(&id), json!({ "name": name, "roles": roles, "code": code }))?;
                 Ok(id)
             })?;
             Ok(Json(s.store.read(|c| load_party(c, &ws, &id, &scope))?))
@@ -488,6 +510,15 @@ pub async fn update_party(
                 if b.phone.is_some() { sets.push(("phone", opt(trimmed(&b.phone, 20)?))); }
                 if b.email.is_some() { sets.push(("email", opt(trimmed(&b.email, 200)?))); }
                 if b.notes.is_some() { sets.push(("notes", opt(trimmed(&b.notes, 2000)?))); }
+                if b.code.is_some() {
+                    let code = clean_code(&b.code)?;
+                    if let Some(c) = &code {
+                        check_code_free(tx, &ctx, c, std::slice::from_ref(&id))?;
+                    }
+                    sets.push(("code", opt(code)));
+                }
+                if b.route_code.is_some() { sets.push(("route_code", opt(code_part(&b.route_code)))); }
+                if b.city.is_some() { sets.push(("city", opt(trimmed(&b.city, 60)?))); }
                 if let Some(v) = b.credit_days { sets.push(("credit_days", v.map(V::Integer).unwrap_or(V::Null))); }
                 if let Some(v) = b.credit_limit_paise { sets.push(("credit_limit_paise", v.map(V::Integer).unwrap_or(V::Null))); }
                 if let Some(v) = &b.group_id { sets.push(("group_id", opt(v.clone()))); }
@@ -716,6 +747,7 @@ pub async fn search(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<S
                          FROM party p LEFT JOIN tally_ledger l ON l.workspace_id = p.workspace_id AND l.guid = p.tally_ledger_guid
                          WHERE p.workspace_id = ?1 AND p.archived_at IS NULL AND {}
                            AND (p.name LIKE ?2 OR IFNULL(COALESCE(l.gstin, p.gstin), '') LIKE ?2 OR IFNULL(COALESCE(l.mobile, l.phone, p.phone), '') LIKE ?2
+                                OR IFNULL(COALESCE(p.code, l.alias), '') LIKE ?2
                                 OR EXISTS (SELECT 1 FROM party_contact pc WHERE pc.party_id = p.id AND pc.archived_at IS NULL AND (pc.name LIKE ?2 OR IFNULL(pc.mobile, '') LIKE ?2)))
                          ORDER BY (p.name LIKE ?3) DESC, p.name COLLATE NOCASE LIMIT 8",
                         scope.sql()
@@ -886,4 +918,326 @@ pub async fn party_activity(State(state): State<AppState>, ctx: WsCtx, Path((_ws
 /// Ledger names a person may see (for filtering Tally figures to their parties).
 pub fn ledger_names(c: &Connection, ws: &str, scope: &PartyScope) -> rusqlite::Result<HashSet<String>> {
     Ok(books::parties_by_ledger(c, ws, scope)?.into_keys().collect())
+}
+
+// ---------- party codes, and creating a party in several companies ----------
+//
+// Tarun, 3 Dec 2026: a party code is made of the route code, the city and a running number
+// (R1-MYSURU-001). It goes to Tally as the ledger's alias, on a press of Push to Tally only. A
+// new party can be made in any of the person's companies at once (none ticked at first), and its
+// ledger created in each; when the Owner or an Accountant ticks "Create ledger in Tally" that
+// counts as their press, otherwise the ledger waits for them.
+
+/// One part of a code: upper case letters and digits only.
+pub fn code_part(v: &Option<String>) -> Option<String> {
+    let s: String = v.as_deref().unwrap_or("").chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_uppercase();
+    (!s.is_empty()).then_some(s)
+}
+
+/// A code as typed: trimmed, upper case, spaces turned into dashes. Letters, digits, - and / only.
+pub fn clean_code(v: &Option<String>) -> ApiResult<Option<String>> {
+    let Some(raw) = v.as_deref().map(str::trim).filter(|s| !s.is_empty()) else { return Ok(None) };
+    let s: String = raw.split_whitespace().collect::<Vec<_>>().join("-").to_uppercase();
+    if s.chars().count() > 30 || !s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '/') {
+        return Err(ApiError::BadRequest("a party code may have letters, digits, - and / only (up to 30)".into()));
+    }
+    Ok(Some(s))
+}
+
+/// The next free code for a route and city across every company of the organisation:
+/// ROUTE-CITY-001, then 002... (CITY-001 when there is no route code).
+pub fn next_code(c: &Connection, org: &str, route: Option<&str>, city: Option<&str>) -> rusqlite::Result<String> {
+    let prefix: String = [route, city].into_iter().flatten().filter(|p| !p.is_empty()).map(|p| format!("{p}-")).collect();
+    let used: Vec<String> = c
+        .prepare(
+            "SELECT p.code FROM party p JOIN workspace w ON w.id = p.workspace_id WHERE w.organisation_id = ?1 AND p.code LIKE ?2 || '%'
+             UNION SELECT l.alias FROM tally_ledger l JOIN workspace w ON w.id = l.workspace_id WHERE w.organisation_id = ?1 AND l.alias LIKE ?2 || '%'",
+        )?
+        .query_map(params![org, prefix], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let top = used
+        .iter()
+        .filter_map(|u| u.get(prefix.len()..).filter(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())))
+        .filter_map(|n| n.parse::<u32>().ok())
+        .max()
+        .unwrap_or(0);
+    Ok(format!("{prefix}{:03}", top + 1))
+}
+
+fn org_of(c: &Connection, ws: &str) -> rusqlite::Result<String> {
+    c.query_row("SELECT organisation_id FROM workspace WHERE id = ?1", [ws], |r| r.get(0))
+}
+
+/// Two different parties never share a code. The same party in another company (linked in All
+/// companies) may, and should, carry the same code. `me`: the party (or new copies) being saved.
+pub fn check_code_free(c: &Connection, ctx: &WsCtx, code: &str, me: &[String]) -> ApiResult<()> {
+    let org = org_of(c, &ctx.workspace_id)?;
+    let others: Vec<(String, String, String)> = c
+        .prepare(
+            "SELECT p.workspace_id, p.id, p.name FROM party p JOIN workspace w ON w.id = p.workspace_id
+             LEFT JOIN tally_ledger l ON l.workspace_id = p.workspace_id AND l.guid = p.tally_ledger_guid
+             WHERE w.organisation_id = ?1 AND p.archived_at IS NULL AND COALESCE(p.code, l.alias) = ?2 COLLATE NOCASE",
+        )?
+        .query_map(params![org, code], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let others: Vec<_> = others.into_iter().filter(|o| !me.contains(&o.1)).collect();
+    if others.is_empty() {
+        return Ok(());
+    }
+    let (_, all) = super::companies::companies(c, ctx)?;
+    let links = super::companies::party_links_all(c, &org, &all)?;
+    let groups: HashSet<usize> = me.iter().filter_map(|id| links.find(id)).map(|i| links.group[i]).collect();
+    for (ws, id, name) in others {
+        let same = links.find(&id).is_some_and(|i| groups.contains(&links.group[i]) && !me.iter().any(|m| links.find(m).is_some_and(|j| links.recs[j].company == links.recs[i].company)));
+        if !same {
+            let co = all.iter().find(|c| c.ctx.workspace_id == ws);
+            return Err(ApiError::Conflict(match co {
+                Some(co) => format!("the code {code} is already used by {name} in {}", co.name),
+                None => format!("the code {code} is already used by another party"),
+            }));
+        }
+    }
+    Ok(())
+}
+
+/// Pushing is on and a Tally company is chosen for this business; returns the company's name.
+fn push_ready(c: &Connection, ws: &str) -> ApiResult<String> {
+    let link = crate::tally::load_link(c, ws)?;
+    let l = crate::tally::ensure_configured(link.as_ref())?;
+    let on: bool = c.query_row("SELECT push_enabled FROM tally_link WHERE workspace_id = ?1", [ws], |r| r.get(0))?;
+    if !on {
+        return Err(ApiError::Denied("tally_push_off", "Push to Tally is switched off for this business".into()));
+    }
+    Ok(l.company_name.clone().unwrap_or_default())
+}
+
+/// Queue "create this party's ledger in Tally", with its code as the alias. This is a press of
+/// Push to Tally: callers check tally.approve. Returns the push ID.
+pub fn queue_ledger(tx: &Transaction<'_>, ctx: &WsCtx, pid: &str, company: &str, default_parent: &str) -> ApiResult<String> {
+    let ws = &ctx.workspace_id;
+    #[allow(clippy::type_complexity)]
+    let (name, parent, gstin, state, address, pincode, phone, email, days, code): (
+        String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<i64>, Option<String>,
+    ) = tx.query_row(
+        "SELECT name, tally_parent, gstin, state, address, pincode, phone, email, credit_days, code FROM party WHERE id = ?1 AND workspace_id = ?2",
+        params![pid, ws],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)),
+    )?;
+    let draft = vk_tally::push::LedgerDraft {
+        name: name.clone(),
+        parent: parent.unwrap_or_else(|| default_parent.to_string()),
+        gstin, state, address, pincode, mobile: phone, email, credit_days: days, alias: code,
+    };
+    let (lid, now) = (new_id(), now_ms());
+    tx.execute(
+        "INSERT INTO tally_push (id, workspace_id, entry_type, entry_id, remote_id, xml, status, requested_by, requested_at, kind, lookup_name)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, ?8, 'ledger', ?9)",
+        params![lid, ws, super::money::LEDGER_TYPE, pid, format!("vahikosha-ledger-{lid}"), vk_tally::push::ledger_import(company, &draft), ctx.auth.user_id, now, name],
+    )
+    .map_err(|e| match ApiError::from(e) {
+        ApiError::Conflict(_) => ApiError::Conflict("this party's ledger is already on its way to Tally".into()),
+        other => other,
+    })?;
+    tx.execute("UPDATE party SET ledger_wanted_at = NULL, ledger_wanted_by = NULL WHERE id = ?1 AND workspace_id = ?2", params![pid, ws])?;
+    ctx.audit(tx, "tally.ledger_push_requested", "party", Some(pid), json!({ "name": name, "parent": draft.parent, "alias": draft.alias }))?;
+    Ok(lid)
+}
+
+#[derive(Deserialize)]
+pub struct CodeQ {
+    route: Option<String>,
+    city: Option<String>,
+}
+
+/// The next free code for this route and city.
+pub async fn suggest_code(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<CodeQ>) -> ApiResult<Json<Value>> {
+    ctx.require("parties", "view")?;
+    state
+        .db(move |s| {
+            s.store.read(|c| {
+                let org = org_of(c, &ctx.workspace_id)?;
+                let code = next_code(c, &org, code_part(&q.route).as_deref(), code_part(&q.city).as_deref())?;
+                Ok::<_, ApiError>(Json(json!({ "code": code })))
+            })
+        })
+        .await
+}
+
+/// Push to Tally pressed on a party: create its ledger (with the code as alias), or, for a party
+/// already in Tally, set its code as the ledger's alias. Owner or Accountant (tally.approve).
+pub async fn push_ledger(State(state): State<AppState>, ctx: WsCtx, Path((_ws, id)): Path<(String, String)>) -> ApiResult<Json<Value>> {
+    ctx.require("tally", "approve")?;
+    let scope = PartyScope::new(&ctx, ctx.require("parties", "view")?);
+    let ws = ctx.workspace_id.clone();
+    let wake_ws = ws.clone();
+    let out = state
+        .db(move |s| {
+            s.store.write(|tx| {
+                if !scope.allows_party(tx, &ws, &id)? {
+                    return Err(ApiError::NotFound);
+                }
+                let company = push_ready(tx, &ws)?;
+                let (code, ledger, alias, parent): (Option<String>, Option<String>, Option<String>, Option<String>) = tx.query_row(
+                    "SELECT p.code, l.name, l.alias, p.tally_parent FROM party p
+                     LEFT JOIN tally_ledger l ON l.workspace_id = p.workspace_id AND l.guid = p.tally_ledger_guid AND l.deleted_in_tally = 0
+                     WHERE p.workspace_id = ?1 AND p.id = ?2",
+                    params![ws, id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )?;
+                match ledger {
+                    None => {
+                        let lid = queue_ledger(tx, &ctx, &id, &company, parent.as_deref().unwrap_or("Sundry Debtors"))?;
+                        Ok(Json(json!({ "id": lid, "status": "queued", "what": "ledger" })))
+                    }
+                    Some(ledger) => {
+                        let code = code.ok_or_else(|| ApiError::BadRequest("this party is already in Tally and has no code to send".into()))?;
+                        if alias.as_deref() == Some(code.as_str()) {
+                            return Err(ApiError::BadRequest(format!("Tally already has {code} as this ledger's alias")));
+                        }
+                        let (pid, now) = (new_id(), now_ms());
+                        tx.execute(
+                            "INSERT INTO tally_push (id, workspace_id, entry_type, entry_id, remote_id, xml, status, requested_by, requested_at, kind, lookup_name)
+                             VALUES (?1, ?2, 'party_code', ?3, ?4, ?5, 'queued', ?6, ?7, 'ledger', ?8)",
+                            params![pid, ws, format!("{id}:{code}"), format!("vahikosha-code-{pid}"), vk_tally::push::ledger_alias_alter(&company, &ledger, &code), ctx.auth.user_id, now, ledger],
+                        )
+                        .map_err(|e| match ApiError::from(e) {
+                            ApiError::Conflict(_) => ApiError::Conflict("this code is already on its way to Tally".into()),
+                            other => other,
+                        })?;
+                        ctx.audit(tx, "tally.code_push_requested", "party", Some(&id), json!({ "ledger": ledger, "code": code, "old": alias }))?;
+                        Ok(Json(json!({ "id": pid, "status": "queued", "what": "code" })))
+                    }
+                }
+            })
+        })
+        .await?;
+    crate::tally::wake(&state.0, &wake_ws);
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+pub struct NewInCompanies {
+    party: PartyInput,
+    /// The businesses to make the party in (none is ticked at first; at least one is needed).
+    companies: Vec<String>,
+    #[serde(default)]
+    create_ledger: bool,
+}
+
+/// New party, made in each ticked company at once and linked across them. With "Create ledger
+/// in Tally" ticked, the ledger is queued where the person may push (that tick is their press),
+/// and waits for the Owner or an Accountant elsewhere.
+pub async fn create_in_companies(State(state): State<AppState>, ctx: WsCtx, Json(b): Json<NewInCompanies>) -> ApiResult<Json<Value>> {
+    let p = b.party;
+    let name = trimmed(&p.name, 200)?.ok_or_else(|| ApiError::BadRequest("party name is required".into()))?;
+    let roles = p.roles.clone().unwrap_or_else(|| vec!["customer".into()]);
+    check_roles(&roles)?;
+    check_contact_fields(&p)?;
+    let mut wanted: Vec<String> = Vec::new();
+    for c in &b.companies {
+        if !wanted.contains(c) {
+            wanted.push(c.clone());
+        }
+    }
+    if wanted.is_empty() {
+        return Err(ApiError::BadRequest("tick at least one company to make the party in".into()));
+    }
+    let parent = trimmed(&p.tally_parent, 100)?.unwrap_or_else(|| {
+        if roles.iter().all(|r| r == "supplier" || r == "transporter") { "Sundry Creditors".into() } else { "Sundry Debtors".into() }
+    });
+    let me = ctx.auth.user_id.clone();
+    let (out, wake) = state
+        .db(move |s| {
+            s.store.write(|tx| {
+                let (org, all) = super::companies::companies(tx, &ctx)?;
+                let code = clean_code(&p.code)?;
+                let now = now_ms();
+                let mut made: Vec<(usize, String)> = Vec::new();
+                for wsid in &wanted {
+                    let ci = all.iter().position(|c| &c.ctx.workspace_id == wsid).ok_or(ApiError::NotFound)?;
+                    let co = &all[ci];
+                    let kind = co.ctx.require("parties", "create")?;
+                    if name_taken(tx, wsid, &name, None)? {
+                        return Err(ApiError::Conflict(format!("a party or Tally ledger named \"{name}\" already exists in {}", co.name)));
+                    }
+                    // Group, territory and people belong to one business: kept only in the current one.
+                    let here = *wsid == ctx.workspace_id;
+                    if here {
+                        check_refs(tx, wsid, &p)?;
+                    }
+                    let pick = |v: &Option<Option<String>>| if here { v.clone().flatten() } else { None };
+                    let (mut sp, mut col) = (pick(&p.salesperson_id), pick(&p.collector_id));
+                    if kind != Scope::Workspace {
+                        sp = sp.filter(|u| *u == me);
+                        col = col.filter(|u| *u == me);
+                        if sp.is_none() && col.is_none() {
+                            sp = Some(me.clone());
+                        }
+                    }
+                    let id = new_id();
+                    tx.execute(
+                        "INSERT INTO party (id, workspace_id, name, source, tally_parent, gstin, pan, state, address, pincode, phone, email,
+                            credit_days, credit_limit_paise, group_id, territory_id, salesperson_id, collector_id, notes,
+                            created_at, created_by, updated_at, updated_by, code, route_code, city)
+                         VALUES (?1, ?2, ?3, 'vahikosha', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?19, ?20, ?21, ?22, ?23)",
+                        params![
+                            id, wsid, name, parent, clean_upper(&p.gstin), clean_upper(&p.pan), trimmed(&p.state, 60)?, trimmed(&p.address, 500)?,
+                            trimmed(&p.pincode, 6)?, trimmed(&p.phone, 20)?, trimmed(&p.email, 200)?, p.credit_days.flatten(),
+                            p.credit_limit_paise.flatten(), pick(&p.group_id), pick(&p.territory_id), sp, col,
+                            trimmed(&p.notes, 2000)?, now, me, code, code_part(&p.route_code), trimmed(&p.city, 60)?
+                        ],
+                    )?;
+                    for r in &roles {
+                        tx.execute("INSERT INTO party_role (workspace_id, party_id, role) VALUES (?1, ?2, ?3)", params![wsid, id, r])?;
+                    }
+                    co.ctx.audit(tx, "party.created", "party", Some(&id), json!({ "name": name, "roles": roles, "code": code, "companies": wanted.len() }))?;
+                    made.push((ci, id));
+                }
+                // The copies are one party in All companies.
+                for (x, (_, a)) in made.iter().enumerate() {
+                    for (_, bb) in &made[x + 1..] {
+                        let (lo, hi) = if a < bb { (a, bb) } else { (bb, a) };
+                        tx.execute(
+                            "INSERT INTO cross_link (organisation_id, kind, a_id, b_id, decision, decided_by, decided_at) VALUES (?1, 'party', ?2, ?3, 'same', ?4, ?5)
+                             ON CONFLICT (kind, a_id, b_id) DO UPDATE SET decision = 'same', decided_by = excluded.decided_by, decided_at = excluded.decided_at",
+                            params![org, lo, hi, me, now],
+                        )?;
+                    }
+                }
+                if let Some(code) = &code {
+                    let ids: Vec<String> = made.iter().map(|m| m.1.clone()).collect();
+                    check_code_free(tx, &ctx, code, &ids)?;
+                }
+                let mut rows = Vec::new();
+                let mut wake = Vec::new();
+                for (ci, id) in &made {
+                    let co = &all[*ci];
+                    let mut row = json!({ "company": { "id": co.ctx.workspace_id, "name": co.name }, "id": id, "ledger": "not_asked" });
+                    if b.create_ledger {
+                        let ready = if co.ctx.perms.allows("tally", "approve") { Some(push_ready(tx, &co.ctx.workspace_id)) } else { None };
+                        match ready {
+                            Some(Ok(company)) => {
+                                queue_ledger(tx, &co.ctx, id, &company, &parent)?;
+                                row["ledger"] = json!("queued");
+                                wake.push(co.ctx.workspace_id.clone());
+                            }
+                            other => {
+                                tx.execute("UPDATE party SET ledger_wanted_at = ?3, ledger_wanted_by = ?4 WHERE id = ?1 AND workspace_id = ?2", params![id, co.ctx.workspace_id, now, me])?;
+                                row["ledger"] = json!("waiting");
+                                if let Some(Err(e)) = other {
+                                    row["note"] = json!(e.to_string());
+                                }
+                            }
+                        }
+                    }
+                    rows.push(row);
+                }
+                Ok((Json(json!({ "parties": rows, "code": code })), wake))
+            })
+        })
+        .await?;
+    for w in wake {
+        crate::tally::wake(&state.0, &w);
+    }
+    Ok(out)
 }

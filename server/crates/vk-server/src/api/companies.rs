@@ -308,6 +308,14 @@ pub fn party_links(c: &Connection, org: &str, all: &[Company]) -> rusqlite::Resu
     Ok(Links::build(recs, &decisions(c, org, "party")?))
 }
 
+/// Links among the parties of every company the person can open (counted in All companies or
+/// not), for checks such as "is this code already another party's".
+pub fn party_links_all(c: &Connection, org: &str, all: &[Company]) -> rusqlite::Result<Links> {
+    let list: Vec<&Company> = all.iter().collect();
+    let recs = party_recs(c, &list, |co| position(all, co))?;
+    Ok(Links::build(recs, &decisions(c, org, "party")?))
+}
+
 pub fn product_links(c: &Connection, org: &str, all: &[Company]) -> rusqlite::Result<Links> {
     let recs = product_recs(c, &included(all), |co| position(all, co))?;
     Ok(Links::build(recs, &decisions(c, org, "product")?))

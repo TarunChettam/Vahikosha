@@ -37,6 +37,8 @@ export type SetupRequest = {
   organisation_name: string;
   server_name: string | null;
   workspace: WorkspaceInput;
+  /** More companies the Owner runs, each with its own GSTIN and PAN. */
+  more_workspaces?: WorkspaceInput[];
   owner_login_id: string;
   owner_display_name: string;
   owner_password: string;
