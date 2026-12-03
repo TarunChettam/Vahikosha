@@ -4,7 +4,7 @@ import type { IconName } from "../ui/icons";
 // that decides who sees the section; `phase` is the roadmap phase that builds it.
 
 export type SectionId =
-  | "dashboard" | "parties" | "sales" | "communication" | "reports"
+  | "dashboard" | "companies" | "parties" | "sales" | "communication" | "reports"
   | "receivables" | "routes" | "tally"
   | "inventory" | "dispatch"
   | "service"
@@ -17,6 +17,7 @@ export const GROUPS: { label: string; sections: Section[] }[] = [
     label: "Work",
     sections: [
       { id: "dashboard", short: "Dashboard", label: "Dashboard", icon: "dashboard", module: "dashboard", phase: 1, summary: "", items: [] },
+      { id: "companies", short: "All companies", label: "All companies", icon: "all-companies", module: null, phase: 1, summary: "", items: [] },
       { id: "parties", short: "Parties", label: "Parties & Relationships", icon: "parties", module: "parties", phase: 3, summary: "One profile for every customer, dealer, supplier, transporter and service partner.", items: ["All parties, customers, dealers, suppliers", "Contacts and party groups", "Territories", "Party activity timeline"] },
       { id: "sales", short: "Sales & Orders", label: "Sales & Orders", icon: "sales-order", module: "sales", phase: 5, summary: "Quotations and sales orders, with the previous billed price shown as you type.", items: ["Quotations", "Sales orders and approvals", "Order status and history"] },
       { id: "communication", short: "Communication", label: "Communication Centre", icon: "communication", module: "communication", phase: 7, summary: "Ready-to-send WhatsApp messages and reminders from templates. You press Send.", items: ["Message templates", "Payment reminders", "Order and dispatch updates"] },

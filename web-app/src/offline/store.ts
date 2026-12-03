@@ -12,7 +12,11 @@ const STORE = "kv";
 const ROUNDS = 310_000;
 const CHECK = "vahikosha-offline-v1";
 
-export type PackParty = { id: string; name: string; phone: string | null; bills: { bill: string; pending_paise: number; due_date: string | null; overdue_days: number }[] };
+export type PackParty = {
+  id: string; name: string; phone: string | null; bills: { bill: string; pending_paise: number; due_date: string | null; overdue_days: number }[];
+  /** The same party in the user's other companies: what they owe and what is owed to them, kept apart. */
+  other_companies?: { company: string; receivable_paise: number; payable_paise: number }[];
+};
 export type Pack = {
   made_at: number; today: string; workspace_id: string; workspace_name: string;
   parties: PackParty[]; cash_bank_ledgers: string[]; expense_ledgers: string[]; default_cash_ledger: string | null;

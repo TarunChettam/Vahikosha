@@ -1,0 +1,297 @@
+//! All companies together: three businesses of one owner (three Tally companies), combined
+//! balances and stock with each company's share, linking the same party across companies, the
+//! Owner's choice of which companies count, and what a collector of one company sees.
+
+mod common;
+
+use axum::http::StatusCode;
+use common::books_env::{Books, Pc, connect_company, days_ago};
+use common::fake_tally::{FakeTally, Flavor, line};
+use serde_json::{Value, json};
+
+struct Three {
+    b: Books,
+    vamana: String,
+    cash: String,
+    _t2: FakeTally,
+    _t3: FakeTally,
+    _pc2: Pc,
+    _pc3: Pc,
+}
+
+fn ledgers(m: &mut common::fake_tally::Model) {
+    m.add_master("GROUP", "Sundry Debtors", "&#4; Primary");
+    m.add_master("GROUP", "Sundry Creditors", "&#4; Primary");
+    m.add_master("GROUP", "Sales Accounts", "&#4; Primary");
+    m.add_master("GROUP", "Purchase Accounts", "&#4; Primary");
+    m.add_master("VOUCHERTYPE", "Sales", "Sales");
+    m.add_master("VOUCHERTYPE", "Purchase", "Purchase");
+    m.add_master("LEDGER", "Sales", "Sales Accounts");
+    m.add_master("LEDGER", "Purchase", "Purchase Accounts");
+}
+
+fn sale(m: &mut common::fake_tally::Model, age: i64, party: &str, bill: &str, amt: &str) {
+    m.add_voucher(&days_ago(age), "Sales", bill, Some(party),
+        vec![line(party, &format!("-{amt}"), Some((bill, "New Ref"))), line("Sales", amt, None)], vec![]);
+}
+
+fn purchase(m: &mut common::fake_tally::Model, age: i64, party: &str, bill: &str, amt: &str) {
+    m.add_voucher(&days_ago(age), "Purchase", bill, Some(party),
+        vec![line(party, amt, Some((bill, "New Ref"))), line("Purchase", &format!("-{amt}"), None)], vec![]);
+}
+
+async fn sync_other(b: &Books, ws: &str, pc: &Pc) {
+    let (st, v) = b.h.post(&format!("/w/{ws}/tally/sync"), Some(&b.owner), json!({})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let orders = pc.hello().await;
+    vk_connector::sync::run(&pc.client, &pc.server, &orders).await.unwrap();
+}
+
+/// Demo Traders (from Books): Ganesh Agencies owes 59,000 (GSTIN 29ABCDE1234F1Z5), Lakshmi Stores
+/// owes 11,800, we owe Shree Metals 40,000. Bolt M8: 10 Nos.
+/// Vamana Enterprises: "Ganesh Agencies Mysuru" with the same GSTIN owes 20,000; Shree Metals
+/// buys from us and owes 5,000; we owe Lakshmi Stores 3,000. Bolt M8: 4 Nos.
+/// Cash: Lakshmi Stores owes 1,000.
+async fn three() -> Three {
+    let b = Books::new().await;
+    b.tally.with(|m| {
+        m.add_master("STOCKGROUP", "Fasteners", "&#4; Primary");
+        let bolt = m.add_master("STOCKITEM", "Bolt M8", "Fasteners");
+        bolt.closing = "1200.00".into();
+        bolt.qty = Some(" 10 Nos".into());
+    });
+    assert_eq!(b.sync().await["status"], "ok");
+
+    let mut made = Vec::new();
+    for (name, guid) in [("Vamana Enterprises", "co-guid-2"), ("Cash", "co-guid-3")] {
+        let (st, w) = b.h.post("/workspaces", Some(&b.owner), json!({ "name": name })).await;
+        assert_eq!(st, StatusCode::OK, "{w}");
+        let ws = w["id"].as_str().unwrap().to_string();
+        let t = FakeTally::start(Flavor::Prime).await;
+        t.with(|m| {
+            m.company = name.into();
+            m.company_guid = guid.into();
+            ledgers(m);
+            if name == "Vamana Enterprises" {
+                m.add_master("LEDGER", "Ganesh Agencies Mysuru", "Sundry Debtors").gstin = Some("29ABCDE1234F1Z5".into());
+                m.add_master("LEDGER", "Shree Metals", "Sundry Debtors");
+                m.add_master("LEDGER", "Lakshmi Stores", "Sundry Creditors");
+                sale(m, 20, "Ganesh Agencies Mysuru", "V-1", "20000.00");
+                sale(m, 5, "Shree Metals", "V-2", "5000.00");
+                purchase(m, 3, "Lakshmi Stores", "VP-1", "3000.00");
+                m.add_master("STOCKGROUP", "Fasteners", "&#4; Primary");
+                let bolt = m.add_master("STOCKITEM", "Bolt M8", "Fasteners");
+                bolt.closing = "480.00".into();
+                bolt.qty = Some(" 4 Nos".into());
+            } else {
+                m.add_master("LEDGER", "Lakshmi Stores", "Sundry Debtors");
+                sale(m, 2, "Lakshmi Stores", "C-1", "1000.00");
+            }
+        });
+        let pc = connect_company(&b.h, &ws, &b.owner, &t, name, guid).await;
+        sync_other(&b, &ws, &pc).await;
+        made.push((ws, t, pc));
+    }
+    let (cash, t3, pc3) = made.pop().unwrap();
+    let (vamana, t2, pc2) = made.pop().unwrap();
+    Three { b, vamana, cash, _t2: t2, _t3: t3, _pc2: pc2, _pc3: pc3 }
+}
+
+fn row<'a>(v: &'a Value, name: &str) -> &'a Value {
+    v["parties"].as_array().unwrap().iter().find(|p| p["name"] == name || p["companies"].as_array().unwrap().iter().any(|c| c["party"]["name"] == name))
+        .unwrap_or_else(|| panic!("no row {name}: {v}"))
+}
+
+fn share(r: &Value, company: &str) -> i64 {
+    r["companies"].as_array().unwrap().iter().find(|c| c["company"]["name"] == company).map(|c| c["pending_paise"].as_i64().unwrap()).unwrap_or(0)
+}
+
+async fn party_in(b: &Books, ws: &str, name: &str) -> String {
+    let (_, v) = b.h.get(&format!("/w/{ws}/parties?q={}", name.replace(' ', "%20")), &b.owner).await;
+    v["parties"].as_array().unwrap().iter().find(|p| p["name"] == name).unwrap_or_else(|| panic!("no party {name}: {v}"))["id"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn balances_and_stock_across_three_companies() {
+    let t = three().await;
+    let b = &t.b;
+
+    let (st, list) = b.get("/companies", &b.owner).await;
+    assert_eq!(st, StatusCode::OK, "{list}");
+    assert_eq!(list["companies"].as_array().unwrap().len(), 3, "{list}");
+    assert_eq!(list["can_choose"], true);
+
+    // Overview: to receive and to pay stay apart, with each company's share.
+    let (st, o) = b.get("/companies/overview", &b.owner).await;
+    assert_eq!(st, StatusCode::OK, "{o}");
+    assert_eq!(o["totals"]["receivable"]["total_paise"], 5_900_000 + 1_180_000 + 2_000_000 + 500_000 + 100_000, "{o}");
+    assert_eq!(o["totals"]["payable"]["total_paise"], 4_000_000 + 300_000, "{o}");
+    assert_eq!(o["totals"]["stock_value_paise"], 120_000 + 48_000, "{o}");
+    let vam = o["companies"].as_array().unwrap().iter().find(|c| c["company"]["name"] == "Vamana Enterprises").unwrap();
+    assert_eq!(vam["receivable"]["total_paise"], 2_500_000);
+    assert_eq!(vam["payable"]["total_paise"], 300_000);
+    assert_eq!(o["parties_in_many"], 1, "only Ganesh is linked by itself (same GSTIN)");
+
+    // To receive by party: Ganesh is one row across two companies.
+    let (_, r) = b.get("/companies/balances", &b.owner).await;
+    let g = row(&r, "Ganesh Agencies");
+    assert_eq!(g["pending_paise"], 7_900_000, "{g}");
+    assert_eq!(share(g, "Vamana Enterprises"), 2_000_000);
+    assert_eq!(r["total_paise"], 9_680_000);
+    // Lakshmi Stores is only a same-name match: two rows until someone confirms.
+    let lakshmi_rows = r["parties"].as_array().unwrap().iter().filter(|p| p["name"] == "Lakshmi Stores").count();
+    assert_eq!(lakshmi_rows, 2, "{r}");
+
+    // To pay: Shree Metals in Demo Traders, Lakshmi in Vamana.
+    let (_, p) = b.get("/companies/balances?side=payable", &b.owner).await;
+    assert_eq!(p["total_paise"], 4_300_000, "{p}");
+
+    // Suggestions: Lakshmi (three companies) and Shree Metals.
+    let (_, l) = b.get("/companies/links", &b.owner).await;
+    let sugg = l["suggestions"].as_array().unwrap();
+    assert!(sugg.iter().any(|s| s["a"]["name"] == "Lakshmi Stores"), "{l}");
+    assert!(sugg.iter().any(|s| s["a"]["name"] == "Shree Metals"), "{l}");
+    assert_eq!(l["groups"].as_array().unwrap().len(), 1);
+    assert_eq!(l["groups"][0]["members"][0]["why"], "Same GSTIN");
+
+    // Confirm Lakshmi Stores in all three companies.
+    let l1 = party_in(b, &b.ws, "Lakshmi Stores").await;
+    let l2 = party_in(b, &t.vamana, "Lakshmi Stores").await;
+    let l3 = party_in(b, &t.cash, "Lakshmi Stores").await;
+    for other in [&l2, &l3] {
+        let (st, v) = b.post("/companies/links", &b.owner, json!({ "kind": "party", "a": l1, "b": other, "decision": "same" })).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+    }
+    let (st, bad) = b.post("/companies/links", &b.owner, json!({ "kind": "party", "a": l1, "b": party_in(b, &b.ws, "Ganesh Agencies").await, "decision": "same" })).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "same company: {bad}");
+
+    let (_, r) = b.get("/companies/balances", &b.owner).await;
+    let lk = row(&r, "Lakshmi Stores");
+    assert_eq!(lk["pending_paise"], 1_280_000, "{lk}");
+    assert_eq!(lk["companies"].as_array().unwrap().len(), 2);
+
+    // The party across companies: what they owe and what we owe them, never netted.
+    let (st, pv) = b.get(&format!("/companies/parties/{l3}"), &b.owner).await;
+    assert_eq!(st, StatusCode::OK, "{pv}");
+    assert_eq!(pv["members"].as_array().unwrap().len(), 3, "{pv}");
+    assert_eq!(pv["totals"]["receivable_paise"], 1_280_000);
+    assert_eq!(pv["totals"]["payable_paise"], 300_000);
+    assert!(pv["totals"].get("net_paise").is_none());
+
+    // Take Ganesh in Vamana out of the group: rows split.
+    let gv = party_in(b, &t.vamana, "Ganesh Agencies Mysuru").await;
+    let (st, v) = b.post("/companies/links", &b.owner, json!({ "kind": "party", "unlink": gv })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (_, r) = b.get("/companies/balances?q=ganesh", &b.owner).await;
+    assert_eq!(r["total"], 2, "{r}");
+
+    // Stock: Bolt M8 is one row, 10 + 4 Nos.
+    let (st, s) = b.get("/companies/stock?q=bolt", &b.owner).await;
+    assert_eq!(st, StatusCode::OK, "{s}");
+    assert_eq!(s["total"], 1, "{s}");
+    assert_eq!(s["products"][0]["total_qty"], 14_000);
+    assert_eq!(s["products"][0]["companies"].as_array().unwrap().len(), 2);
+    let pid = s["products"][0]["product_id"].as_str().unwrap();
+    let (st, pd) = b.get(&format!("/companies/products/{pid}"), &b.owner).await;
+    assert_eq!(st, StatusCode::OK, "{pd}");
+    assert_eq!(pd["total_qty"], 14_000, "{pd}");
+
+    // The phone's offline pack shows the same party's balance in the other companies.
+    let (st, pack) = b.get("/money/offline-pack", &b.owner).await;
+    assert_eq!(st, StatusCode::OK, "{pack}");
+    let lp = pack["parties"].as_array().unwrap().iter().find(|p| p["name"] == "Lakshmi Stores").unwrap();
+    let oc = lp["other_companies"].as_array().unwrap();
+    assert_eq!(oc.len(), 2, "{lp}");
+    assert!(oc.iter().any(|o| o["company"] == "Vamana Enterprises" && o["payable_paise"] == 300_000 && o["receivable_paise"] == 0), "{lp}");
+
+    // The Owner leaves Cash out of All companies.
+    let ids: Vec<Value> = list["companies"].as_array().unwrap().iter().filter(|c| c["name"] != "Cash").map(|c| c["id"].clone()).collect();
+    let (st, v) = b.put("/companies", &b.owner, json!({ "included": ids })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (_, o) = b.get("/companies/overview", &b.owner).await;
+    assert_eq!(o["totals"]["receivable"]["total_paise"], 9_580_000, "{o}");
+    assert_eq!(o["left_out"][0]["name"], "Cash");
+    let (st, _) = b.put("/companies", &b.owner, json!({ "included": [] })).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn a_collector_of_one_company_sees_only_that_company() {
+    let t = three().await;
+    let b = &t.b;
+    let (ravi, token) = b.member("ravi", "Ravi Kumar", "collection_executive").await;
+    let lakshmi = b.party("Lakshmi Stores").await;
+    let (st, v) = b
+        .patch(&format!("/parties/{}", lakshmi["id"].as_str().unwrap()), &b.owner, json!({ "version": lakshmi["version"], "collector_id": ravi }))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    let (st, list) = b.get("/companies", &token).await;
+    assert_eq!(st, StatusCode::OK, "{list}");
+    assert_eq!(list["companies"].as_array().unwrap().len(), 1, "{list}");
+    assert_eq!(list["can_choose"], false);
+
+    let (_, r) = b.get("/companies/balances", &token).await;
+    assert_eq!(r["total"], 1, "only his own party: {r}");
+    assert_eq!(r["total_paise"], 1_180_000);
+
+    // He cannot link, and cannot change which companies count.
+    let (st, _) = b.put("/companies", &token, json!({ "included": [b.ws] })).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = b.get(&format!("/companies/parties/{}", b.party("Ganesh Agencies").await["id"].as_str().unwrap()), &token).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+}
+
+/// Three companies for screenshots of the web app (not part of the normal test run).
+/// Run: cargo test -p vk-server --test companies demo -- --ignored --nocapture
+/// Serves the API on 127.0.0.1:8480 for 20 minutes; tokens go to $VK_SCREENS_OUT.
+#[tokio::test]
+#[ignore]
+async fn demo_three_companies_for_screenshots() {
+    let t = three().await;
+    let b = &t.b;
+    let (_, w) = b.h.get(&format!("/w/{}", b.ws), &b.owner).await;
+    let (st, v) = b.h.call(axum::http::Method::PATCH, &format!("/w/{}", b.ws), Some(&b.owner), Some(json!({ "name": "Chittam Enterprises", "version": w["version"] }))).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    // More parties: Kaveri Paints buys from Chittam and Vamana (same contact mobile in both).
+    b.tally.with(|m| {
+        m.add_master("LEDGER", "Kaveri Paints", "Sundry Debtors");
+        m.add_master("LEDGER", "Nandi Electricals", "Sundry Debtors");
+        sale(m, 70, "Kaveri Paints", "S-41", "36200.00");
+        sale(m, 12, "Nandi Electricals", "S-42", "22750.00");
+        let nut = m.add_master("STOCKITEM", "Nut M8", "Fasteners");
+        nut.closing = "300.00".into();
+        nut.qty = Some(" 50 Nos".into());
+        let tile = m.add_master("STOCKITEM", "Vitrified Tile 600x600", "Fasteners");
+        tile.closing = "52000.00".into();
+        tile.qty = Some(" 200 Box".into());
+    });
+    assert_eq!(b.sync().await["status"], "ok");
+    t._t2.with(|m| {
+        m.add_master("LEDGER", "Kaveri Paints Mysuru", "Sundry Debtors");
+        m.add_master("LEDGER", "Hampi Tiles", "Sundry Debtors");
+        sale(m, 40, "Kaveri Paints Mysuru", "V-7", "18400.00");
+        sale(m, 8, "Hampi Tiles", "V-8", "15400.00");
+        let tile = m.add_master("STOCKITEM", "Vitrified Tile 600x600", "Fasteners");
+        tile.closing = "13000.00".into();
+        tile.qty = Some(" 50 Box".into());
+    });
+    sync_other(b, &t.vamana, &t._pc2).await;
+    for (ws, name) in [(b.ws.clone(), "Kaveri Paints"), (t.vamana.clone(), "Kaveri Paints Mysuru")] {
+        let id = party_in(b, &ws, name).await;
+        let (st, v) = b.h.post(&format!("/w/{ws}/parties/{id}/contacts"), Some(&b.owner), json!({ "name": "Suresh K", "designation": "Proprietor", "mobile": "98450 22334", "is_primary": true })).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+    }
+    let lakshmi = party_in(b, &b.ws, "Lakshmi Stores").await;
+    let (st, v) = b.post("/companies/links", &b.owner, json!({ "kind": "party", "a": lakshmi, "b": party_in(b, &t.cash, "Lakshmi Stores").await, "decision": "same" })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    let app = vk_server::api::router(b.h.state.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:8480").await.expect("port 8480 is free");
+    let out = std::env::var("VK_SCREENS_OUT").unwrap_or_else(|_| "screens-env.json".into());
+    let (_, me) = b.h.get("/me", &b.owner).await;
+    std::fs::write(&out, json!({ "ws": b.ws, "owner": b.owner, "device_id": me["device_id"], "lakshmi": lakshmi }).to_string()).unwrap();
+    println!("serving on 127.0.0.1:8480, tokens in {out}");
+    let serve = axum::serve(l, app.into_make_service_with_connect_info::<std::net::SocketAddr>());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1200), serve).await;
+}

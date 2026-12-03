@@ -13,12 +13,14 @@ import { Tally, TallyChip } from "./pages/Tally";
 import { Parties } from "./pages/Parties";
 import { Receivables } from "./pages/Receivables";
 import { Inventory } from "./pages/Inventory";
+import { AllCompanies } from "./pages/AllCompanies";
 import { GlobalSearch } from "./GlobalSearch";
 import { PageBoundary } from "./PageBoundary";
 import * as offline from "../offline/store";
 import { OfflineDesk } from "../offline/OfflineDesk";
 
 const WS_KEY = "vk-last-workspace";
+const ALL = "__all_companies";
 
 function safeGet(key: string) {
   try {
@@ -51,6 +53,8 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
   const [offlineDesk, setOfflineDesk] = useState(false);
   const [sentNote, setSentNote] = useState<string | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
+  // What to open once another business has been switched to (from All companies).
+  const pendingOpen = useRef<{ party?: string; product?: string } | null>(null);
 
   const refreshMe = useCallback(async () => {
     const m = await bridge.api<Me>("GET", "/me");
@@ -69,8 +73,9 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
     if (!wsId) return;
     safeSet(WS_KEY, wsId);
     setPerms(null);
-    setPartyId(null);
-    setProductId(null);
+    setPartyId(pendingOpen.current?.party ?? null);
+    setProductId(pendingOpen.current?.product ?? null);
+    pendingOpen.current = null;
     bridge
       .api<{ permissions: Perm[] }>("GET", `/w/${wsId}/me/permissions`)
       .then((p) => setPerms(p.permissions))
@@ -151,6 +156,19 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
       },
       tab: tab.t,
       ws: (path) => `/w/${wsId}${path}`,
+      openCompany: (id, sec, open) => {
+        setSection(sec);
+        setTab((x) => ({ t: null, n: x.n + 1 }));
+        if (id === wsId) {
+          setPartyId(open?.party ?? null);
+          setProductId(open?.product ?? null);
+        } else {
+          pendingOpen.current = open ?? null;
+          setWsId(id);
+        }
+        window.scrollTo?.(0, 0);
+      },
+      sameOrg: me.workspaces.filter((w) => w.organisation_id === workspace.organisation_id),
       refreshMe,
       signOut,
     };
@@ -230,6 +248,7 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
 
   const visible = (id: SectionId) => {
     const s = ALL_SECTIONS.find((x) => x.id === id)!;
+    if (id === "companies") return session.sameOrg.length > 1;
     if (id === "administration") return ["users", "roles", "devices", "branches", "audit"].some((m) => session.can(m));
     return s.module === null || session.can(s.module);
   };
@@ -271,7 +290,18 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
             <Icon name="menu" />
           </button>
           <label className="sr-only" htmlFor="ws-switch">Business</label>
-          <Select id="ws-switch" value={session.workspaceId} onChange={(e) => setWsId(e.target.value)} disabled={session.me.workspaces.length < 2}>
+          <Select
+            id="ws-switch"
+            value={current === "companies" ? ALL : session.workspaceId}
+            onChange={(e) => {
+              const v = e.target.value;
+              if (v === ALL) return session.go("companies");
+              if (current === "companies") setSection("dashboard");
+              if (v !== session.workspaceId) setWsId(v);
+            }}
+            disabled={session.me.workspaces.length < 2}
+          >
+            {session.sameOrg.length > 1 ? <option value={ALL}>All companies</option> : null}
             {session.me.workspaces.map((w) => (
               <option key={w.id} value={w.id}>{w.name}</option>
             ))}
@@ -321,6 +351,8 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
           <div key={`${current}|${tab.n}`} className="contents" hidden={offlineDesk || undefined}>
           {current === "dashboard" ? (
             <Dashboard health={health} online={online} onGo={session.go} />
+          ) : current === "companies" ? (
+            <AllCompanies />
           ) : current === "administration" ? (
             <Administration />
           ) : current === "business" ? (

@@ -4,6 +4,7 @@ mod auth_routes;
 pub mod backups;
 pub mod books;
 pub mod catalogue;
+pub mod companies;
 pub mod connector;
 mod devices;
 pub mod followups;
@@ -161,7 +162,14 @@ pub fn router(state: AppState) -> Router {
         .route("/catalogue/offline-pack", get(catalogue::offline_pack))
         .route("/catalogue-shares", get(catalogue::list_shares).post(catalogue::create_share))
         .route("/catalogue-shares/{id}", patch(catalogue::update_share))
-        .route("/catalogue-shares/{id}/pdf", get(catalogue::share_pdf));
+        .route("/catalogue-shares/{id}/pdf", get(catalogue::share_pdf))
+        .route("/companies", get(companies::list).put(companies::choose))
+        .route("/companies/overview", get(companies::overview))
+        .route("/companies/balances", get(companies::balances))
+        .route("/companies/parties/{id}", get(companies::party))
+        .route("/companies/stock", get(companies::stock))
+        .route("/companies/products/{id}", get(companies::product))
+        .route("/companies/links", get(companies::links).post(companies::decide));
 
     // The Tally connector's own calls. Uploads of a month of vouchers can be several megabytes.
     let connector = Router::new()

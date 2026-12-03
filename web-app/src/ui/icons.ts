@@ -44,6 +44,7 @@ import {
   IndianRupee,
   Info,
   KeyRound,
+  Layers,
   LayoutDashboard,
   Link,
   Link2Off,
@@ -186,6 +187,7 @@ export const ICONS = {
   "price-check": BadgeIndianRupee,
   "history": History,
   "upload": Upload,
+  "all-companies": Layers,
 } satisfies Record<string, LucideIcon>;
 
 export type IconName = keyof typeof ICONS;

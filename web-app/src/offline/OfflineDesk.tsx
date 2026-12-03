@@ -54,6 +54,12 @@ export function OfflineDesk({ onBack, backLabel }: { onBack?: () => void; backLa
               <Button size="sm" variant={mode === "note" ? "primary" : "secondary"} icon="note" onClick={() => setMode("note")}>Note or promise</Button>
               {party.phone ? <a className="btn btn-ghost btn-sm" href={`tel:${party.phone.replace(/[^\d+]/g, "")}`}><Icon name="phone" size={16} /> <span>Call</span></a> : null}
             </div>
+            {party.other_companies?.length ? (
+              <p className="cell-sub">
+                In your other companies:{" "}
+                {party.other_companies.map((o) => `${o.company}: they owe ${inr(o.receivable_paise)}${o.payable_paise ? `, you owe them ${inr(o.payable_paise)}` : ""}`).join(" · ")}
+              </p>
+            ) : null}
             {mode === "receipt" ? (
               <ReceiptForm party={party} workspaceId={pack.workspace_id} cash={pack.default_cash_ledger} onSaved={() => { setParty(null); void reload(); }} />
             ) : (
@@ -71,7 +77,7 @@ export function OfflineDesk({ onBack, backLabel }: { onBack?: () => void; backLa
                 <li key={p.id} className="fu-row row-link" tabIndex={0} onClick={() => setParty(p)} onKeyDown={(e) => e.key === "Enter" && setParty(p)}>
                   <div className="fu-main">
                     <span className="cell-main">{p.name}</span>
-                    <span className="cell-sub">{p.bills.length ? `${p.bills.length} bill${p.bills.length > 1 ? "s" : ""} pending` : "Nothing pending"}</span>
+                    <span className="cell-sub">{p.bills.length ? `${p.bills.length} bill${p.bills.length > 1 ? "s" : ""} pending` : "Nothing pending"}{p.other_companies?.length ? ` · also in ${p.other_companies.map((o) => o.company).join(", ")}` : ""}</span>
                   </div>
                   <span className="num cell-main">{due ? inr(due) : ""}</span>
                 </li>

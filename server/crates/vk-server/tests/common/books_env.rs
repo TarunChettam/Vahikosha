@@ -138,6 +138,11 @@ impl Books {
 }
 
 async fn connect(h: &Harness, ws: &str, token: &str, t: &FakeTally) -> Pc {
+    connect_company(h, ws, token, t, "Demo Traders", "co-guid-1").await
+}
+
+/// Link a connector for this business to this stand-in Tally and choose its company.
+pub async fn connect_company(h: &Harness, ws: &str, token: &str, t: &FakeTally, company: &str, guid: &str) -> Pc {
     let base = h.serve().await;
     let (st, code) = h.post(&format!("/w/{ws}/tally/connector/code"), Some(token), json!({})).await;
     assert_eq!(st, StatusCode::OK, "{code}");
@@ -154,7 +159,7 @@ async fn connect(h: &Harness, ws: &str, token: &str, t: &FakeTally) -> Pc {
     pc.hello().await;
     let (st, v) = h
         .call(Method::PUT, &format!("/w/{ws}/tally/settings"), Some(token),
-            Some(json!({ "company_name": "Demo Traders", "company_guid": "co-guid-1", "interval_s": 300 })))
+            Some(json!({ "company_name": company, "company_guid": guid, "interval_s": 300 })))
         .await;
     assert_eq!(st, StatusCode::OK, "{v}");
     pc

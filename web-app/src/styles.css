@@ -358,6 +358,8 @@ button.chip:hover { filter: brightness(0.97); }
 .fu-row:last-child { border-bottom: 0; }
 .fu-main { display: grid; gap: 4px; min-width: 0; }
 .fu-main p { margin: 0; }
+.show-sm-inline { display: none; }
+.row-actions { display: flex; flex-wrap: wrap; gap: var(--vk-space-2); }
 .fu-head { display: flex; flex-wrap: wrap; gap: var(--vk-space-2); align-items: center; }
 .fu-actions { display: flex; gap: var(--vk-space-2); flex-shrink: 0; }
 
@@ -416,6 +418,7 @@ button.chip:hover { filter: brightness(0.97); }
   .kv dd { overflow-wrap: anywhere; }
   .menu { right: var(--vk-space-3); }
   .hide-sm { display: none; }
+  .show-sm-inline { display: inline; }
   .hbar { grid-template-columns: 92px minmax(0, 1fr) max-content; gap: var(--vk-space-2); padding: 6px 4px; }
   .hbar-label { white-space: nowrap; font: var(--vk-type-caption); }
   .hbar-value { min-width: 0; }
