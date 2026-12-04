@@ -45,7 +45,7 @@ const MAX_IMPORT_ROWS: usize = 5000;
 // ---------- money with and before GST ----------
 
 /// Round a / b to the nearest whole number, halves away from zero (b > 0).
-fn div_round(a: i128, b: i128) -> i64 {
+pub(crate) fn div_round(a: i128, b: i128) -> i64 {
     let q = if a >= 0 { (2 * a + b) / (2 * b) } else { -((-2 * a + b) / (2 * b)) };
     q as i64
 }

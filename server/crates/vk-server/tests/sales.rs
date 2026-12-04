@@ -1,0 +1,699 @@
+//! Phase 5a: sales. Enquiries, quotations, orders and returns kept in Vahikosha only: numbering,
+//! conversions and revisions, orders across companies, the credit check, price changes that stay
+//! on one order, party schemes, the salesperson's own scope, short stock, Tally invoices linked
+//! by a person's decision, returns, offline orders and cancelling. Nothing is pushed to Tally.
+
+mod common;
+
+use axum::http::StatusCode;
+use common::books_env::{Books, Pc, connect_company, days_ago, today};
+use common::fake_tally::{FakeTally, Flavor, Item, line};
+use serde_json::{Value, json};
+
+const GST18: &str = "<GSTDETAILS.LIST><APPLICABLEFROM TYPE=\"Date\">20230401</APPLICABLEFROM><STATEWISEDETAILS.LIST>\
+    <RATEDETAILS.LIST><GSTRATEDUTYHEAD TYPE=\"String\">IGST</GSTRATEDUTYHEAD><GSTRATE TYPE=\"Number\"> 18</GSTRATE></RATEDETAILS.LIST>\
+    </STATEWISEDETAILS.LIST></GSTDETAILS.LIST>";
+
+fn item(name: &str, qty: &str, rate: &str, amount: &str) -> Item {
+    Item { item: name.into(), qty: qty.into(), rate: rate.into(), amount: amount.into(), sales_ledger: "Sales".into() }
+}
+
+struct Shop {
+    b: Books,
+    fan: String,
+    bulb: String,
+    lakshmi: String,
+    ganesh: String,
+}
+
+/// Demo Traders with Ceiling Fan (12 Nos) and LED Bulb (300 Nos), both 18% GST, on a default
+/// "Dealer" list before GST: Fan 2,400, Bulb 60. Ganesh Agencies has a bill 100 days old;
+/// Lakshmi Stores owes 11,800 on a bill 10 days old.
+async fn shop() -> Shop {
+    let b = Books::new().await;
+    b.tally.with(|m| {
+        m.add_master("VOUCHERTYPE", "Credit Note", "Credit Note");
+        m.add_master("STOCKGROUP", "Electricals", "&#4; Primary");
+        let fan = m.add_master("STOCKITEM", "Ceiling Fan", "Electricals");
+        fan.qty = Some(" 12 Nos".into());
+        fan.closing = "24000.00".into();
+        fan.extra = GST18.into();
+        let bulb = m.add_master("STOCKITEM", "LED Bulb", "Electricals");
+        bulb.qty = Some(" 300 Nos".into());
+        bulb.closing = "18000.00".into();
+        bulb.extra = GST18.into();
+    });
+    assert_eq!(b.sync().await["status"], "ok");
+    let fan = pid(&b, &b.ws, "Ceiling Fan").await;
+    let bulb = pid(&b, &b.ws, "LED Bulb").await;
+    let (st, l) = b.post("/price-lists", &b.owner, json!({ "name": "Dealer", "gst_mode": "before" })).await;
+    assert_eq!(st, StatusCode::OK, "{l}");
+    let list = l["id"].as_str().unwrap().to_string();
+    let (st, v) = b
+        .post(&format!("/price-lists/{list}/prices"), &b.owner, json!({ "items": [
+            { "product_id": fan, "price_paise": 240_000 }, { "product_id": bulb, "price_paise": 6_000 }
+        ] }))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let lakshmi = b.party("Lakshmi Stores").await["id"].as_str().unwrap().to_string();
+    let ganesh = b.party("Ganesh Agencies").await["id"].as_str().unwrap().to_string();
+    Shop { b, fan, bulb, lakshmi, ganesh }
+}
+
+async fn pid(b: &Books, ws: &str, name: &str) -> String {
+    let (_, v) = b.h.get(&format!("/w/{ws}/products?limit=100"), &b.owner).await;
+    v["products"].as_array().unwrap().iter().find(|p| p["name"] == name).unwrap_or_else(|| panic!("no product {name}: {v}"))["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn ln(product: &str, qty: i64) -> Value {
+    json!({ "product_id": product, "qty": qty })
+}
+
+async fn make(b: &Books, token: &str, kind: &str, party: &str, lines: Vec<Value>, submit: bool) -> (StatusCode, Value) {
+    b.post("/sales/docs", token, json!({ "kind": kind, "submit": submit, "parts": [{ "party_id": party, "lines": lines }] })).await
+}
+
+async fn ok_doc(b: &Books, token: &str, kind: &str, party: &str, lines: Vec<Value>, submit: bool) -> Value {
+    let (st, v) = make(b, token, kind, party, lines, submit).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    v
+}
+
+fn id(v: &Value) -> String {
+    v["id"].as_str().unwrap().to_string()
+}
+
+async fn act(b: &Books, token: &str, doc: &str, action: &str, body: Value) -> (StatusCode, Value) {
+    b.post(&format!("/sales/docs/{doc}/{action}"), token, body).await
+}
+
+fn fy() -> String {
+    vk_server::api::sales::fy_of(&today()).unwrap()
+}
+
+/// Nothing in sales ever reaches Tally: no push queued, no import sent.
+async fn nothing_pushed(b: &Books, ws: &str, tally: &FakeTally) {
+    let (st, q) = b.h.get(&format!("/w/{ws}/tally/pushes"), &b.owner).await;
+    assert_eq!(st, StatusCode::OK, "{q}");
+    assert!(q["pushes"].as_array().unwrap().is_empty(), "{q}");
+    assert!(tally.with(|m| m.requests.iter().all(|r| !r.contains("Import Data"))));
+}
+
+#[tokio::test]
+async fn numbers_follow_kind_and_year_and_a_resend_is_kept_once() {
+    let s = shop().await;
+    let b = &s.b;
+    let body = json!({ "id": "phone-order-000001", "kind": "order", "parts": [{ "party_id": s.lakshmi, "lines": [ln(&s.fan, 1000)] }] });
+    let (st, first) = b.post("/sales/docs", &b.owner, body.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{first}");
+    assert_eq!(first["label"], format!("SO/{}/0001", fy()));
+    assert_eq!(first["status"], "draft");
+    assert_eq!(first["parts"][0]["lines"][0]["rate_paise"], 240_000);
+    assert_eq!(first["totals"], json!({ "before_gst": 240_000, "gst": 43_200, "with_gst": 283_200 }));
+    // The phone did not hear the answer and sends it again: the same order, once.
+    let (st, again) = b.post("/sales/docs", &b.owner, body.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{again}");
+    assert_eq!((again["id"].clone(), again["label"].clone()), (first["id"].clone(), first["label"].clone()));
+    let (_, list) = b.get("/sales/docs?kind=order", &b.owner).await;
+    assert_eq!(list["docs"].as_array().unwrap().len(), 1, "{list}");
+    // Someone else cannot take over that ID.
+    let (_, acct) = b.member("acct", "Ravi Accountant", "accountant").await;
+    let (st, _) = b.post("/sales/docs", &acct, body).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    let second = ok_doc(b, &b.owner, "order", &s.lakshmi, vec![ln(&s.bulb, 5000)], false).await;
+    assert_eq!(second["label"], format!("SO/{}/0002", fy()));
+    let enq = ok_doc(b, &b.owner, "enquiry", &s.lakshmi, vec![], false).await;
+    assert_eq!((enq["label"].as_str().unwrap(), enq["status"].as_str().unwrap()), (format!("ENQ/{}/0001", fy()).as_str(), "open"));
+    let qt = ok_doc(b, &b.owner, "quotation", &s.lakshmi, vec![ln(&s.fan, 1000)], false).await;
+    assert_eq!(qt["label"], format!("QT/{}/0001", fy()));
+    // A quotation or order needs a product; an enquiry does not.
+    let (st, v) = make(b, &b.owner, "order", &s.lakshmi, vec![], false).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    // The financial year comes from the date: March is the year before.
+    let (st, old) = b
+        .post("/sales/docs", &b.owner, json!({ "kind": "order", "doc_date": "2026-03-31", "parts": [{ "party_id": s.lakshmi, "lines": [{ "product_id": s.fan, "qty": 1000, "rate_paise": 240_000 }] }] }))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{old}");
+    assert_eq!(old["label"], "SO/25-26/0001");
+    nothing_pushed(b, &b.ws, &b.tally).await;
+}
+
+#[tokio::test]
+async fn enquiry_becomes_quotation_then_revision_then_order() {
+    let s = shop().await;
+    let b = &s.b;
+    let enq = ok_doc(b, &b.owner, "enquiry", &s.lakshmi, vec![], false).await;
+    let eid = id(&enq);
+    assert_eq!(enq["can"]["convert_to_quotation"], true);
+    // Nothing to quote yet.
+    let (st, v) = act(b, &b.owner, &eid, "convert", json!({ "to": "quotation" })).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    // Stale version is refused; the right one replaces the lines.
+    let (st, _) = b.patch(&format!("/sales/docs/{eid}"), &b.owner, json!({ "version": 99, "parts": [] })).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let (st, enq) = b
+        .patch(&format!("/sales/docs/{eid}"), &b.owner, json!({ "version": enq["version"], "notes": "Wants 2 fans",
+            "parts": [{ "party_id": s.lakshmi, "lines": [ln(&s.fan, 2000)] }] }))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{enq}");
+    assert_eq!(enq["notes"], "Wants 2 fans");
+
+    let (st, qt) = act(b, &b.owner, &eid, "convert", json!({ "to": "quotation" })).await;
+    assert_eq!(st, StatusCode::OK, "{qt}");
+    assert_eq!((qt["kind"].as_str(), qt["status"].as_str()), (Some("quotation"), Some("draft")));
+    assert_eq!(qt["source"]["id"], eid.as_str());
+    assert_eq!(qt["parts"][0]["lines"][0]["qty"], 2000);
+    let (_, e) = b.get(&format!("/sales/docs/{eid}"), &b.owner).await;
+    assert_eq!(e["status"], "quoted");
+    let qid = id(&qt);
+    let (st, qt) = act(b, &b.owner, &qid, "submit", json!({})).await;
+    assert_eq!(st, StatusCode::OK, "{qt}");
+    assert_eq!(qt["status"], "sent");
+
+    // Revise: same number, R1, a draft; the old one points to it and can no longer be converted.
+    let (st, r1) = act(b, &b.owner, &qid, "revise", json!({})).await;
+    assert_eq!(st, StatusCode::OK, "{r1}");
+    assert_eq!(r1["label"], format!("QT/{}/0001-R1", fy()));
+    assert_eq!(r1["status"], "draft");
+    let (_, old) = b.get(&format!("/sales/docs/{qid}"), &b.owner).await;
+    assert_eq!(old["replaced_by"]["id"], r1["id"]);
+    assert_eq!(old["can"]["convert_to_order"], false);
+    let (st, _) = act(b, &b.owner, &qid, "convert", json!({ "to": "order" })).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    // Change the revision's price, then turn it into an order: the quoted price is kept.
+    let r1id = id(&r1);
+    let (st, r1) = b
+        .patch(&format!("/sales/docs/{r1id}"), &b.owner, json!({ "version": r1["version"],
+            "parts": [{ "party_id": s.lakshmi, "lines": [{ "product_id": s.fan, "qty": 2000, "rate_paise": 235_000, "price_reason": "Two pieces" }] }] }))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{r1}");
+    let (st, so) = act(b, &b.owner, &r1id, "convert", json!({ "to": "order" })).await;
+    assert_eq!(st, StatusCode::OK, "{so}");
+    assert_eq!((so["kind"].as_str(), so["status"].as_str()), (Some("order"), Some("draft")));
+    assert_eq!(so["label"], format!("SO/{}/0001", fy()));
+    let l = &so["parts"][0]["lines"][0];
+    assert_eq!((l["rate_paise"].as_i64(), l["list_rate_paise"].as_i64(), l["price_reason"].as_str()), (Some(235_000), Some(240_000), Some("Two pieces")));
+    assert_eq!(so["source"]["id"], r1id.as_str());
+    let (_, r1) = b.get(&format!("/sales/docs/{r1id}"), &b.owner).await;
+    assert_eq!(r1["status"], "accepted");
+    let actions: Vec<&str> = r1["history"].as_array().unwrap().iter().map(|h| h["action"].as_str().unwrap()).collect();
+    assert!(actions.contains(&"sales.doc_created") && actions.contains(&"sales.doc_converted"), "{actions:?}");
+    nothing_pushed(b, &b.ws, &b.tally).await;
+}
+
+#[tokio::test]
+async fn overdue_bills_and_credit_limit_make_an_order_wait_for_approval() {
+    let s = shop().await;
+    let b = &s.b;
+    let (_, acct) = b.member("acct", "Ravi Accountant", "accountant").await;
+    let (spid, sp) = b.member("sunil", "Sunil Sales", "salesperson").await;
+    b.patch(&format!("/parties/{}", s.ganesh), &b.owner, json!({ "salesperson_id": spid })).await;
+
+    // Ganesh has a bill 100 days old (limit 30): the order waits.
+    let o = ok_doc(b, &sp, "order", &s.ganesh, vec![ln(&s.fan, 1000)], true).await;
+    assert_eq!(o["status"], "waiting_approval", "{o}");
+    let reasons = o["approval_reasons"].as_array().unwrap();
+    assert!(reasons.iter().any(|r| r.as_str().unwrap().contains("S-1") && r.as_str().unwrap().contains("overdue")), "{o}");
+    assert_eq!(o["can"]["approve"], false);
+    let oid = id(&o);
+    let (st, _) = act(b, &sp, &oid, "approve", json!({})).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, v) = act(b, &acct, &oid, "approve", json!({ "note": "Promised payment Friday" })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["status"], "confirmed");
+    assert_eq!(v["approved_by"]["name"], "Ravi Accountant");
+    assert_eq!(v["approval_note"], "Promised payment Friday");
+
+    // Lakshmi owes 11,800; limit 14,000; one fan with GST is 2,832: over the limit.
+    b.patch(&format!("/parties/{}", s.lakshmi), &b.owner, json!({ "credit_limit_paise": 1_400_000 })).await;
+    let o = ok_doc(b, &b.owner, "order", &s.lakshmi, vec![ln(&s.fan, 1000)], true).await;
+    assert_eq!(o["status"], "waiting_approval");
+    assert!(o["approval_reasons"][0].as_str().unwrap().contains("credit limit"), "{o}");
+    // Bulbs for 70.80 fit under the limit: straight to confirmed.
+    let o = ok_doc(b, &b.owner, "order", &s.lakshmi, vec![ln(&s.bulb, 1000)], true).await;
+    assert_eq!(o["status"], "confirmed", "{o}");
+
+    // The overdue limit is per organisation; only sales.approve may change it.
+    let (st, _) = b.put("/sales/settings", &sp, json!({ "overdue_days": 120 })).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, v) = b.put("/sales/settings", &acct, json!({ "overdue_days": 120 })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(b.get("/sales/settings", &sp).await.1["overdue_days"], 120);
+    let o = ok_doc(b, &sp, "order", &s.ganesh, vec![ln(&s.fan, 1000)], true).await;
+    assert_eq!(o["status"], "confirmed", "{o}");
+    nothing_pushed(b, &b.ws, &b.tally).await;
+}
+
+#[tokio::test]
+async fn a_changed_price_stays_on_that_order_only() {
+    let s = shop().await;
+    let b = &s.b;
+    let o = ok_doc(b, &b.owner, "order", &s.lakshmi,
+        vec![json!({ "product_id": s.fan, "qty": 2000, "rate_paise": 230_000, "price_reason": "Matched a competitor" })], false).await;
+    let l = &o["parts"][0]["lines"][0];
+    assert_eq!(l["list_rate_paise"], 240_000);
+    assert_eq!(l["rate_paise"], 230_000);
+    assert_eq!(l["price_changed"], true);
+    assert_eq!(l["price_changed_by"]["name"], "Asha Owner");
+    assert_eq!(l["price_reason"], "Matched a competitor");
+    assert_eq!(l["amount_paise"], 460_000);
+    // The price list and the party's price are untouched; the next order gets the list price.
+    let (_, pc) = b.get(&format!("/price-check?party_id={}&product_id={}", s.lakshmi, s.fan), &b.owner).await;
+    assert_eq!(pc["price"]["price_paise"], 240_000, "{pc}");
+    let next = ok_doc(b, &b.owner, "order", &s.lakshmi, vec![ln(&s.fan, 1000)], false).await;
+    let l = &next["parts"][0]["lines"][0];
+    assert_eq!((l["rate_paise"].as_i64(), l["price_changed"].as_bool()), (Some(240_000), Some(false)));
+    // A rate with GST is kept in that mode; the list rate is shown in the same mode.
+    let w = ok_doc(b, &b.owner, "order", &s.lakshmi, vec![json!({ "product_id": s.fan, "qty": 1000, "gst_mode": "with", "rate_paise": 283_200 })], false).await;
+    let l = &w["parts"][0]["lines"][0];
+    assert_eq!((l["gst_mode"].as_str(), l["list_rate_paise"].as_i64(), l["price_changed"].as_bool(), l["amount_paise"].as_i64()), (Some("with"), Some(283_200), Some(false), Some(240_000)));
+    // A product with no price needs a rate.
+    let (st, p) = b.post("/products", &b.owner, json!({ "name": "Wall Clock", "unit": "Nos" })).await;
+    assert_eq!(st, StatusCode::OK, "{p}");
+    let (st, v) = make(b, &b.owner, "order", &s.lakshmi, vec![ln(p["id"].as_str().unwrap(), 1000)], false).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["message"].as_str().unwrap().contains("no price"), "{v}");
+}
+
+#[tokio::test]
+async fn party_and_group_schemes_pick_the_best_price() {
+    let s = shop().await;
+    let b = &s.b;
+    let (_, sp) = b.member("sunil", "Sunil Sales", "salesperson").await;
+    let scheme = |body: Value| async move {
+        let (st, v) = b.post("/sales/schemes", &b.owner, body).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        v
+    };
+    scheme(json!({ "party_id": s.ganesh, "product_id": s.fan, "kind": "slab", "min_qty": 10_000, "rate_paise": 230_000, "gst_mode": "before" })).await;
+    scheme(json!({ "party_id": s.ganesh, "product_id": s.fan, "kind": "discount", "min_qty": 5_000, "discount_bp": 500 })).await;
+    let free = scheme(json!({ "party_id": s.ganesh, "product_id": s.fan, "kind": "free", "buy_qty": 10_000, "free_qty": 1_000 })).await;
+    assert_eq!(free["text"], "Scheme: 1 free on every 10");
+    // Only prices.edit sets schemes.
+    let (st, _) = b.post("/sales/schemes", &sp, json!({ "party_id": s.ganesh, "kind": "discount", "discount_bp": 100 })).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, v) = b.post("/sales/schemes", &b.owner, json!({ "kind": "discount", "discount_bp": 100 })).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "no company-wide schemes: {v}");
+
+    let (ganesh, fan) = (&s.ganesh, &s.fan);
+    let quote = |qty: i64| async move {
+        let (st, v) = b.get(&format!("/sales/quote?party_id={ganesh}&product_id={fan}&qty={qty}"), &b.owner).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        v
+    };
+    // 10 fans: slab 2,300, 5% off 2,280, 1 free on 10 = 2,181.82 each: the free scheme wins.
+    let q = quote(10_000).await;
+    assert_eq!((q["scheme"]["kind"].as_str(), q["free_qty"].as_i64()), (Some("free"), Some(1_000)), "{q}");
+    assert_eq!(q["schemes"].as_array().unwrap().len(), 3);
+    assert_eq!(q["free_stock"]["tally_qty"], 12_000);
+    // 5 fans: only the discount helps.
+    let q = quote(5_000).await;
+    assert_eq!((q["scheme"]["kind"].as_str(), q["discount_bp"].as_i64()), (Some("discount"), Some(500)), "{q}");
+    assert_eq!(q["amount_paise"], 1_140_000);
+    // 4 fans: none.
+    assert_eq!(quote(4_000).await["scheme"], Value::Null);
+
+    // On an order line the scheme shows with its free quantity.
+    let o = ok_doc(b, &b.owner, "order", &s.ganesh, vec![ln(&s.fan, 20_000)], false).await;
+    let l = &o["parts"][0]["lines"][0];
+    assert_eq!((l["free_qty"].as_i64(), l["scheme_text"].as_str(), l["amount_paise"].as_i64()), (Some(2_000), Some("Scheme: 1 free on every 10"), Some(4_800_000)), "{l}");
+
+    // A group scheme reaches every party in the group; the party's own scheme wins a tie.
+    let (st, g) = b.post("/party-groups", &b.owner, json!({ "name": "Big Dealers" })).await;
+    assert_eq!(st, StatusCode::OK, "{g}");
+    b.patch(&format!("/parties/{}", s.lakshmi), &b.owner, json!({ "group_id": g["id"] })).await;
+    let gs = scheme(json!({ "group_id": g["id"], "kind": "discount", "discount_bp": 300 })).await;
+    let o = ok_doc(b, &b.owner, "order", &s.lakshmi, vec![ln(&s.bulb, 1000)], false).await;
+    let l = &o["parts"][0]["lines"][0];
+    assert_eq!((l["discount_bp"].as_i64(), l["amount_paise"].as_i64(), l["scheme_id"].as_str()), (Some(300), Some(5_820), gs["id"].as_str()));
+    let own = scheme(json!({ "party_id": s.lakshmi, "product_id": s.bulb, "kind": "discount", "discount_bp": 300 })).await;
+    let o = ok_doc(b, &b.owner, "order", &s.lakshmi, vec![ln(&s.bulb, 1000)], false).await;
+    assert_eq!(o["parts"][0]["lines"][0]["scheme_id"], own["id"]);
+    let (_, list) = b.get(&format!("/sales/schemes?party_id={}", s.lakshmi), &b.owner).await;
+    assert_eq!(list["schemes"].as_array().unwrap().len(), 2, "party's and group's: {list}");
+    // Archived schemes stop applying.
+    let (st, _) = b.post(&format!("/sales/schemes/{}/archive", id(&own)), &b.owner, json!({})).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = b.post(&format!("/sales/schemes/{}/archive", id(&gs)), &b.owner, json!({})).await;
+    assert_eq!(st, StatusCode::OK);
+    let o = ok_doc(b, &b.owner, "order", &s.lakshmi, vec![ln(&s.bulb, 1000)], false).await;
+    assert_eq!(o["parts"][0]["lines"][0]["discount_bp"], 0);
+    // The price list itself never changed.
+    let (_, pc) = b.get(&format!("/price-check?party_id={}&product_id={}", s.ganesh, s.fan), &b.owner).await;
+    assert_eq!(pc["price"]["price_paise"], 240_000);
+}
+
+#[tokio::test]
+async fn a_salesperson_works_only_with_their_own_parties() {
+    let s = shop().await;
+    let b = &s.b;
+    let (spid, sp) = b.member("sunil", "Sunil Sales", "salesperson").await;
+    let (_, sp2) = b.member("meena", "Meena Sales", "salesperson").await;
+    b.patch(&format!("/parties/{}", s.lakshmi), &b.owner, json!({ "salesperson_id": spid })).await;
+
+    let (st, _) = make(b, &sp, "order", &s.ganesh, vec![ln(&s.fan, 1000)], false).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "Ganesh is not Sunil's party");
+    let mine = ok_doc(b, &sp, "order", &s.lakshmi, vec![ln(&s.fan, 1000)], true).await;
+    assert_eq!(mine["salesperson"]["name"], "Sunil Sales");
+    let theirs = ok_doc(b, &b.owner, "order", &s.ganesh, vec![ln(&s.fan, 1000)], true).await;
+
+    let (_, list) = b.get("/sales/docs", &sp).await;
+    let ids: Vec<&str> = list["docs"].as_array().unwrap().iter().map(|d| d["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec![mine["id"].as_str().unwrap()], "{list}");
+    let (st, _) = b.get(&format!("/sales/docs/{}", id(&theirs)), &sp).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _) = act(b, &sp, &id(&theirs), "approve", json!({})).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    // Another salesperson sees neither.
+    let (_, list) = b.get("/sales/docs", &sp2).await;
+    assert!(list["docs"].as_array().unwrap().is_empty(), "{list}");
+    let (st, _) = b.get(&format!("/sales/docs/{}", id(&mine)), &sp2).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    // The owner sees both.
+    let (_, list) = b.get("/sales/docs", &b.owner).await;
+    assert_eq!(list["docs"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn short_stock_never_blocks_and_shows_on_pending() {
+    let s = shop().await;
+    let b = &s.b;
+    let o = ok_doc(b, &b.owner, "order", &s.lakshmi, vec![ln(&s.fan, 20_000)], true).await;
+    assert_eq!(o["status"], "confirmed", "{o}");
+    let l = &o["parts"][0]["lines"][0];
+    assert_eq!(l["remaining_qty"], 20_000);
+    assert_eq!(l["free_stock"]["tally_qty"], 12_000);
+    assert_eq!(l["free_stock"]["free_qty"], -8_000, "{l}");
+    assert_eq!(o["progress"], "not_invoiced");
+    let (st, p) = b.get("/sales/pending", &b.owner).await;
+    assert_eq!(st, StatusCode::OK, "{p}");
+    let rows = p["lines"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{p}");
+    assert_eq!((rows[0]["remaining_qty"].as_i64(), rows[0]["free_stock"]["free_qty"].as_i64()), (Some(20_000), Some(-8_000)));
+    assert_eq!(rows[0]["party"]["name"], "Lakshmi Stores");
+    assert!(rows[0]["free_stock"]["freshness"]["state"].is_string());
+    // A draft does not hold stock.
+    ok_doc(b, &b.owner, "order", &s.lakshmi, vec![ln(&s.fan, 5_000)], false).await;
+    let (_, q) = b.get(&format!("/sales/quote?party_id={}&product_id={}&qty=1000", s.lakshmi, s.fan), &b.owner).await;
+    assert_eq!(q["free_stock"]["free_qty"], -8_000, "{q}");
+}
+
+#[tokio::test]
+async fn tally_invoices_are_suggested_and_linked_by_a_person() {
+    let s = shop().await;
+    let b = &s.b;
+    let (_, acct) = b.member("acct", "Ravi Accountant", "accountant").await;
+    let (spid, sp) = b.member("sunil", "Sunil Sales", "salesperson").await;
+    b.patch(&format!("/parties/{}", s.lakshmi), &b.owner, json!({ "salesperson_id": spid })).await;
+    let o = ok_doc(b, &sp, "order", &s.lakshmi, vec![ln(&s.fan, 3000), ln(&s.bulb, 10_000)], true).await;
+    assert_eq!(o["status"], "confirmed", "{o}");
+    let oid = id(&o);
+    let part = o["parts"][0]["id"].as_str().unwrap().to_string();
+    let other = ok_doc(b, &b.owner, "order", &s.lakshmi, vec![ln(&s.fan, 1000)], true).await;
+    let other_part = other["parts"][0]["id"].as_str().unwrap().to_string();
+
+    let d = today();
+    let (s21, s22, s23) = b.tally.with(|m| {
+        let a = m.add_voucher(&d, "Sales", "S-21", Some("Lakshmi Stores"),
+            vec![line("Lakshmi Stores", "-5400.00", Some(("S-21", "New Ref"))), line("Sales", "5400.00", None)],
+            vec![item("Ceiling Fan", "2 Nos", "2400.00/Nos", "4800.00"), item("LED Bulb", "10 Nos", "60.00/Nos", "600.00")]);
+        let b2 = m.add_voucher(&d, "Sales", "S-22", Some("Lakshmi Stores"),
+            vec![line("Lakshmi Stores", "-100.00", Some(("S-22", "New Ref"))), line("Sales", "100.00", None)], vec![]);
+        let c = m.add_voucher(&d, "Sales", "S-23", Some("Ganesh Agencies"),
+            vec![line("Ganesh Agencies", "-2400.00", Some(("S-23", "New Ref"))), line("Sales", "2400.00", None)],
+            vec![item("Ceiling Fan", "1 Nos", "2400.00/Nos", "2400.00")]);
+        (a, b2, c)
+    });
+    assert_eq!(b.sync().await["status"], "ok");
+
+    let (st, inv) = b.get(&format!("/sales/docs/{oid}/invoices"), &acct).await;
+    assert_eq!(st, StatusCode::OK, "{inv}");
+    let sugg = inv["parts"][0]["suggestions"].as_array().unwrap();
+    let numbers: Vec<&str> = sugg.iter().map(|v| v["number"].as_str().unwrap()).collect();
+    assert_eq!(numbers, vec!["S-21", "S-22"], "best match first, Ganesh's bill not offered: {inv}");
+    assert_eq!(sugg[0]["matching_products"], 2);
+    assert_eq!(inv["parts"][0]["can_decide"], true);
+
+    // Only sales.approve decides.
+    let (st, _) = b.post(&format!("/sales/docs/{oid}/invoices"), &sp, json!({ "part_id": part, "voucher_guid": s21, "decision": "confirm" })).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, bad) = b.post(&format!("/sales/docs/{oid}/invoices"), &acct, json!({ "part_id": part, "voucher_guid": s23, "decision": "confirm" })).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "another party's bill: {bad}");
+    let (st, inv) = b.post(&format!("/sales/docs/{oid}/invoices"), &acct, json!({ "part_id": part, "voucher_guid": s21, "decision": "confirm" })).await;
+    assert_eq!(st, StatusCode::OK, "{inv}");
+    assert_eq!(inv["parts"][0]["links"][0]["number"], "S-21");
+    let (st, inv) = b.post(&format!("/sales/docs/{oid}/invoices"), &acct, json!({ "part_id": part, "voucher_guid": s22, "decision": "reject" })).await;
+    assert_eq!(st, StatusCode::OK, "{inv}");
+    assert!(inv["parts"][0]["suggestions"].as_array().unwrap().is_empty(), "{inv}");
+    // A voucher belongs to one order only.
+    let (st, _) = b.post(&format!("/sales/docs/{}/invoices", id(&other)), &acct, json!({ "part_id": other_part, "voucher_guid": s21, "decision": "confirm" })).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    let (_, o) = b.get(&format!("/sales/docs/{oid}"), &sp).await;
+    assert_eq!(o["progress"], "partly_invoiced", "{o}");
+    assert_eq!(o["parts"][0]["tally_invoice_made"], true);
+    let lines = o["parts"][0]["lines"].as_array().unwrap();
+    assert_eq!((lines[0]["invoiced_qty"].as_i64(), lines[0]["remaining_qty"].as_i64()), (Some(2000), Some(1000)));
+    assert_eq!(lines[1]["remaining_qty"], 0);
+    let (_, p) = b.get("/sales/pending", &b.owner).await;
+    let mine: Vec<&Value> = p["lines"].as_array().unwrap().iter().filter(|r| r["doc_id"] == oid.as_str()).collect();
+    assert_eq!(mine.len(), 1, "{p}");
+    assert_eq!(mine[0]["remaining_qty"], 1000);
+    // Once an invoice is linked the order cannot be cancelled, only closed.
+    let (st, v) = act(b, &b.owner, &oid, "cancel", json!({ "reason": "Changed mind" })).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+
+    let s24 = b.tally.with(|m| {
+        m.add_voucher(&d, "Sales", "S-24", Some("Lakshmi Stores"),
+            vec![line("Lakshmi Stores", "-2400.00", Some(("S-24", "New Ref"))), line("Sales", "2400.00", None)],
+            vec![item("Ceiling Fan", "1 Nos", "2400.00/Nos", "2400.00")])
+    });
+    assert_eq!(b.sync().await["status"], "ok");
+    let (st, _) = b.post(&format!("/sales/docs/{oid}/invoices"), &acct, json!({ "part_id": part, "voucher_guid": s24, "decision": "confirm" })).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, o) = b.get(&format!("/sales/docs/{oid}"), &acct).await;
+    assert_eq!((o["progress"].as_str(), o["status"].as_str()), (Some("invoiced"), Some("confirmed")), "not closed by itself");
+    let (st, o) = act(b, &acct, &oid, "close", json!({})).await;
+    assert_eq!(st, StatusCode::OK, "{o}");
+    assert_eq!(o["status"], "closed");
+    // Unlinking is a decision too; the row stays.
+    let (st, _) = b.post(&format!("/sales/docs/{oid}/invoices"), &acct, json!({ "part_id": part, "voucher_guid": s24, "decision": "reject" })).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, o) = b.get(&format!("/sales/docs/{oid}"), &acct).await;
+    assert_eq!(o["progress"], "partly_invoiced");
+    let actions: Vec<&str> = o["history"].as_array().unwrap().iter().map(|h| h["action"].as_str().unwrap()).collect();
+    assert!(actions.contains(&"sales.invoice_linked") && actions.contains(&"sales.invoice_unlinked") && actions.contains(&"sales.invoice_rejected"), "{actions:?}");
+    nothing_pushed(b, &b.ws, &b.tally).await;
+}
+
+#[tokio::test]
+async fn a_return_is_received_then_its_credit_note_is_linked() {
+    let s = shop().await;
+    let b = &s.b;
+    let (_, acct) = b.member("acct", "Ravi Accountant", "accountant").await;
+    let (spid, sp) = b.member("sunil", "Sunil Sales", "salesperson").await;
+    b.patch(&format!("/parties/{}", s.lakshmi), &b.owner, json!({ "salesperson_id": spid })).await;
+    let d = days_ago(2);
+    let sale = b.tally.with(|m| {
+        m.add_voucher(&d, "Sales", "S-31", Some("Lakshmi Stores"),
+            vec![line("Lakshmi Stores", "-600.00", Some(("S-31", "New Ref"))), line("Sales", "600.00", None)],
+            vec![item("LED Bulb", "10 Nos", "60.00/Nos", "600.00")])
+    });
+    assert_eq!(b.sync().await["status"], "ok");
+
+    let (st, r) = b
+        .post("/sales/docs", &sp, json!({ "kind": "return", "return_reason": "Five bulbs broken in transit", "submit": true,
+            "parts": [{ "party_id": s.lakshmi, "invoice_guid": sale, "lines": [ln(&s.bulb, 5000)] }] }))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{r}");
+    assert_eq!((r["label"].as_str().unwrap(), r["status"].as_str().unwrap()), (format!("SR/{}/0001", fy()).as_str(), "submitted"));
+    assert_eq!(r["parts"][0]["invoice_guid"], sale.as_str());
+    assert_eq!(r["return_reason"], "Five bulbs broken in transit");
+    let rid = id(&r);
+    let (st, _) = act(b, &sp, &rid, "receive", json!({})).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "goods are checked by inventory or the office");
+    let (st, r) = act(b, &acct, &rid, "receive", json!({})).await;
+    assert_eq!(st, StatusCode::OK, "{r}");
+    assert_eq!((r["status"].as_str(), r["received_by"]["name"].as_str()), (Some("received"), Some("Ravi Accountant")));
+
+    let cn = b.tally.with(|m| {
+        m.add_voucher(&today(), "Credit Note", "CN-1", Some("Lakshmi Stores"),
+            vec![line("Lakshmi Stores", "300.00", None), line("Sales", "-300.00", None)],
+            vec![item("LED Bulb", "5 Nos", "60.00/Nos", "300.00")])
+    });
+    assert_eq!(b.sync().await["status"], "ok");
+    let (_, inv) = b.get(&format!("/sales/docs/{rid}/invoices"), &acct).await;
+    let numbers: Vec<&str> = inv["parts"][0]["suggestions"].as_array().unwrap().iter().map(|v| v["number"].as_str().unwrap()).collect();
+    assert_eq!(numbers, vec!["CN-1"], "credit notes only: {inv}");
+    let (st, _) = b.post(&format!("/sales/docs/{rid}/invoices"), &acct, json!({ "part_id": r["parts"][0]["id"], "voucher_guid": sale, "decision": "confirm" })).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "a sales invoice is not a credit note");
+    let (st, _) = b.post(&format!("/sales/docs/{rid}/invoices"), &acct, json!({ "part_id": r["parts"][0]["id"], "voucher_guid": cn, "decision": "confirm" })).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, r) = act(b, &acct, &rid, "close", json!({})).await;
+    assert_eq!(st, StatusCode::OK, "{r}");
+    assert_eq!((r["status"].as_str(), r["parts"][0]["tally_invoice_made"].as_bool()), (Some("closed"), Some(true)));
+    nothing_pushed(b, &b.ws, &b.tally).await;
+}
+
+#[tokio::test]
+async fn an_offline_order_keeps_the_phones_price_and_waits_for_approval() {
+    let s = shop().await;
+    let b = &s.b;
+    let (spid, sp) = b.member("sunil", "Sunil Sales", "salesperson").await;
+    b.patch(&format!("/parties/{}", s.lakshmi), &b.owner, json!({ "salesperson_id": spid })).await;
+    let body = json!({ "id": "phone-sunil-00000001", "kind": "order", "offline": true, "submit": true,
+        "parts": [{ "party_id": s.lakshmi, "lines": [{ "product_id": s.fan, "qty": 1000, "rate_paise": 250_000 }] }] });
+    let (st, o) = b.post("/sales/docs", &sp, body.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{o}");
+    assert_eq!(o["offline"], true);
+    assert_eq!(o["status"], "waiting_approval");
+    assert_eq!(o["approval_reasons"], json!([vk_server::api::sales::PHONE_APPROVAL]));
+    let l = &o["parts"][0]["lines"][0];
+    assert_eq!((l["rate_paise"].as_i64(), l["list_rate_paise"].as_i64()), (Some(250_000), Some(240_000)));
+    assert_eq!(l["price_reason"], vk_server::api::sales::PHONE_REASON);
+    // Sent again after the phone lost the answer: one order.
+    let (st, again) = b.post("/sales/docs", &sp, body).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(again["id"], o["id"]);
+    assert_eq!(b.get("/sales/docs?kind=order", &sp).await.1["docs"].as_array().unwrap().len(), 1);
+    // A price the salesperson changed on purpose (with a reason) does not wait.
+    let (st, o2) = b
+        .post("/sales/docs", &sp, json!({ "id": "phone-sunil-00000002", "kind": "order", "offline": true, "submit": true,
+            "parts": [{ "party_id": s.lakshmi, "lines": [{ "product_id": s.fan, "qty": 1000, "rate_paise": 235_000, "price_reason": "Festival offer" }] }] }))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{o2}");
+    assert_eq!(o2["status"], "confirmed", "{o2}");
+}
+
+#[tokio::test]
+async fn cancel_and_lose_need_a_reason_and_follow_the_rules() {
+    let s = shop().await;
+    let b = &s.b;
+    let o = ok_doc(b, &b.owner, "order", &s.lakshmi, vec![ln(&s.fan, 1000)], false).await;
+    let oid = id(&o);
+    let (st, _) = act(b, &b.owner, &oid, "cancel", json!({})).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, c) = act(b, &b.owner, &oid, "cancel", json!({ "reason": "Entered twice" })).await;
+    assert_eq!(st, StatusCode::OK, "{c}");
+    assert_eq!((c["status"].as_str(), c["cancel_reason"].as_str()), (Some("cancelled"), Some("Entered twice")));
+    let (st, _) = act(b, &b.owner, &oid, "cancel", json!({ "reason": "again" })).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let (st, _) = b.patch(&format!("/sales/docs/{oid}"), &b.owner, json!({ "version": c["version"], "notes": "x" })).await;
+    assert_eq!(st, StatusCode::CONFLICT, "a cancelled order is not edited");
+
+    let e = ok_doc(b, &b.owner, "enquiry", &s.lakshmi, vec![], false).await;
+    let (st, _) = act(b, &b.owner, &id(&e), "lose", json!({})).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, l) = act(b, &b.owner, &id(&e), "lose", json!({ "reason": "Bought elsewhere" })).await;
+    assert_eq!(st, StatusCode::OK, "{l}");
+    assert_eq!(l["status"], "lost");
+
+    // A confirmed order with no invoice yet: cancelled by sales.approve, not by its salesperson.
+    let (spid, sp) = b.member("sunil", "Sunil Sales", "salesperson").await;
+    b.patch(&format!("/parties/{}", s.lakshmi), &b.owner, json!({ "salesperson_id": spid })).await;
+    let o = ok_doc(b, &sp, "order", &s.lakshmi, vec![ln(&s.fan, 1000)], true).await;
+    assert_eq!(o["status"], "confirmed");
+    assert_eq!(o["can"]["cancel"], false);
+    let (st, _) = act(b, &sp, &id(&o), "cancel", json!({ "reason": "Party called" })).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = act(b, &b.owner, &id(&o), "cancel", json!({ "reason": "Party called" })).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, list) = b.get("/sales/docs?status=active", &b.owner).await;
+    assert!(list["docs"].as_array().unwrap().is_empty(), "{list}");
+}
+
+/// Demo Traders and Vamana Enterprises (its own Tally): Shree Metals buys from Vamana; Bolt M8
+/// has 4 Nos there, no GST known, on a Vamana list at 100 before GST.
+async fn two_companies(s: &Shop) -> (String, String, String, FakeTally, Pc) {
+    let b = &s.b;
+    let (st, w) = b.h.post("/workspaces", Some(&b.owner), json!({ "name": "Vamana Enterprises" })).await;
+    assert_eq!(st, StatusCode::OK, "{w}");
+    let vam = w["id"].as_str().unwrap().to_string();
+    let t = FakeTally::start(Flavor::Prime).await;
+    t.with(|m| {
+        m.company = "Vamana Enterprises".into();
+        m.company_guid = "co-guid-2".into();
+        m.add_master("GROUP", "Sundry Debtors", "&#4; Primary");
+        m.add_master("GROUP", "Sales Accounts", "&#4; Primary");
+        m.add_master("VOUCHERTYPE", "Sales", "Sales");
+        m.add_master("LEDGER", "Sales", "Sales Accounts");
+        m.add_master("LEDGER", "Shree Metals", "Sundry Debtors");
+        m.add_voucher(&days_ago(5), "Sales", "V-2", Some("Shree Metals"),
+            vec![line("Shree Metals", "-5000.00", Some(("V-2", "New Ref"))), line("Sales", "5000.00", None)], vec![]);
+        m.add_master("STOCKGROUP", "Fasteners", "&#4; Primary");
+        let bolt = m.add_master("STOCKITEM", "Bolt M8", "Fasteners");
+        bolt.closing = "480.00".into();
+        bolt.qty = Some(" 4 Nos".into());
+    });
+    let pc = connect_company(&b.h, &vam, &b.owner, &t, "Vamana Enterprises", "co-guid-2").await;
+    let (st, v) = b.h.post(&format!("/w/{vam}/tally/sync"), Some(&b.owner), json!({})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let orders = pc.hello().await;
+    vk_connector::sync::run(&pc.client, &pc.server, &orders).await.unwrap();
+    let bolt = pid(b, &vam, "Bolt M8").await;
+    let (_, l) = b.h.post(&format!("/w/{vam}/price-lists"), Some(&b.owner), json!({ "name": "Vamana", "gst_mode": "before" })).await;
+    let (st, v) = b.h.post(&format!("/w/{vam}/price-lists/{}/prices", l["id"].as_str().unwrap()), Some(&b.owner),
+        json!({ "items": [{ "product_id": bolt, "price_paise": 10_000 }] })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (_, ps) = b.h.get(&format!("/w/{vam}/parties?q=Shree"), &b.owner).await;
+    let shree = ps["parties"][0]["id"].as_str().unwrap().to_string();
+    (vam, bolt, shree, t, pc)
+}
+
+#[tokio::test]
+async fn one_order_reaches_two_companies() {
+    let s = shop().await;
+    let b = &s.b;
+    let (vam, bolt, shree, t2, _pc2) = two_companies(&s).await;
+    let (st, o) = b
+        .post("/sales/docs", &b.owner, json!({ "kind": "order", "submit": true, "parts": [
+            { "workspace_id": b.ws, "party_id": s.lakshmi, "lines": [ln(&s.fan, 1000)] },
+            { "workspace_id": vam, "party_id": shree, "lines": [ln(&bolt, 6000)] },
+        ] }))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{o}");
+    assert_eq!(o["status"], "confirmed", "{o}");
+    assert_eq!(o["companies"], json!(["Demo Traders", "Vamana Enterprises"]));
+    assert_eq!(o["parties"], json!(["Lakshmi Stores", "Shree Metals"]));
+    // 2,400 + 18% on the fan; 6 bolts at 100 with no GST known.
+    assert_eq!(o["totals"], json!({ "before_gst": 300_000, "gst": 43_200, "with_gst": 343_200 }));
+    assert_eq!(o["parts"][1]["totals"]["before_gst"], 60_000);
+    // Two parts in one company are refused; a party of another company in this part too.
+    let (st, _) = b
+        .post("/sales/docs", &b.owner, json!({ "kind": "order", "parts": [
+            { "party_id": s.lakshmi, "lines": [ln(&s.fan, 1000)] }, { "party_id": s.ganesh, "lines": [ln(&s.fan, 1000)] },
+        ] }))
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) = b.post("/sales/docs", &b.owner, json!({ "kind": "order", "parts": [{ "workspace_id": vam, "party_id": s.lakshmi, "lines": [ln(&bolt, 1000)] }] })).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _) = b.post("/sales/docs", &b.owner, json!({ "kind": "order", "parts": [{ "workspace_id": vam, "party_id": shree, "lines": [ln(&s.fan, 1000)] }] })).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "a Demo Traders product on a Vamana line");
+
+    // Seen the same from either company.
+    let oid = id(&o);
+    let (st, from_vam) = b.h.get(&format!("/w/{vam}/sales/docs/{oid}"), &b.owner).await;
+    assert_eq!(st, StatusCode::OK, "{from_vam}");
+    assert_eq!(from_vam["parts"].as_array().unwrap().len(), 2);
+    let (_, p) = b.h.get(&format!("/w/{vam}/sales/pending"), &b.owner).await;
+    let rows = p["lines"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{p}");
+    let bolt_row = rows.iter().find(|r| r["product"]["name"] == "Bolt M8").unwrap();
+    assert_eq!((bolt_row["company"]["name"].as_str(), bolt_row["free_stock"]["free_qty"].as_i64()), (Some("Vamana Enterprises"), Some(-2_000)));
+    let (_, l) = b.get(&format!("/sales/docs?workspace_id={vam}"), &b.owner).await;
+    assert_eq!(l["docs"].as_array().unwrap().len(), 1);
+
+    // A salesperson of Demo Traders only sees the Demo Traders part.
+    let (spid, sp) = b.member("sunil", "Sunil Sales", "salesperson").await;
+    b.patch(&format!("/parties/{}", s.lakshmi), &b.owner, json!({ "salesperson_id": spid })).await;
+    let (st, seen) = b.get(&format!("/sales/docs/{oid}"), &sp).await;
+    assert_eq!(st, StatusCode::OK, "{seen}");
+    assert_eq!((seen["parts"].as_array().unwrap().len(), seen["hidden_parts"].as_i64()), (1, Some(1)));
+    assert_eq!(seen["can"]["cancel"], false);
+    nothing_pushed(b, &b.ws, &b.tally).await;
+    nothing_pushed(b, &vam, &t2).await;
+}
