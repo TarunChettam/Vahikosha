@@ -55,7 +55,7 @@ const MAX_RATE: i64 = 100_000_000_000;
 const BACKDATE_DAYS: i64 = 7;
 const AHEAD_DAYS: i64 = 30;
 /// Audit detail keys that are safe to show anyone who can see the document.
-const SAFE_KEYS: &[&str] = &["kind", "label", "status", "reason", "note", "to", "from", "revises", "offline", "lines_replaced"];
+const SAFE_KEYS: &[&str] = &["kind", "label", "status", "reason", "note", "to", "from", "revises", "offline", "lines_replaced", "doc_date", "backdated_days"];
 
 fn prefix(kind: &str) -> &'static str {
     match kind {
@@ -675,6 +675,7 @@ fn reasons_json(c: &Connection, acc: &Access, d: &Doc) -> ApiResult<Vec<Value>> 
             ),
             "mrp" => (format!("{who}: {} is priced above its MRP", f["product"].as_str().unwrap_or("")), false),
             "quotation_expired" => (format!("Quotation expired on {}", f["date"].as_str().unwrap_or("")), true),
+            "backdated" => (format!("Written on the phone {} days before it reached the server", f["days"]), false),
             _ => (f["text"].as_str().unwrap_or("Needs approval").to_string(), false),
         };
         out.push(json!({
@@ -1705,13 +1706,17 @@ fn clean_parts(c: &Connection, acc: &Access, anchor: &str, kind: &str, parts: &[
 }
 
 /// Dates more than 7 days back need sales.approve in every part's business; more than 30 days
-/// ahead are refused.
-fn check_date(c: &Connection, acc: &Access, doc_date: &str, parts: &[(String, String)]) -> ApiResult<()> {
+/// ahead are refused. Offline work written on a phone long before it reached the server is never
+/// refused for its date (an order then waits for approval instead): the days back are returned.
+fn check_date(c: &Connection, acc: &Access, doc_date: &str, parts: &[(String, String)], offline: bool) -> ApiResult<Option<i64>> {
     let today = books::india_today(now_ms());
     if books::add_days(&today, AHEAD_DAYS).is_some_and(|max| doc_date > max.as_str()) {
         return Err(ApiError::BadRequest(format!("the date cannot be more than {AHEAD_DAYS} days ahead")));
     }
     if books::add_days(&today, -BACKDATE_DAYS).is_some_and(|min| doc_date < min.as_str()) {
+        if offline {
+            return Ok(books::days_between(doc_date, &today));
+        }
         for (ws, party) in parts {
             if !acc.allows(c, ws, party, "sales", "approve")? {
                 return Err(ApiError::Denied(
@@ -1721,7 +1726,16 @@ fn check_date(c: &Connection, acc: &Access, doc_date: &str, parts: &[(String, St
             }
         }
     }
-    Ok(())
+    Ok(None)
+}
+
+/// Days between an offline document's date and the day it reached the server, when that is
+/// more than the backdating limit.
+fn offline_delay(d: &Doc) -> Option<i64> {
+    if !d.offline {
+        return None;
+    }
+    books::days_between(&d.doc_date, &books::india_today(d.created_at)).filter(|n| *n > BACKDATE_DAYS)
 }
 
 fn insert_line(tx: &Transaction<'_>, doc: &str, part: &str, no: i64, l: &NewLine) -> rusqlite::Result<()> {
@@ -1841,7 +1855,7 @@ pub async fn create_doc(State(state): State<AppState>, ctx: WsCtx, Json(b): Json
                 let return_reason = if kind == "return" { text(&b.return_reason, 500)? } else { None };
                 let parts = clean_parts(tx, &acc, &anchor, &kind, b.parts.as_deref().unwrap_or(&[]), &doc_date, &HashMap::new(), &w)?;
                 let keys: Vec<(String, String)> = parts.iter().map(|p| (p.ws.clone(), p.party_id.clone())).collect();
-                check_date(tx, &acc, &doc_date, &keys)?;
+                let backdated = check_date(tx, &acc, &doc_date, &keys, b.offline)?;
                 let salesperson = pick_salesperson(tx, &b.salesperson_id, &keys, &me)?;
                 let source = match b.source_id.as_deref().filter(|s| !s.is_empty()) {
                     Some(src) => Some(visible_doc(tx, &acc, src)?.id),
@@ -1860,6 +1874,7 @@ pub async fn create_doc(State(state): State<AppState>, ctx: WsCtx, Json(b): Json
                 ctx.audit(tx, "sales.doc_created", "sales_doc", Some(&id), json!({
                     "kind": kind, "label": label(&kind, &fy, number, 0), "offline": b.offline,
                     "companies": keys.iter().map(|k| k.0.clone()).collect::<Vec<_>>(), "prices_changed": changed,
+                    "doc_date": doc_date, "backdated_days": backdated,
                 }))?;
                 if b.submit && kind != "enquiry" {
                     submit(tx, &ctx, &acc, &id)?;
@@ -1897,7 +1912,8 @@ fn open_orders_value(c: &Connection, org: &str, ws: &str, party: &str, except: &
     Ok(total)
 }
 
-/// Reasons an order waits for approval: credit limit, overdue bills, phone prices, MRP.
+/// Reasons an order waits for approval: credit limit, overdue bills, phone prices, MRP, and an
+/// offline order that reached the server long after its date.
 fn approval_reasons(c: &Connection, d: &Doc) -> ApiResult<Vec<Value>> {
     let mut out = Vec::new();
     let limit_days = overdue_limit(c, &d.org)?;
@@ -1932,6 +1948,9 @@ fn approval_reasons(c: &Connection, d: &Doc) -> ApiResult<Vec<Value>> {
                 out.push(reason(Some(p), "mrp", json!({ "product": l.product_name, "rate_paise": l.rate, "gst_mode": l.gst_mode, "mrp_paise": l.mrp })));
             }
         }
+    }
+    if let Some(days) = offline_delay(d) {
+        out.push(reason(None, "backdated", json!({ "days": days, "doc_date": d.doc_date })));
     }
     Ok(out)
 }
@@ -2108,7 +2127,7 @@ pub async fn update_doc(State(state): State<AppState>, ctx: WsCtx, Path((_ws, id
                     write_parts(tx, &id, &parts)?;
                 }
                 if doc_date != d.doc_date {
-                    check_date(tx, &acc, &doc_date, &keys)?;
+                    check_date(tx, &acc, &doc_date, &keys, false)?;
                 }
                 let salesperson = match b.salesperson_id.as_deref().filter(|s| !s.is_empty()) {
                     Some(_) => Some(pick_salesperson(tx, &b.salesperson_id, &keys, &me)?),

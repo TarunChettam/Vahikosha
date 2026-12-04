@@ -15,7 +15,7 @@ export type Totals = { before_gst: number; gst: number; with_gst: number };
 /** Why an order waits for approval. Older servers sent plain text. `figures` is null when the
  *  person may not see the amounts behind the reason. */
 export type ApprovalReason = string | {
-  kind: "credit_limit" | "overdue" | "phone_price" | "mrp" | "quotation_expired" | "other" | string;
+  kind: "credit_limit" | "overdue" | "phone_price" | "mrp" | "quotation_expired" | "backdated" | "other" | string;
   part_id: string | null; workspace_id: string | null; text: string; figures: Record<string, unknown> | null;
 };
 

@@ -198,6 +198,44 @@ async fn dates_far_back_need_the_office_and_far_ahead_are_refused() {
 }
 
 #[tokio::test]
+async fn offline_work_written_long_ago_is_kept_and_an_order_waits() {
+    let s = shop().await;
+    let b = &s.b;
+    let (spid, sp) = b.member("sunil", "Sunil Sales", "salesperson").await;
+    b.patch(&format!("/parties/{}", s.lakshmi), &b.owner, json!({ "salesperson_id": spid })).await;
+    let body = |id: &str, kind: &str, date: String, offline: bool| json!({ "id": id, "kind": kind, "doc_date": date, "offline": offline, "submit": true,
+        "parts": [{ "party_id": s.lakshmi, "lines": [{ "product_id": s.fan, "qty": 1000, "rate_paise": 240_000 }] }] });
+    // Online, the salesperson still cannot date an order 12 days back.
+    let (st, v) = b.post("/sales/docs", &sp, body("phone-sunil-back0001", "order", days_ago(12), false)).await;
+    assert_eq!((st, v["error"].as_str()), (StatusCode::FORBIDDEN, Some("sales_backdate")), "{v}");
+    // Written on the phone 12 days ago and only now sent: kept with its date, waiting for approval.
+    let (st, o) = b.post("/sales/docs", &sp, body("phone-sunil-back0002", "order", days_ago(12), true)).await;
+    assert_eq!(st, StatusCode::OK, "{o}");
+    assert_eq!((o["doc_date"].as_str(), o["status"].as_str()), (Some(days_ago(12).as_str()), Some("waiting_approval")), "{o}");
+    let r = o["approval_reasons"].as_array().unwrap().iter().find(|r| r["kind"] == "backdated").unwrap_or_else(|| panic!("{o}"));
+    assert_eq!(r, &json!({ "kind": "backdated", "part_id": null, "workspace_id": null,
+        "text": "Written on the phone 12 days before it reached the server", "figures": null }));
+    // Sent again: the same order once.
+    let (st, again) = b.post("/sales/docs", &sp, body("phone-sunil-back0002", "order", days_ago(12), true)).await;
+    assert_eq!((st, again["id"].clone()), (StatusCode::OK, o["id"].clone()));
+    // An offline return keeps its date and is submitted as usual; the audit records the delay.
+    let (st, r) = b.post("/sales/docs", &sp, json!({ "id": "phone-sunil-back0003", "kind": "return", "doc_date": days_ago(9), "offline": true,
+        "submit": true, "return_reason": "Damaged", "parts": [{ "party_id": s.lakshmi, "lines": [{ "product_id": s.fan, "qty": 1000, "rate_paise": 240_000 }] }] })).await;
+    assert_eq!(st, StatusCode::OK, "{r}");
+    assert_eq!((r["doc_date"].as_str(), r["status"].as_str()), (Some(days_ago(9).as_str()), Some("submitted")));
+    assert!(r["approval_reasons"].as_array().unwrap().is_empty(), "{r}");
+    let created = r["history"].as_array().unwrap().iter().find(|h| h["action"] == "sales.doc_created").unwrap();
+    assert_eq!(created["detail"]["backdated_days"], 9, "{created}");
+    // Recent offline work is not flagged; far ahead is refused even offline.
+    let (st, o) = b.post("/sales/docs", &sp, body("phone-sunil-back0004", "order", days_ago(3), true)).await;
+    assert_eq!(st, StatusCode::OK, "{o}");
+    assert!(kinds(&o).iter().all(|k| k != "backdated"), "{o}");
+    let ahead = vk_server::api::books::add_days(&today(), 40).unwrap();
+    let (st, _) = b.post("/sales/docs", &sp, body("phone-sunil-back0005", "order", ahead, true)).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn enquiry_becomes_quotation_then_revision_then_order() {
     let s = shop().await;
     let b = &s.b;
