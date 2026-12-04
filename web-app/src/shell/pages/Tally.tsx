@@ -14,12 +14,15 @@ type Link = {
   company_name: string | null; company_guid: string | null; product: string | null;
   enabled: boolean; interval_s: number; stale_after_s: number; full_check_hour: number;
   last_attempt_at: number | null; last_success_at: number | null; last_full_at: number | null; last_error: string | null; last_error_code: string | null;
+  year_switched_from?: string | null; year_switched_at?: number | null;
 };
 type Run = { id: string; kind: string; trigger: string; started_at: number; finished_at: number | null; status: "running" | "ok" | "failed"; counts: Record<string, number | string>; error_code: string | null; error: string | null };
 type OpenCompany = { name: string; guid: string; books_from: string | null; last_voucher_date: string | null };
 type Connector = {
   id: string; pc_name: string; os: string | null; version: string | null; linked_at: number; linked_by: string | null;
   last_seen_at: number | null; online: boolean;
+  /** The PC was linked from this business; it feeds these businesses. */
+  home?: boolean; businesses?: string[];
   tally: { reachable: boolean; product: string | null; companies: OpenCompany[]; error_code: string | null; error: string | null } | null;
 };
 export type Status = { link: Link | null; freshness: Freshness; running: boolean; last_run: Run | null; connector: Connector | null };
@@ -172,6 +175,9 @@ function Overview({ st, canManage, canSync, onSetup, onFull }: { st: Status; can
         <Banner tone="warning" title="Tally is not open on the Tally PC">{ERRORS[c.tally.error_code ?? ""] ?? c.tally.error ?? "Open Tally and turn on its connection on port 9000."}</Banner>
       ) : notOpen ? (
         <Banner tone="warning" title={`${l.company_name} is not open in Tally`}>Open it in Tally on {c.pc_name} to keep the copy up to date.</Banner>
+      ) : null}
+      {l.year_switched_from && l.year_switched_at && Date.now() - l.year_switched_at < 30 * 86400000 ? (
+        <Banner tone="info" title="New financial year">Syncing {l.company_name} instead of {l.year_switched_from} since {formatDateTime(l.year_switched_at)}. The copy is read again from the new company; everything stays in Tally.</Banner>
       ) : null}
       {err && st.last_run?.status === "failed" ? <Banner tone="warning" title="The last sync did not finish">{err}</Banner> : null}
       {st.freshness.state === "stale" ? (
@@ -579,12 +585,17 @@ function TallyPc({ st, onChanged }: { st: Status; onChanged: () => void }) {
           </dd>
           <dt>Version</dt><dd className="mono">{c.version ?? "—"}</dd>
           <dt>Linked</dt><dd>{formatDateTime(c.linked_at)}{c.linked_by ? ` by ${c.linked_by}` : ""}</dd>
+          {c.businesses && c.businesses.length > 1 ? <><dt>Syncs</dt><dd>{c.businesses.join(", ")}</dd></> : null}
         </dl>
         <div className="toolbar" style={{ marginTop: 16 }}>
-          <Button variant="danger" size="sm" onClick={() => setConfirmUnlink(true)}>Unlink this PC</Button>
+          <Button variant="danger" size="sm" onClick={() => setConfirmUnlink(true)}>{c.home === false ? "Stop syncing this business" : "Unlink this PC"}</Button>
         </div>
-        <Dialog open={confirmUnlink} size="sm" title="Unlink the Tally PC?" onClose={() => setConfirmUnlink(false)} footer={<><Button onClick={() => setConfirmUnlink(false)}>Cancel</Button><Button variant="danger" busy={busy} onClick={unlink}>Unlink</Button></>}>
-          <p>{c.pc_name} stops sending Tally data at once. The copy already in Vahikosha is kept. To link a PC again you need a new code.</p>
+        <Dialog open={confirmUnlink} size="sm" title={c.home === false ? "Stop syncing this business?" : "Unlink the Tally PC?"} onClose={() => setConfirmUnlink(false)} footer={<><Button onClick={() => setConfirmUnlink(false)}>Cancel</Button><Button variant="danger" busy={busy} onClick={unlink}>{c.home === false ? "Stop syncing" : "Unlink"}</Button></>}>
+          {c.home === false ? (
+            <p>{c.pc_name} stops reading Tally for this business only; your other businesses keep syncing. The copy already in Vahikosha is kept. Tick the company again on the Tally page to start again.</p>
+          ) : (
+            <p>{c.pc_name} stops sending Tally data at once{c.businesses && c.businesses.length > 1 ? ` for every business it syncs (${c.businesses.join(", ")})` : ""}. The copy already in Vahikosha is kept. To link a PC again you need a new code.</p>
+          )}
         </Dialog>
       </Card>
     );
@@ -594,6 +605,7 @@ function TallyPc({ st, onChanged }: { st: Status; onChanged: () => void }) {
   return (
     <Card title="Link the Tally PC">
       {error ? <Banner tone="danger">{error}</Banner> : null}
+      <Banner tone="info" title="Already linked from another business?">One Tally PC syncs all your companies. Open that business, go to Tally › Tally PC and company, and tick this company there. No new code is needed.</Banner>
       <ol className="howto">
         <li>
           <strong>On the PC where Tally runs, install the Vahikosha connector.</strong>
@@ -737,7 +749,7 @@ function Settings({ st, onSaved, onChanged }: { st: Status; onSaved: () => void;
 }
 
 type OpenRow = { name: string; guid: string; books_from: string | null; business_id: string | null; business_name: string | null };
-type BizRow = { id: string; name: string; tally_company: string | null; has_data: boolean; pc_name: string | null; same_pc: boolean; joining: boolean };
+type BizRow = { id: string; name: string; tally_company: string | null; has_data: boolean; same_pc: boolean; other_pc: boolean; not_reached: boolean };
 type CompaniesView = { pc: { name: string } | null; open: OpenRow[]; businesses: BizRow[]; can_create: boolean };
 type Pick = { on: boolean; target: string; newName: string };
 const NEW = "__new__";
@@ -752,7 +764,7 @@ function SyncCompanies({ onChanged }: { onChanged: () => void }) {
   const [done, setDone] = useState<string | null>(null);
   const { reload } = view;
 
-  // The open companies change when Tally does; a joining PC finishes within a minute.
+  // The open companies change when Tally does; check again every 10 seconds.
   useEffect(() => {
     const t = setInterval(() => void reload(), 10000);
     return () => clearInterval(t);
@@ -764,10 +776,10 @@ function SyncCompanies({ onChanged }: { onChanged: () => void }) {
 
   const here = s.workspace.id;
   // Businesses still free for a company: no Tally company yet, or one never synced.
-  const free = v.businesses.filter((b) => !b.tally_company || (!b.has_data && !v.open.some((o) => o.business_id === b.id)));
+  const free = v.businesses.filter((b) => !b.other_pc && (!b.tally_company || (!b.has_data && !v.open.some((o) => o.business_id === b.id))));
   const freeHereFirst = [...free].sort((a, b) => (a.id === here ? -1 : b.id === here ? 1 : a.name.localeCompare(b.name)));
   const waiting = v.open.filter((o) => !o.business_id);
-  const joining = v.businesses.filter((b) => b.joining);
+  const notReached = v.businesses.filter((b) => b.not_reached);
 
   function defaultTarget(o: OpenRow): string {
     const same = free.find((b) => b.name.trim().toLowerCase() === o.name.trim().toLowerCase());
@@ -791,7 +803,7 @@ function SyncCompanies({ onChanged }: { onChanged: () => void }) {
     setError(null);
     setDone(null);
     try {
-      const r = await bridge.api<{ results: { company: string; business_name: string; created: boolean; joining: boolean }[] }>("POST", s.ws("/tally/companies"), {
+      const r = await bridge.api<{ results: { company: string; business_name: string; created: boolean }[] }>("POST", s.ws("/tally/companies"), {
         picks: ticked.map((o) => {
           const p = pick(o);
           return p.target === NEW ? { name: o.name, guid: o.guid, new_name: p.newName.trim() || o.name } : { name: o.name, guid: o.guid, business_id: p.target };
@@ -815,10 +827,10 @@ function SyncCompanies({ onChanged }: { onChanged: () => void }) {
 
   return (
     <Card title="Tally companies on this PC">
-      <p className="muted">Tick each company you want in Vahikosha. Each one syncs into its own business, all from {v.pc?.name ?? "this Tally PC"}.</p>
+      <p className="muted">Tick each company you want in Vahikosha. Each one syncs into its own business, all through one link to {v.pc?.name ?? "this Tally PC"}, one company after another.</p>
       {error ? <Banner tone="danger">{error}</Banner> : null}
       {done ? <Banner tone="success">{done}</Banner> : null}
-      {joining.length ? <Banner tone="info" title="Linking the Tally PC">{joining.map((b) => b.name).join(", ")}: the Tally PC links itself on its next check-in. Keep the Vahikosha Sync program running.</Banner> : null}
+      {notReached.length ? <Banner tone="warning" title="Tally not reached for">{notReached.map((b) => `${b.name} (${b.tally_company})`).join(", ")}. Open {notReached.length === 1 ? "that company" : "those companies"} in Tally on {v.pc?.name ?? "the Tally PC"}; the other companies keep syncing.</Banner> : null}
       <ul className="tally-cos">
         {v.open.map((o) => {
           const p = pick(o);

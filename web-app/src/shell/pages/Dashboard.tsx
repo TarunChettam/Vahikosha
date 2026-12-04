@@ -6,6 +6,7 @@ import { IconName } from "../../ui/icons";
 import { SectionId } from "../nav";
 import { useSession } from "../session";
 import { useLoad } from "../useLoad";
+import { OverviewTab } from "./AllCompanies";
 import type { Freshness, Status as TallyStatus } from "./Tally";
 import { FreshnessBadge } from "./Tally";
 import { Ageing, AgeingBars, inr, PartyLink, PartyRef, TrendColumns } from "./money/shared";
@@ -59,7 +60,12 @@ export function Dashboard({ health, online, onGo }: { health: Health | null; onl
         subtitle={`${s.workspace.name} · ${s.workspace.role_name}`}
         actions={s.can("receivables", "create") ? <Button variant="primary" icon="receipt" onClick={() => setReceiving(true)}>New receipt</Button> : undefined}
       />
-      {dash.data?.receivable || dash.data?.follow_ups ? <MoneyTiles d={dash.data} onGo={onGo} /> : null}
+      {s.together ? (
+        <section className="form" aria-label="All companies">
+          <h2 className="card-title">All companies: {s.groupCompanies.map((c) => c.name).join(", ")}</h2>
+          <OverviewTab onTab={(t) => (t === "receivable" || t === "payable" ? s.go("receivables", t) : t === "links" || t === "stock" ? s.go("companies", t) : s.go("companies"))} />
+        </section>
+      ) : dash.data?.receivable || dash.data?.follow_ups ? <MoneyTiles d={dash.data} onGo={onGo} /> : null}
       {cash.data || queue.data ? (
         <div className="grid-cards">
           {cash.data ? (

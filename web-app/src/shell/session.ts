@@ -35,6 +35,13 @@ export type Session = {
   openCompany: (workspaceId: string, section: import("./nav").SectionId, open?: { party?: string; product?: string }) => void;
   /** Businesses of the same organisation as the current one (two or more show "All companies"). */
   sameOrg: Me["workspaces"];
+  /** The Owner's setting (Business profile): show all chosen companies together in one window
+   *  (parties, outstanding, Dashboard, new entries ask for the company), or each separately. */
+  together: boolean;
+  /** The companies chosen for "together" (the ones that count in All companies). */
+  groupCompanies: { id: string; name: string }[];
+  /** Read the setting again after it changed. */
+  reloadGroup: () => void;
   signOut: () => void;
 };
 

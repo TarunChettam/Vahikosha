@@ -39,6 +39,8 @@ export type SetupRequest = {
   workspace: WorkspaceInput;
   /** More companies the Owner runs, each with its own GSTIN and PAN. */
   more_workspaces?: WorkspaceInput[];
+  /** With more than one company: show them together in one window, or each separately. */
+  companies_view?: "together" | "separate";
   owner_login_id: string;
   owner_display_name: string;
   owner_password: string;

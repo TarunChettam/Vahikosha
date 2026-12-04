@@ -44,8 +44,9 @@ export function EntryState({ e }: { e: Entry }) {
 
 // ---------- a party picker that searches ----------
 
-export function PartyPicker({ value, onChange, autoFocus }: { value: PartyRef | null; onChange: (p: PartyRef | null) => void; autoFocus?: boolean }) {
+export function PartyPicker({ value, onChange, autoFocus, ws }: { value: PartyRef | null; onChange: (p: PartyRef | null) => void; autoFocus?: boolean; ws?: string }) {
   const s = useSession();
+  const path = (p: string) => (ws ? `/w/${ws}${p}` : s.ws(p));
   const id = useId();
   const [q, setQ] = useState("");
   const [hits, setHits] = useState<PartyRef[]>([]);
@@ -54,11 +55,11 @@ export function PartyPicker({ value, onChange, autoFocus }: { value: PartyRef | 
   useEffect(() => {
     if (dq.length < 1) return setHits([]);
     let live = true;
-    bridge.api<{ parties: PartyRef[] }>("GET", s.ws(`/search?q=${encodeURIComponent(dq)}`)).then((r) => live && (setHits(r.parties), setActive(0)), () => undefined);
+    bridge.api<{ parties: PartyRef[] }>("GET", path(`/search?q=${encodeURIComponent(dq)}`)).then((r) => live && (setHits(r.parties), setActive(0)), () => undefined);
     return () => {
       live = false;
     };
-  }, [dq, s]);
+  }, [dq, s, ws]); // eslint-disable-line react-hooks/exhaustive-deps
   if (value) {
     return (
       <div className="picked">
@@ -164,6 +165,10 @@ export function EntryDialog({ open, kind: kind0, party: party0, entry, onClose, 
 }) {
   const s = useSession();
   const formId = useId();
+  // All companies together: a new entry asks which company it is for (this business first).
+  const [co, setCo] = useState(s.workspaceId);
+  const pick = s.together && !entry && !party0;
+  const w = (path: string) => `/w/${co}${path}`;
   const office = s.can("receivables", "edit");
   const kinds: Kind[] = office ? ["receipt", "payment", "expense"] : ["receipt", "expense"];
   const [kind, setKind] = useState<Kind>(entry?.kind ?? kind0 ?? "receipt");
@@ -174,8 +179,8 @@ export function EntryDialog({ open, kind: kind0, party: party0, entry, onClose, 
   const [file, setFile] = useState<File | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const cfg = useLoad<MoneySettings>(open ? s.ws("/money/settings") : null);
-  const bills = useLoad<{ bills: (BillRow & { received_not_in_tally_paise?: number })[] }>(open && party && kind !== "expense" ? s.ws(`/parties/${party.id}/bills`) : null);
+  const cfg = useLoad<MoneySettings>(open ? w("/money/settings") : null);
+  const bills = useLoad<{ bills: (BillRow & { received_not_in_tally_paise?: number })[] }>(open && party && kind !== "expense" ? w(`/parties/${party.id}/bills`) : null);
   useEffect(() => {
     if (!open) return;
     setKind(entry?.kind ?? kind0 ?? "receipt");
@@ -185,7 +190,8 @@ export function EntryDialog({ open, kind: kind0, party: party0, entry, onClose, 
     setTouched(!!entry);
     setFile(null);
     setError(null);
-  }, [open, entry, kind0, party0]);
+    setCo(s.workspaceId);
+  }, [open, entry, kind0, party0]); // eslint-disable-line react-hooks/exhaustive-deps
   const side = kind === "payment" ? "payable" : "receivable";
   const own = new Set((entry?.allocations ?? []).map((a) => a.bill));
   const open_ = (bills.data?.bills ?? [])
@@ -217,11 +223,13 @@ export function EntryDialog({ open, kind: kind0, party: party0, entry, onClose, 
     setBusy(true);
     try {
       let out = entry
-        ? await bridge.api<Entry>("PATCH", s.ws(`/money/entries/${entry.id}`), { ...body, version: entry.version })
-        : await bridge.api<Entry>("POST", s.ws("/money/entries"), { ...body, kind, id: crypto.randomUUID() });
-      if (file) out = await attach(s.ws(`/money/entries/${out.id}/attachments`), file);
-      onSaved(out);
+        ? await bridge.api<Entry>("PATCH", w(`/money/entries/${entry.id}`), { ...body, version: entry.version })
+        : await bridge.api<Entry>("POST", w("/money/entries"), { ...body, kind, id: crypto.randomUUID() });
+      if (file) out = await attach(w(`/money/entries/${out.id}/attachments`), file);
       onClose();
+      // Written for another company: open its Receipts & payments, where the entry now is.
+      if (co !== s.workspaceId) s.openCompany(co, "receivables");
+      else onSaved(out);
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -241,9 +249,18 @@ export function EntryDialog({ open, kind: kind0, party: party0, entry, onClose, 
       }>
       <form id={formId} className="form" onSubmit={(e: FormEvent) => (e.preventDefault(), void save(true))}>
         {error ? <Banner tone="danger">{error}</Banner> : null}
+        {pick ? (
+          <Field label="Company" required hint="Which company's Tally this entry goes to.">
+            {(p) => (
+              <Select {...p} value={co} onChange={(e) => (setCo(e.target.value), setParty(null), setAllocs([]), setTouched(false), setF((x) => ({ ...x, cash_bank_ledger: "", expense_ledger: "" })))}>
+                {(s.groupCompanies.some((c) => c.id === s.workspaceId) ? s.groupCompanies : [{ id: s.workspaceId, name: s.workspace.name }, ...s.groupCompanies]).map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+              </Select>
+            )}
+          </Field>
+        ) : null}
         {!entry ? <Segmented label="Kind of entry" value={kind} onChange={(k) => (setKind(k), setAllocs([]), setTouched(false))} options={kinds.map((k) => ({ id: k, label: KIND_NAME[k] }))} /> : null}
         {kind !== "expense" ? (
-          <Field label={kind === "receipt" ? "Received from" : "Paid to"} required>{() => <PartyPicker value={party} onChange={(p) => (setParty(p), setAllocs([]), setTouched(false))} autoFocus={!party} />}</Field>
+          <Field label={kind === "receipt" ? "Received from" : "Paid to"} required>{() => <PartyPicker ws={co} value={party} onChange={(p) => (setParty(p), setAllocs([]), setTouched(false))} autoFocus={!party} />}</Field>
         ) : (
           <Field label="Expense for (Tally ledger)" required>
             {(p) => (
@@ -346,9 +363,11 @@ export function EntryView({ id, onClose, onChanged }: { id: string | null; onClo
   const [reason, setReason] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const [confirming, setConfirming] = useState(false);
   const cfg = useLoad<MoneySettings>(id ? s.ws("/money/settings") : null);
+  const tally = useLoad<{ link: { company_name: string | null } | null }>(confirming ? s.ws("/tally") : null);
   const fileRef = useRef<HTMLInputElement>(null);
-  useEffect(() => (setError(null), setCancelling(false), setReason("")), [id]);
+  useEffect(() => (setError(null), setCancelling(false), setReason(""), setConfirming(false)), [id]);
   const d = e.data && e.data.id === id ? e.data : null;
 
   async function act(name: string, path: string, body: unknown = {}) {
@@ -387,7 +406,7 @@ export function EntryView({ id, onClose, onChanged }: { id: string | null; onClo
             {d.status === "draft" && (mine || office) ? <Button busy={busy === "submit"} onClick={() => act("submit", `/money/entries/${d.id}/submit`)}>Send</Button> : null}
             {canCheck ? <Button icon="approve" busy={busy === "check"} onClick={() => act("check", `/money/entries/${d.id}/check`)}>Mark checked</Button> : null}
             {live && d.push?.status === "queued" && s.can("tally", "approve") ? <Button busy={busy === "back"} onClick={() => act("back", `/tally/pushes/${d.push!.id}/cancel`)}>Take back</Button> : null}
-            {canPush ? <Button variant="primary" icon="tally" busy={busy === "push"} onClick={() => act("push", `/money/entries/${d.id}/push`)}>{d.push?.status === "refused" ? "Push again" : "Push to Tally"}</Button> : null}
+            {canPush ? <Button variant="primary" icon="tally" busy={busy === "push"} onClick={() => setConfirming(true)}>{d.push?.status === "refused" ? "Push again" : "Push to Tally"}</Button> : null}
           </>
         ) : undefined}>
         {e.error ? <Banner tone="danger">{e.error}</Banner> : !d ? <Loading /> : (
@@ -452,6 +471,26 @@ export function EntryView({ id, onClose, onChanged }: { id: string | null; onClo
           </div>
         )}
       </Dialog>
+      {d && canPush ? (
+        <Dialog open={confirming} title="Send this entry to Tally?" onClose={() => setConfirming(false)}
+          footer={<><Button variant="ghost" onClick={() => setConfirming(false)}>Cancel</Button><Button variant="primary" icon="tally" busy={busy === "push"} onClick={async () => { if (await act("push", `/money/entries/${d.id}/push`)) setConfirming(false); }}>Send to Tally</Button></>}>
+          <div className="form">
+            {error ? <Banner tone="danger">{error}</Banner> : null}
+            <p>This is written in Tally exactly as below. Nothing is sent until you press Send to Tally.</p>
+            <dl className="kv">
+              <dt>Tally company</dt><dd>{tally.data ? (tally.data.link?.company_name ?? s.workspace.name) : <Loading />}</dd>
+              <dt>Voucher type</dt><dd>{KIND_NAME[d.kind]}</dd>
+              <dt>Date</dt><dd className="num">{dmy(d.entry_date)}</dd>
+              {d.party ? <><dt>Party</dt><dd>{d.party.name}</dd></> : null}
+              {d.expense_ledger ? <><dt>Expense ledger</dt><dd>{d.expense_ledger}</dd></> : null}
+              <dt>Amount</dt><dd className="num">{inr(d.amount_paise)}</dd>
+              <dt>{d.kind === "receipt" ? "Into" : "From"}</dt><dd>{d.cash_bank_ledger ?? <span className="muted">Not chosen yet</span>}</dd>
+              <dt>Bills</dt><dd>{d.allocations?.length ? d.allocations.map((a) => `${a.bill} ${inr(a.amount_paise)}`).join(", ") : <span className="muted">On account (no bill)</span>}</dd>
+              {d.narration ? <><dt>Narration</dt><dd>{d.narration}</dd></> : null}
+            </dl>
+          </div>
+        </Dialog>
+      ) : null}
       <EntryDialog open={editing} entry={d} onClose={() => setEditing(false)} onSaved={(x) => { e.setData(x); onChanged(); }} />
     </>
   );

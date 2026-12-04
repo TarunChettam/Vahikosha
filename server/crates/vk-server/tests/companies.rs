@@ -267,7 +267,15 @@ async fn share_balance_one_message_or_one_per_company() {
     let text = msgs[0]["text"].as_str().unwrap();
     assert!(text.contains("Demo Group"), "{text}");
     assert!(text.contains("You owe us ₹11,800.00") && text.contains("We owe you ₹3,000.00"), "{text}");
-    assert!(text.contains("Total you owe us: ₹12,800.00") && text.contains("Total we owe you: ₹3,000.00"), "kept apart: {text}");
+    assert!(text.contains("*Summary*"), "{text}");
+    assert!(text.contains("*Total, all companies:* you owe us ₹12,800.00; we owe you ₹3,000.00"), "kept apart: {text}");
+    assert!(text.find("*Summary*") < text.find("Total, all companies"), "{text}");
+    assert_eq!(b.get(&format!("/companies/parties/{lid}/share"), &b.owner).await.1["view"], "together");
+
+    // All companies in one PDF: the summary table first, then each company's details.
+    let r = b.h.get_bytes(&format!("/w/{}/companies/parties/{lid}/statement.pdf?content=statement", b.ws), &b.owner).await;
+    assert_eq!(r.0, StatusCode::OK);
+    assert!(r.1.starts_with(b"%PDF"));
 
     let (_, v) = b.post(&format!("/companies/parties/{lid}/share"), &b.owner, json!({ "mode": "each", "content": "statement", "format": "pdf" })).await;
     let msgs = v["messages"].as_array().unwrap();
@@ -415,6 +423,7 @@ async fn first_setup_can_make_several_companies() {
             "organisation_name": "Chittam Group",
             "workspace": { "name": "Chittam Enterprises" },
             "more_workspaces": [{ "name": "Vamana Enterprises", "gstin": "27AAPFU0939F1ZV" }, { "name": "Cash" }],
+            "companies_view": "separate",
             "owner": { "login_id": "Owner", "display_name": "Tarun", "password": "owner password 1" },
             "device": dev.info("Office PC", "windows"),
             "signature": dev.sign(&format!("vahikosha-pair-v1:SETUP:{}", dev.public_key())),
@@ -436,6 +445,8 @@ async fn first_setup_can_make_several_companies() {
     let (_, w) = h.get(&format!("/w/{}", vam["id"].as_str().unwrap()), &token).await;
     assert_eq!(w["gstin"], "27AAPFU0939F1ZV");
     assert_eq!(w["pan"], "AAPFU0939F");
+    let (_, v) = h.get(&format!("/w/{}/companies", vam["id"].as_str().unwrap()), &token).await;
+    assert_eq!(v["view"], "separate", "the choice made at setup: {v}");
 
     // Two companies with one name are refused.
     let h2 = common::Harness::new();
@@ -496,12 +507,109 @@ async fn demo_three_companies_for_screenshots() {
     let (st, v) = b.post("/companies/links", &b.owner, json!({ "kind": "party", "a": lakshmi, "b": party_in(b, &t.cash, "Lakshmi Stores").await, "decision": "same" })).await;
     assert_eq!(st, StatusCode::OK, "{v}");
 
+    for ws in [&b.ws, &t.vamana, &t.cash] {
+        let (st, v) = b.h.call(axum::http::Method::PUT, &format!("/w/{ws}/tally/push"), Some(&b.owner), Some(json!({ "enabled": true }))).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+    }
+    let (st, v) = b.post("/parties", &b.owner, json!({ "name": "Hosa Angadi", "code": "R9-MANDYA-001", "gstin": "27AAPFU0939F1ZV", "phone": "98765 43210", "city": "Mandya" })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let hosa = v["id"].as_str().unwrap().to_string();
+
     let app = vk_server::api::router(b.h.state.clone());
     let l = tokio::net::TcpListener::bind("127.0.0.1:8480").await.expect("port 8480 is free");
     let out = std::env::var("VK_SCREENS_OUT").unwrap_or_else(|_| "screens-env.json".into());
     let (_, me) = b.h.get("/me", &b.owner).await;
-    std::fs::write(&out, json!({ "ws": b.ws, "owner": b.owner, "device_id": me["device_id"], "lakshmi": lakshmi }).to_string()).unwrap();
+    std::fs::write(&out, json!({ "ws": b.ws, "owner": b.owner, "device_id": me["device_id"], "lakshmi": lakshmi, "hosa": hosa }).to_string()).unwrap();
     println!("serving on 127.0.0.1:8480, tokens in {out}");
     let serve = axum::serve(l, app.into_make_service_with_connect_info::<std::net::SocketAddr>());
     let _ = tokio::time::timeout(std::time::Duration::from_secs(1200), serve).await;
+}
+
+#[tokio::test]
+async fn one_push_sends_a_ledger_to_several_companies_after_the_confirm_window() {
+    let t = three().await;
+    let b = &t.b;
+    for ws in [&b.ws, &t.vamana, &t.cash] {
+        let (st, v) = b.h.call(axum::http::Method::PUT, &format!("/w/{ws}/tally/push"), Some(&b.owner), Some(json!({ "enabled": true }))).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+    }
+    let (st, v) = b.post("/parties", &b.owner, json!({ "name": "Hosa Angadi", "code": "R9-MANDYA-001", "gstin": "27AAPFU0939F1ZV", "phone": "9876543210" })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let pid = v["id"].as_str().unwrap().to_string();
+
+    // The confirm window: what is written, and what happens in each company. Nothing is queued yet.
+    let (st, p) = b.get(&format!("/parties/{pid}/push-ledger"), &b.owner).await;
+    assert_eq!(st, StatusCode::OK, "{p}");
+    assert_eq!(p["what"]["name"], "Hosa Angadi");
+    assert_eq!(p["what"]["alias"], "R9-MANDYA-001");
+    assert_eq!(p["what"]["gstin"], "27AAPFU0939F1ZV");
+    assert_eq!(p["what"]["mobile"], "9876543210");
+    let cos = p["companies"].as_array().unwrap();
+    assert_eq!(cos.len(), 3, "{p}");
+    let state_of = |id: &str| cos.iter().find(|c| c["id"] == id).unwrap()["state"].clone();
+    assert_eq!(state_of(&b.ws), "create");
+    assert_eq!(state_of(&t.vamana), "copy");
+    assert_eq!(cos.iter().find(|c| c["id"] == b.ws.as_str()).unwrap()["here"], true);
+    let (_, q) = b.get("/tally/pushes", &b.owner).await;
+    assert_eq!(q["pushes"].as_array().unwrap().len(), 0, "the window sends nothing: {q}");
+
+    // Send to Tally with two companies ticked: the party is made in Vamana too, and each company's
+    // PC creates its own ledger.
+    let (st, v) = b.post(&format!("/parties/{pid}/push-ledger"), &b.owner, json!({ "companies": [b.ws, t.vamana] })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["results"].as_array().unwrap().len(), 2, "{v}");
+    assert_eq!(vk_connector::push::run(&b.pc.client, &b.pc.server).await.unwrap(), 1);
+    assert_eq!(vk_connector::push::run(&t._pc2.client, &t._pc2.server).await.unwrap(), 1);
+    for tally in [&b.tally, &t._t2] {
+        assert!(tally.with(|m| m.masters.iter().any(|x| x.name == "Hosa Angadi" && x.alias.as_deref() == Some("R9-MANDYA-001"))));
+    }
+    assert!(!t._t3.with(|m| m.masters.iter().any(|x| x.name == "Hosa Angadi")), "Cash was not ticked");
+    party_in(b, &t.vamana, "Hosa Angadi").await;
+    let (_, p) = b.get(&format!("/parties/{pid}/push-ledger"), &b.owner).await;
+    let cos = p["companies"].as_array().unwrap();
+    assert_eq!(cos.iter().find(|c| c["id"] == t.vamana.as_str()).unwrap()["state"], "create", "linked copy now, its ledger on its way: {p}");
+
+    // A company the person cannot push to is refused.
+    let (st, _) = b.post(&format!("/parties/{pid}/push-ledger"), &b.owner, json!({ "companies": ["nope"] })).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn together_or_separately_and_every_party_in_one_list() {
+    let t = three().await;
+    let b = &t.b;
+    let (_, v) = b.get("/companies", &b.owner).await;
+    assert_eq!(v["view"], "together", "together by default: {v}");
+
+    // Every party of the chosen companies in one list; the same party in two companies is one row.
+    let ganesh = b.party("Ganesh Agencies").await;
+    let (_, v) = b.get("/companies/parties?q=ganesh", &b.owner).await;
+    let rows = v["parties"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "linked by GSTIN: {v}");
+    assert_eq!(rows[0]["companies"].as_array().unwrap().len(), 2);
+    assert_eq!(rows[0]["receivable_paise"], 7_900_000, "{v}");
+    assert!(rows[0]["oldest_days"].as_i64().unwrap() >= 20);
+    assert_eq!(ganesh["name"], "Ganesh Agencies");
+    // Owed to us and owed by us stay apart.
+    let (_, v) = b.get("/companies/parties?q=lakshmi", &b.owner).await;
+    let total_rec: i64 = v["parties"].as_array().unwrap().iter().map(|r| r["receivable_paise"].as_i64().unwrap()).sum();
+    let total_pay: i64 = v["parties"].as_array().unwrap().iter().map(|r| r["payable_paise"].as_i64().unwrap()).sum();
+    assert_eq!((total_rec, total_pay), (1_280_000, 300_000), "{v}");
+    // The company filter.
+    let (_, v) = b.get(&format!("/companies/parties?company={}", t.cash), &b.owner).await;
+    assert!(v["parties"].as_array().unwrap().iter().all(|r| r["companies"].as_array().unwrap().iter().all(|c| c["company"]["id"] == t.cash.as_str())), "{v}");
+    assert_eq!(v["companies"].as_array().unwrap().len(), 1);
+    let (_, v) = b.get("/companies/parties?due=payable", &b.owner).await;
+    assert!(v["parties"].as_array().unwrap().iter().all(|r| r["payable_paise"].as_i64().unwrap() > 0), "{v}");
+
+    // Only the Owner switches; the setting is kept for the whole client.
+    let (_, token) = b.member("ravi", "Ravi", "accountant").await;
+    let (st, _) = b.put("/companies/view", &token, json!({ "view": "separate" })).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, v) = b.put("/companies/view", &b.owner, json!({ "view": "separate" })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (_, v) = b.h.get(&format!("/w/{}/companies", t.vamana), &b.owner).await;
+    assert_eq!(v["view"], "separate");
+    let (st, _) = b.put("/companies/view", &b.owner, json!({ "view": "mixed" })).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
 }

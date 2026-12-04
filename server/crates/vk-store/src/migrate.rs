@@ -83,6 +83,21 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "tally join and ledger aliases",
         sql: include_str!("../migrations/0013_tally_join.sql"),
     },
+    Migration {
+        version: 14,
+        name: "one pc link",
+        sql: include_str!("../migrations/0014_one_pc_link.sql"),
+    },
+    Migration {
+        version: 15,
+        name: "merge pc links",
+        sql: include_str!("../migrations/0015_merge_pc_links.sql"),
+    },
+    Migration {
+        version: 16,
+        name: "companies view",
+        sql: include_str!("../migrations/0016_companies_view.sql"),
+    },
 ];
 
 pub fn latest_version() -> i64 {
@@ -147,3 +162,6 @@ pub fn run(conn: &mut Connection) -> Result<Vec<i64>> {
     }
     Ok(applied)
 }
+
+/// The upgrade step that merges links of the same PC into one (also run by tests on fixtures).
+pub const MERGE_PC_LINKS_SQL: &str = include_str!("../migrations/0015_merge_pc_links.sql");

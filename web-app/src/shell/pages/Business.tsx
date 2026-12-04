@@ -161,7 +161,81 @@ function Companies() {
         ))}
       </ul>
       <AddCompany open={open} onClose={() => setOpen(false)} onMade={(c) => (setMade(c), setOpen(false))} />
+      {s.sameOrg.length > 1 ? <CompaniesView /> : null}
     </Card>
+  );
+}
+
+const VIEW_TEXT = {
+  together: { label: "All companies together", hint: "Parties, ledgers, to receive and to pay, and the Dashboard open with the chosen companies in one window. Each party appears once with each company's amount and the total. A new entry asks for its company." },
+  separate: { label: "Each company separately", hint: "Each company is shown on its own, as now. The combined screens are hidden." },
+} as const;
+
+type View = keyof typeof VIEW_TEXT;
+
+function ViewChoice({ value, onChange, name }: { value: View; onChange: (v: View) => void; name: string }) {
+  return (
+    <div className="stack-sm" role="radiogroup" aria-label="How to show your companies">
+      {(Object.keys(VIEW_TEXT) as View[]).map((v) => (
+        <label key={v} className="check" style={{ alignItems: "flex-start" }}>
+          <input type="radio" name={name} checked={value === v} onChange={() => onChange(v)} />
+          <span><span className="cell-main">{VIEW_TEXT[v].label}</span><span className="cell-sub" style={{ display: "block" }}>{VIEW_TEXT[v].hint}</span></span>
+        </label>
+      ))}
+    </div>
+  );
+}
+
+/** The Owner's setting for this client: all companies together in one window, or each separately,
+ *  and which companies are included. Permissions do not change either way. */
+function CompaniesView() {
+  const s = useSession();
+  const list = useLoad<{ view: View; companies: { id: string; name: string; included: boolean; owner: boolean }[] }>(s.ws("/companies"));
+  const [view, setView] = useState<View>("together");
+  const [on, setOn] = useState<Record<string, boolean>>({});
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<{ tone: "success" | "danger"; text: string } | null>(null);
+  useEffect(() => {
+    if (list.data) (setView(list.data.view), setOn(Object.fromEntries(list.data.companies.map((c) => [c.id, c.included]))));
+  }, [list.data]);
+  async function save() {
+    if (!list.data) return;
+    setBusy(true);
+    setMsg(null);
+    try {
+      await bridge.api("PUT", s.ws("/companies"), { included: list.data.companies.filter((c) => on[c.id]).map((c) => c.id) });
+      await bridge.api("PUT", s.ws("/companies/view"), { view });
+      setMsg({ tone: "success", text: "Saved. Everyone in your companies sees it this way from now on." });
+      s.reloadGroup();
+      await list.reload();
+    } catch (e) {
+      setMsg({ tone: "danger", text: (e as Error).message });
+    } finally {
+      setBusy(false);
+    }
+  }
+  if (list.error) return <Banner tone="danger">{list.error}</Banner>;
+  if (!list.data) return <Loading />;
+  return (
+    <div className="form" style={{ marginTop: 16 }}>
+      <h3 className="card-title">How to show your companies</h3>
+      {msg ? <Banner tone={msg.tone}>{msg.text}</Banner> : null}
+      <ViewChoice value={view} onChange={setView} name="companies-view" />
+      {view === "together" ? (
+        <fieldset className="field">
+          <legend className="field-label">Companies included</legend>
+          <div className="stack-sm">
+            {list.data.companies.map((c) => (
+              <label key={c.id} className="check">
+                <input type="checkbox" checked={!!on[c.id]} disabled={!c.owner} onChange={(e) => setOn((x) => ({ ...x, [c.id]: e.target.checked }))} /> {c.name}
+              </label>
+            ))}
+          </div>
+        </fieldset>
+      ) : null}
+      <p className="cell-sub">Who can see what does not change: each person still sees only what their role allows in each company.</p>
+      <div><Button variant="primary" busy={busy} onClick={() => void save()}>Save</Button></div>
+    </div>
   );
 }
 
@@ -169,6 +243,9 @@ function AddCompany({ open, onClose, onMade }: { open: boolean; onClose: () => v
   const s = useSession();
   const blank = { name: "", gstin: "", pan: "", state: "", type: "trader", fy: 4 };
   const [f, setF] = useState(blank);
+  // The second company: ask how to show them (together by default).
+  const second = s.sameOrg.length === 1;
+  const [view, setView] = useState<View>("together");
   const [errors, setErrors] = useState<Record<string, string | null>>({});
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -197,7 +274,9 @@ function AddCompany({ open, onClose, onMade }: { open: boolean; onClose: () => v
         state_code: f.state || (g ? g.slice(0, 2) : null),
         financial_year_start_month: f.fy,
       });
+      if (second) await bridge.api("PUT", s.ws("/companies/view"), { view });
       await s.refreshMe();
+      s.reloadGroup();
       onMade(out);
     } catch (e) {
       setErr((e as Error).message);
@@ -256,6 +335,13 @@ function AddCompany({ open, onClose, onMade }: { open: boolean; onClose: () => v
             </Select>
           )}
         </Field>
+        {second ? (
+          <fieldset className="field">
+            <legend className="field-label">How to show your companies</legend>
+            <ViewChoice value={view} onChange={setView} name="add-company-view" />
+            <p className="field-hint">You can change this later in Profile &amp; Business.</p>
+          </fieldset>
+        ) : null}
       </div>
     </Dialog>
   );

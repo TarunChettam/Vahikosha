@@ -40,6 +40,8 @@ pub struct Server {
     base: String,
     http: reqwest::Client,
     auth: Option<String>,
+    /// The business the calls are for, when one PC link feeds several.
+    business: Option<String>,
 }
 
 /// Check and tidy a server address the Owner typed.
@@ -73,12 +75,20 @@ impl Server {
             // The wait call can hang for 25 seconds; uploads of big months take longer.
             http: client(Duration::from_secs(180)),
             auth: None,
+            business: None,
         })
     }
 
     pub fn with_credentials(mut self, connector_id: &str, secret: &str) -> Self {
         self.auth = Some(format!("Connector {connector_id}.{secret}"));
         self
+    }
+
+    /// The same link, with every call naming this business.
+    pub fn for_business(&self, workspace_id: &str) -> Self {
+        let mut s = self.clone();
+        s.business = Some(workspace_id.to_string());
+        s
     }
 
     pub fn base(&self) -> &str {
@@ -96,6 +106,9 @@ impl Server {
             .json(body);
         if let Some(a) = &self.auth {
             req = req.header(reqwest::header::AUTHORIZATION, a);
+        }
+        if let Some(b) = &self.business {
+            req = req.header(vk_tally::wire::BUSINESS_HEADER, b);
         }
         let resp = req
             .send()

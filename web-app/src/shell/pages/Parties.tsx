@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useId, useState } from "react";
+import { FormEvent, useEffect, useId, useState, type ReactNode } from "react";
 import { bridge } from "../../bridge";
 import { Badge, Banner, Button, Card, Dialog, EmptyState, Field, Icon, Loading, PageHeader, Select, Tabs, TextInput } from "../../ui/kit";
 import { Pager, SearchBox, useDebounced } from "../../ui/list";
@@ -9,6 +9,7 @@ import { PartyPricingCard, PartyProductsTab } from "./products/prices";
 import { FreshnessBadge, type Freshness } from "./Tally";
 import { EntryDialog, EntryView } from "./money/Entries";
 import { ShareBalanceDialog } from "./money/ShareBalance";
+import { CombinedParty, TogetherParties, TogetherSwitch } from "./AllCompanies";
 import {
   Ageing, AgeingBars, BillRow, CloseFollowUpDialog, FollowUp, FollowUpDialog, FollowUpRow, inr, Lists, toPaise,
 } from "./money/shared";
@@ -33,13 +34,26 @@ type PartyDetail = Party & { contacts: Contact[]; receivable?: Ageing; payable?:
 
 export function Parties() {
   const s = useSession();
+  const [view, setView] = useState<"all" | "one">("all");
+  const [combined, setCombined] = useState<string | null>(null);
   if (s.partyId) return <PartyPage id={s.partyId} onBack={() => s.openParty(null)} />;
-  return <PartyList />;
+  // All companies together (the Owner's setting): every chosen company's parties in one window.
+  if (s.together && view === "all") {
+    if (combined) return <div className="page"><CombinedParty id={combined} backLabel="Parties" onBack={() => setCombined(null)} /></div>;
+    return (
+      <div className="page">
+        <PageHeader title="Parties" subtitle={`All companies together: ${s.groupCompanies.map((c) => c.name).join(", ")}. Each party once, with each company's amount.`}
+          actions={<TogetherSwitch value={view} onChange={setView} />} />
+        <TogetherParties onOpen={setCombined} />
+      </div>
+    );
+  }
+  return <PartyList switcher={s.together ? <TogetherSwitch value={view} onChange={setView} /> : null} />;
 }
 
 const LIMIT = 50;
 
-function PartyList() {
+function PartyList({ switcher }: { switcher?: ReactNode }) {
   const s = useSession();
   const [q, setQ] = useState("");
   const [role, setRole] = useState("");
@@ -68,6 +82,7 @@ function PartyList() {
         subtitle="Customers, dealers, suppliers, transporters and service partners. Parties in Tally appear here on their own after each sync."
         actions={
           <>
+            {switcher}
             {canEditLists ? <Button icon="party-group" onClick={() => setManaging(true)}>Groups and territories</Button> : null}
             {s.can("parties", "create") ? <Button variant="primary" icon="add" onClick={() => setCreating(true)}>New party</Button> : null}
           </>
@@ -458,33 +473,104 @@ function Activity({ id }: { id: string }) {
   );
 }
 
-/** Push to Tally on one party, for the Owner or an Accountant: create its ledger (code as alias),
- *  or write its code to the ledger it already has. */
+type PushPreview = {
+  what: { name: string; alias: string | null; parent: string; gstin: string | null; mobile: string | null; state: string | null };
+  companies: { id: string; name: string; here: boolean; state: "create" | "code" | "copy" | "nothing" | "unavailable"; note: string | null; tally_company: string | null }[];
+};
+
+const PUSH_STATE: Record<PushPreview["companies"][number]["state"], string> = {
+  create: "New ledger", code: "Code written as alias", copy: "Party made here, then new ledger", nothing: "Nothing to send", unavailable: "Cannot send",
+};
+
+/** Push to Tally on one party, for the Owner or an Accountant. It always opens a confirm window
+ *  first: which Tally company (or companies) it goes to and exactly what is written. Nothing is
+ *  sent until "Send to Tally" is pressed. */
 function LedgerPushButton({ d, onDone }: { d: PartyDetail; onDone: () => void }) {
   const s = useSession();
-  const [busy, setBusy] = useState(false);
+  const [open, setOpen] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   if (!s.can("tally", "approve") || d.archived) return null;
   const create = !d.tally.linked;
-  if (!create && (!d.code || d.code === d.code_in_tally)) return null;
-  async function go() {
+  const here = create || (!!d.code && d.code !== d.code_in_tally);
+  if (!here && s.sameOrg.length < 2) return null;
+  return (
+    <>
+      <Button icon="tally" onClick={() => (setMsg(null), setOpen(true))}>{create ? "Push ledger to Tally" : here ? "Write code to Tally" : "Push to Tally"}</Button>
+      {msg ? <span className="cell-sub" role="status">{msg}</span> : null}
+      <LedgerPushDialog open={open} party={d} onClose={() => setOpen(false)} onSent={(m) => (setOpen(false), setMsg(m), onDone())} />
+    </>
+  );
+}
+
+export function LedgerPushDialog({ open, party, onClose, onSent }: { open: boolean; party: { id: string; name: string }; onClose: () => void; onSent: (msg: string) => void }) {
+  const s = useSession();
+  const pv = useLoad<PushPreview>(open ? s.ws(`/parties/${party.id}/push-ledger`) : null);
+  const [picked, setPicked] = useState<string[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const can = (st: string) => st === "create" || st === "code" || st === "copy";
+  useEffect(() => {
+    if (!open) return;
+    setError(null);
+    // The business you are in is ticked first, when there is something to send there.
+    const me = pv.data?.companies.find((c) => c.here);
+    setPicked(me && can(me.state) ? [me.id] : []);
+  }, [open, pv.data]);
+  const p = pv.data;
+  const exists = p?.companies.filter((c) => picked.includes(c.id) && c.state === "code") ?? [];
+  async function send() {
     setBusy(true);
-    setMsg(null);
+    setError(null);
     try {
-      await bridge.api("POST", s.ws(`/parties/${d.id}/push-ledger`), {});
-      setMsg(create ? "Ledger queued for Tally." : "Code queued for Tally.");
-      onDone();
+      await bridge.api("POST", s.ws(`/parties/${party.id}/push-ledger`), { companies: picked });
+      const names = p!.companies.filter((c) => picked.includes(c.id)).map((c) => c.tally_company ?? c.name);
+      onSent(`Queued for Tally: ${names.join(", ")}.`);
     } catch (err) {
-      setMsg((err as Error).message);
+      setError((err as Error).message);
     } finally {
       setBusy(false);
     }
   }
   return (
-    <>
-      <Button icon="tally" busy={busy} onClick={() => void go()}>{create ? "Push ledger to Tally" : "Write code to Tally"}</Button>
-      {msg ? <span className="cell-sub" role="status">{msg}</span> : null}
-    </>
+    <Dialog open={open} title={`Push ${party.name} to Tally?`} onClose={onClose}
+      footer={<><Button variant="ghost" onClick={onClose}>Cancel</Button><Button variant="primary" icon="tally" busy={busy} disabled={!picked.length} onClick={() => void send()}>Send to Tally</Button></>}>
+      {pv.error ? <Banner tone="danger">{pv.error}</Banner> : !p ? <Loading /> : (
+        <div className="form">
+          {error ? <Banner tone="danger">{error}</Banner> : null}
+          <div>
+            <h3 className="card-title">What is written in Tally</h3>
+            <dl className="kv">
+              <dt>Ledger name</dt><dd>{p.what.name}</dd>
+              <dt>Alias (party code)</dt><dd className="mono">{p.what.alias ?? <span className="muted">None</span>}</dd>
+              <dt>Group</dt><dd>{p.what.parent}</dd>
+              <dt>GSTIN</dt><dd className="mono">{p.what.gstin ?? <span className="muted">None</span>}</dd>
+              <dt>Mobile</dt><dd className="num">{p.what.mobile ?? <span className="muted">None</span>}</dd>
+            </dl>
+          </div>
+          <fieldset className="field">
+            <legend className="field-label">Send to which Tally company</legend>
+            <div className="stack-sm">
+              {p.companies.map((c) => (
+                <label key={c.id} className="check" style={{ alignItems: "flex-start" }}>
+                  <input type="checkbox" disabled={!can(c.state)} checked={picked.includes(c.id)}
+                    onChange={(e) => setPicked((x) => (e.target.checked ? [...x, c.id] : x.filter((y) => y !== c.id)))} />
+                  <span>
+                    {c.tally_company ?? c.name}{c.here ? " (this business)" : ""} <Badge tone={can(c.state) ? "info" : "neutral"}>{PUSH_STATE[c.state]}</Badge>
+                    {c.note ? <span className="cell-sub" style={{ display: "block" }}>{c.note}</span> : null}
+                  </span>
+                </label>
+              ))}
+            </div>
+          </fieldset>
+          {exists.length ? (
+            <Banner tone="warning" title="Ledger already in Tally">
+              {exists.map((c) => c.tally_company ?? c.name).join(", ")} already {exists.length > 1 ? "have" : "has"} this ledger. Only the party code is written as its alias; aliases typed in Tally stay.
+            </Banner>
+          ) : null}
+          <p className="field-hint">Nothing goes to Tally until you press Send to Tally. Each company's Tally PC sends it when it is online.</p>
+        </div>
+      )}
+    </Dialog>
   );
 }
 

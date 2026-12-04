@@ -1,5 +1,7 @@
-//! The connector's main loop: for each linked business, report in, sync when the server says a
-//! sync is due, and wait for the next order. Survives the Tally PC losing the internet, Tally
+//! The connector's main loop. One PC link feeds every business the Owner ticked: report in once,
+//! then go through the businesses one after another (Tally answers one request at a time; each
+//! request names its company), sync or push where the server says so, skip a company that is not
+//! open in Tally, and wait for the next order. Survives the Tally PC losing the internet, Tally
 //! being closed, and the server restarting; it just tries again.
 
 use std::sync::{Arc, Mutex};
@@ -8,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use tokio::sync::watch;
 use vk_tally::TallyClient;
-use vk_tally::wire::{Hello, LinkRequest, OpenCompany, TallyState};
+use vk_tally::wire::{BusinessOrders, Hello, LinkRequest, OpenCompany, TallyState};
 
 use crate::config::{self, Config, TallyAddress};
 use crate::server::{Server, ServerError};
@@ -89,6 +91,22 @@ impl Shared {
         let mut st = self.status.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(l) = st.links.iter_mut().find(|l| l.workspace_id == ws) {
             f(l);
+        }
+    }
+
+    /// Show every business the link feeds on the status page (added as the server names them).
+    fn show_businesses(&self, server: &str, list: &[BusinessOrders]) {
+        let mut st = self.status.lock().unwrap_or_else(|p| p.into_inner());
+        for b in list {
+            if !st.links.iter().any(|l| l.workspace_id == b.workspace_id) {
+                st.links.push(LinkStatus {
+                    workspace_id: b.workspace_id.clone(),
+                    workspace_name: b.workspace_name.clone(),
+                    server: server.to_string(),
+                    state: "idle".into(),
+                    ..Default::default()
+                });
+            }
         }
     }
 
@@ -279,11 +297,11 @@ async fn link_loop(
     link: config::Link,
     tally_lock: Arc<tokio::sync::Mutex<()>>,
 ) {
-    let ws = link.workspace_id.clone();
+    let home = link.workspace_id.clone();
     let secret = match shared.store.secret(&link) {
         Ok(s) => s,
         Err(e) => {
-            shared.set_link(&ws, |l| {
+            shared.set_link(&home, |l| {
                 l.state = "error".into();
                 l.last_error = Some(format!("{e}; link this PC again with a new code"));
             });
@@ -293,7 +311,7 @@ async fn link_loop(
     let server = match Server::new(&link.server) {
         Ok(s) => s.with_credentials(&link.connector_id, &secret),
         Err(e) => {
-            shared.set_link(&ws, |l| {
+            shared.set_link(&home, |l| {
                 l.state = "error".into();
                 l.last_error = Some(e.to_string());
             });
@@ -302,7 +320,8 @@ async fn link_loop(
     };
     let tally = TallyClient::new(&addr.host, addr.port, sync::REQUEST_TIMEOUT).ok();
     let mut backoff = Duration::from_secs(5);
-    let mut not_before = Instant::now();
+    // A business whose sync just failed waits a little before the next try.
+    let mut not_before: std::collections::HashMap<String, Instant> = Default::default();
     loop {
         let ts = {
             let _g = tally_lock.lock().await;
@@ -326,7 +345,7 @@ async fn link_loop(
             }
             Err(e) if e.is_unlinked() => {
                 tracing::warn!(business = %link.workspace_name, "unlinked in Vahikosha; forgetting this link");
-                shared.set_link(&ws, |l| {
+                shared.set_link(&home, |l| {
                     l.state = "unlinked".into();
                     l.last_error = Some(e.to_string());
                 });
@@ -336,7 +355,7 @@ async fn link_loop(
                 return;
             }
             Err(e) => {
-                shared.set_link(&ws, |l| {
+                shared.set_link(&home, |l| {
                     l.state = "offline".into();
                     l.last_error = Some(e.to_string());
                 });
@@ -345,99 +364,148 @@ async fn link_loop(
                 continue;
             }
         };
-        shared.set_link(&ws, |l| {
-            l.last_contact_at = Some(now_ms());
-            l.company = orders.company.as_ref().map(|c| c.name.clone());
-            if l.state == "offline" || l.state == "starting" {
-                l.state = "idle".into();
-                l.last_error = None;
-            }
-        });
         if let Some(offer) = orders.update.clone() {
             crate::update::consider(&shared, &server, offer).await;
         }
-        // The Owner ticked more Tally companies: link this PC to their businesses too, then
-        // restart every link once so the new ones start syncing.
-        if !orders.join.is_empty() {
-            let mut joined = 0;
-            for j in &orders.join {
-                match shared.link_quietly(&link.server, &j.code).await {
-                    Ok(name) => {
-                        tracing::info!(business = %name, "joined a business ticked in Vahikosha");
-                        joined += 1;
-                    }
-                    Err(e) => {
-                        tracing::warn!(business = %j.workspace_name, error = %e, "could not join a business")
-                    }
-                }
-            }
-            if joined > 0 {
-                shared.reload.send_modify(|v| *v += 1);
-                return;
-            }
+        // Every business this link feeds; an older server sends only its own business.
+        let businesses = if orders.businesses.is_empty() {
+            vec![BusinessOrders {
+                workspace_id: home.clone(),
+                workspace_name: link.workspace_name.clone(),
+                orders: orders.clone(),
+            }]
+        } else {
+            orders.businesses.clone()
+        };
+        // Links of this PC that the server merged into this one are no longer needed.
+        if forget_merged(&shared, &link, &businesses) {
+            return;
         }
+        shared.show_businesses(&link.server, &businesses);
 
-        let mut idle = true;
-        if orders.sync_due && orders.company.is_some() && Instant::now() >= not_before {
-            if let (true, Some(t)) = (ts.reachable, tally.as_ref()) {
-                idle = false;
-                shared.set_link(&ws, |l| l.state = "syncing".into());
-                let res = {
-                    let _g = tally_lock.lock().await;
-                    sync::run(t, &server, &orders).await
-                };
-                match res {
-                    Ok(out) => shared.set_link(&ws, |l| {
-                        l.state = "idle".into();
-                        l.last_sync_at = Some(now_ms());
-                        l.last_outcome = Some(out);
-                        l.last_error = None;
-                    }),
-                    Err(e) => {
-                        tracing::warn!(error = %e, "sync failed");
-                        shared.set_link(&ws, |l| {
-                            l.state = "error".into();
-                            l.last_error = Some(e.to_string());
-                        });
-                        not_before = Instant::now() + Duration::from_secs(30);
-                    }
-                }
-            } else {
-                shared.set_link(&ws, |l| {
-                    l.state = "error".into();
-                    l.last_error = ts.error.clone();
-                });
-                not_before = Instant::now() + Duration::from_secs(30);
-            }
-        }
-        if orders.pushes_waiting
-            && let (true, Some(t)) = (ts.reachable, tally.as_ref())
-        {
-            idle = false;
-            shared.set_link(&ws, |l| l.state = "pushing".into());
-            let _g = tally_lock.lock().await;
-            if let Err(e) = crate::push::run(t, &server).await {
-                shared.set_link(&ws, |l| l.last_error = Some(e.to_string()));
-            }
-            shared.set_link(&ws, |l| {
-                if l.state == "pushing" {
-                    l.state = "idle".into()
+        let mut worked = false;
+        let mut still_due = false;
+        for b in &businesses {
+            let ws = &b.workspace_id;
+            let o = &b.orders;
+            let srv = server.for_business(ws);
+            shared.set_link(ws, |l| {
+                l.last_contact_at = Some(now_ms());
+                l.company = o.company.as_ref().map(|c| c.name.clone());
+                if l.state == "offline" || l.state == "starting" {
+                    l.state = "idle".into();
+                    l.last_error = None;
                 }
             });
+            // A company that is not open in Tally is skipped; the others go on.
+            let open = o.company.as_ref().is_some_and(|c| {
+                ts.companies.iter().any(|x| match c.guid.as_deref() {
+                    Some(g) if !g.is_empty() => x.guid == g,
+                    _ => x.name == c.name,
+                })
+            });
+            let waiting = not_before.get(ws).is_some_and(|t| Instant::now() < *t);
+            if o.sync_due && o.company.is_some() && !waiting {
+                match (ts.reachable && open, tally.as_ref()) {
+                    (true, Some(t)) => {
+                        worked = true;
+                        shared.set_link(ws, |l| l.state = "syncing".into());
+                        let res = {
+                            let _g = tally_lock.lock().await;
+                            sync::run(t, &srv, o).await
+                        };
+                        match res {
+                            Ok(out) => {
+                                not_before.remove(ws);
+                                shared.set_link(ws, |l| {
+                                    l.state = "idle".into();
+                                    l.last_sync_at = Some(now_ms());
+                                    l.last_outcome = Some(out);
+                                    l.last_error = None;
+                                })
+                            }
+                            Err(e) => {
+                                tracing::warn!(business = %b.workspace_name, error = %e, "sync failed; going on with the next company");
+                                shared.set_link(ws, |l| {
+                                    l.state = "error".into();
+                                    l.last_error = Some(e.to_string());
+                                });
+                                not_before.insert(ws.clone(), Instant::now() + Duration::from_secs(30));
+                                still_due = true;
+                            }
+                        }
+                    }
+                    _ => {
+                        let why = if ts.reachable {
+                            format!("{} is not open in Tally; skipped", o.company.as_ref().map(|c| c.name.as_str()).unwrap_or(""))
+                        } else {
+                            ts.error.clone().unwrap_or_else(|| "Tally is not open".into())
+                        };
+                        shared.set_link(ws, |l| {
+                            l.state = "skipped".into();
+                            l.last_error = Some(why);
+                        });
+                        still_due = true;
+                    }
+                }
+            }
+            if o.pushes_waiting {
+                if let (true, true, Some(t)) = (ts.reachable, open, tally.as_ref()) {
+                    worked = true;
+                    shared.set_link(ws, |l| l.state = "pushing".into());
+                    let _g = tally_lock.lock().await;
+                    if let Err(e) = crate::push::run(t, &srv).await {
+                        shared.set_link(ws, |l| l.last_error = Some(e.to_string()));
+                    }
+                    shared.set_link(ws, |l| {
+                        if l.state == "pushing" {
+                            l.state = "idle".into()
+                        }
+                    });
+                } else {
+                    still_due = true;
+                }
+            }
         }
-        if !idle {
+        if worked {
             continue;
         }
-        if orders.sync_due || orders.pushes_waiting {
-            // Due but not possible now (Tally closed, or just failed): look again shortly.
+        if still_due {
+            // Due but not possible now (a company closed, or just failed): look again shortly.
             tokio::time::sleep(Duration::from_secs(15)).await;
             continue;
         }
-        // Nothing to do: wait for an order (returns at once when someone presses Sync now).
+        // Nothing to do: wait for an order in any business (returns at once on Sync now).
         match server.wait().await {
             Ok(_) => {}
             Err(ServerError::Refused { .. }) => {}
             Err(_) => tokio::time::sleep(Duration::from_secs(5)).await,
         }
     }
+}
+
+/// Drop other links of this PC whose business this link now feeds (the server merged them).
+/// Returns true when the settings changed, so the loops restart with one link.
+fn forget_merged(shared: &Shared, link: &config::Link, businesses: &[BusinessOrders]) -> bool {
+    let Ok(mut cfg) = shared.store.load() else { return false };
+    // Only one of the overlapping links tidies up (the same one on every loop), so two loops
+    // never remove each other.
+    let overlapping = cfg.links.iter().filter(|l| {
+        l.server == link.server && businesses.iter().any(|b| b.workspace_id == l.workspace_id)
+    });
+    if overlapping.map(|l| l.connector_id.as_str()).min() != Some(link.connector_id.as_str()) {
+        return false;
+    }
+    let before = cfg.links.len();
+    cfg.links.retain(|l| {
+        l.connector_id == link.connector_id
+            || l.server != link.server
+            || !businesses.iter().any(|b| b.workspace_id == l.workspace_id)
+    });
+    if cfg.links.len() == before || shared.store.save(&cfg).is_err() {
+        return false;
+    }
+    tracing::info!(removed = before - cfg.links.len(), "one link now feeds every business; extra links removed");
+    shared.reload.send_modify(|v| *v += 1);
+    true
 }

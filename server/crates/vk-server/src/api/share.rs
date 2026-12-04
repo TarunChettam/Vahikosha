@@ -132,26 +132,26 @@ fn statement_lines(p: &Part, out: &mut Vec<String>) {
 
 fn text_one(s: &Shared, statement: bool) -> String {
     let mut l = vec![format!("Dear {},", s.party), format!("Your balance with {} as on {}:", s.group, indian_date(&s.today)), String::new()];
-    for p in &s.parts {
-        if statement {
-            l.push(format!("*{}*", p.name));
-            l.extend(amounts(p));
-            statement_lines(p, &mut l);
-            l.push(String::new());
-        } else {
-            l.push(format!("• {}: {}", p.name, amounts(p).join("; ")));
-        }
+    // The summary first: each company on its own line, then the totals of all companies.
+    if s.parts.len() > 1 {
+        l.push("*Summary*".into());
     }
-    if !statement {
-        l.push(String::new());
+    for p in &s.parts {
+        l.push(format!("• {}: {}", p.name, amounts(p).join("; ")));
     }
     let (r, py): (i64, i64) = (s.parts.iter().map(|p| p.receivable).sum(), s.parts.iter().map(|p| p.payable).sum());
     if s.parts.len() > 1 {
-        if r > 0 {
-            l.push(format!("Total you owe us: {}", inr(r)));
-        }
-        if py > 0 {
-            l.push(format!("Total we owe you: {}", inr(py)));
+        l.push(format!("*Total, all companies:* you owe us {}; we owe you {}", inr(r), inr(py)));
+    }
+    l.push(String::new());
+    if statement {
+        for p in &s.parts {
+            if p.bills.is_empty() {
+                continue;
+            }
+            l.push(format!("*{}*", p.name));
+            statement_lines(p, &mut l);
+            l.push(String::new());
         }
     }
     l.push("Thank you.".into());
@@ -191,6 +191,37 @@ fn render_pdf(s: &Shared, parts: &[&Part], title_co: &str, statement: bool) -> V
     y -= 22.0;
     let cols = [m, m + 90.0, m + 190.0, m + 280.0];
     let (rx, px) = (m + w - 90.0, m + w);
+    // Several companies: a summary table first, one row per company and the total of all.
+    if parts.len() > 1 {
+        p.text(m, y, 12.0, true, navy, "Summary");
+        y -= 16.0;
+        p.text(m, y, 8.5, true, muted, "Company");
+        p.text_right(rx, y, 8.5, true, muted, "You owe us");
+        p.text_right(px, y, 8.5, true, muted, "We owe you");
+        y -= 4.0;
+        p.rect(m, y, w, 0.6, Some(line), None);
+        y -= 13.0;
+        for part in parts {
+            if y < bottom + 40.0 {
+                p.new_page();
+                y = A4.1 - m - 10.0;
+            }
+            let n = p.fit(&part.name, 10.0, false, w - 200.0);
+            p.text(m, y, 10.0, false, ink, &n);
+            p.text_right(rx, y, 10.0, false, ink, &inr(part.receivable));
+            p.text_right(px, y, 10.0, false, ink, &inr(part.payable));
+            y -= 14.0;
+        }
+        p.rect(m, y + 4.0, w, 0.8, Some(navy), None);
+        y -= 10.0;
+        let (r, py): (i64, i64) = (parts.iter().map(|p| p.receivable).sum(), parts.iter().map(|p| p.payable).sum());
+        p.text(m, y, 10.5, true, navy, "Total, all companies");
+        p.text_right(rx, y, 10.5, true, navy, &inr(r));
+        p.text_right(px, y, 10.5, true, navy, &inr(py));
+        y -= 26.0;
+        p.text(m, y, 11.0, true, blue, "Details by company");
+        y -= 20.0;
+    }
     for part in parts {
         let need = if statement { 70.0 + 14.0 * part.bills.len().min(3) as f32 } else { 60.0 };
         if y - need < bottom {
@@ -240,16 +271,6 @@ fn render_pdf(s: &Shared, parts: &[&Part], title_co: &str, statement: bool) -> V
         p.rect(m, y, w, 0.6, Some(line), None);
         y -= 20.0;
     }
-    if parts.len() > 1 {
-        let (r, py): (i64, i64) = (parts.iter().map(|p| p.receivable).sum(), parts.iter().map(|p| p.payable).sum());
-        if y - 40.0 < bottom {
-            p.new_page();
-            y = A4.1 - m - 10.0;
-        }
-        p.text(m, y, 11.0, true, navy, &format!("Total you owe us: {}", inr(r)));
-        y -= 15.0;
-        p.text(m, y, 11.0, true, navy, &format!("Total we owe you: {}", inr(py)));
-    }
     let n = p.page_count();
     let foot = format!("{} pages  ·  as on {}  ·  Made with Vahikosha", n, indian_date(&s.today));
     p.text_right(A4.0 - m, m - 10.0, 7.5, false, muted, if n == 1 { "Made with Vahikosha" } else { &foot });
@@ -262,6 +283,11 @@ pub async fn get_share(State(state): State<AppState>, ctx: WsCtx, Path((_, id)):
         .db(move |s| {
             s.store.read(|c| {
                 let (_, sh) = gather(c, &ctx, &id)?;
+                let view: String = c.query_row(
+                    "SELECT o.companies_view FROM organisation o JOIN workspace w ON w.organisation_id = o.id WHERE w.id = ?1",
+                    [&ctx.workspace_id],
+                    |r| r.get(0),
+                )?;
                 let last: Option<(String, String, String)> = c
                     .query_row("SELECT mode, content, format FROM share_choice WHERE workspace_id = ?1 AND party_id = ?2", params![ctx.workspace_id, id], |r| {
                         Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -272,6 +298,7 @@ pub async fn get_share(State(state): State<AppState>, ctx: WsCtx, Path((_, id)):
                     "phone": sh.phone,
                     "whatsapp": sh.phone.as_deref().and_then(wa_number),
                     "companies": sh.parts.iter().map(|p| json!({ "id": p.id, "name": p.name, "receivable_paise": p.receivable, "payable_paise": p.payable })).collect::<Vec<_>>(),
+                    "view": view,
                     "last": last.map(|(m, c, f)| json!({ "mode": m, "content": c, "format": f })),
                 })))
             })
