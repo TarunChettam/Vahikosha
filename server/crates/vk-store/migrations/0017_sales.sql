@@ -14,7 +14,9 @@
 --
 -- A document lives at organisation level because one order can reach several businesses. Each
 -- business it reaches has one "part" holding the party as that business knows it. Permissions
--- are checked per part, in that part's business. Nothing is physically deleted.
+-- are checked per part, in that part's business. Documents, parts of sent documents and invoice
+-- links are never deleted. While a document is still a draft (or an open enquiry), saving it
+-- replaces its lines wholesale; the old lines are kept as a snapshot in the audit log first.
 
 -- Per organisation: the overdue limit for the credit check.
 CREATE TABLE sales_settings (
@@ -49,7 +51,8 @@ CREATE TABLE sales_doc (
     salesperson_id   TEXT REFERENCES app_user(id),
     notes            TEXT,
     return_reason    TEXT,
-    -- Why the order waits for approval (JSON list), and who approved it.
+    -- Why the order waits for approval (JSON list of {part_id, workspace_id, kind, figures}), and
+    -- who approved it.
     approval_reasons TEXT,
     approved_by      TEXT REFERENCES app_user(id),
     approved_at      INTEGER,
@@ -80,40 +83,11 @@ CREATE TABLE sales_doc_part (
     party_id      TEXT NOT NULL REFERENCES party(id),
     -- A return names the Tally sales invoice the goods came back from.
     invoice_guid  TEXT,
-    UNIQUE (doc_id, workspace_id)
+    UNIQUE (doc_id, workspace_id),
+    -- Lets a line's (part_id, doc_id) point here, so a line can never sit under another doc's part.
+    UNIQUE (id, doc_id)
 );
 CREATE INDEX ix_sales_part_ws ON sales_doc_part(workspace_id, party_id);
-
-CREATE TABLE sales_line (
-    id               TEXT PRIMARY KEY,
-    doc_id           TEXT NOT NULL REFERENCES sales_doc(id),
-    part_id          TEXT NOT NULL REFERENCES sales_doc_part(id),
-    line_no          INTEGER NOT NULL,
-    product_id       TEXT NOT NULL REFERENCES product(id),
-    -- Thousandths of the unit, as everywhere in Vahikosha.
-    qty              INTEGER NOT NULL CHECK (qty > 0),
-    free_qty         INTEGER NOT NULL DEFAULT 0 CHECK (free_qty >= 0),
-    unit             TEXT,
-    -- Rates in paise per unit. gst_mode says whether a rate includes GST.
-    gst_mode         TEXT NOT NULL CHECK (gst_mode IN ('before', 'with')),
-    gst_rate_bp      INTEGER,
-    -- The price the price list (or a party price) gave when the line was made.
-    list_rate_paise  INTEGER,
-    -- The rate on this order. Differs from list_rate only when someone changed it.
-    rate_paise       INTEGER NOT NULL CHECK (rate_paise >= 0),
-    discount_bp      INTEGER NOT NULL DEFAULT 0 CHECK (discount_bp BETWEEN 0 AND 10000),
-    scheme_id        TEXT,
-    scheme_text      TEXT,
-    price_changed_by TEXT REFERENCES app_user(id),
-    price_changed_at INTEGER,
-    price_reason     TEXT,
-    -- Before GST, after discount, paise: kept so totals never drift with later price changes.
-    amount_paise     INTEGER NOT NULL,
-    note             TEXT,
-    UNIQUE (doc_id, line_no)
-);
-CREATE INDEX ix_sales_line_part ON sales_line(part_id);
-CREATE INDEX ix_sales_line_product ON sales_line(product_id);
 
 -- Schemes given to a party (or to a party group), in one business. Tarun: "depends on party".
 -- kind: slab (from min_qty the rate is rate_paise), free (every buy_qty, free_qty more),
@@ -141,10 +115,45 @@ CREATE TABLE party_scheme (
     CHECK ((party_id IS NULL) <> (group_id IS NULL)),
     CHECK (kind <> 'slab' OR (rate_paise IS NOT NULL AND gst_mode IS NOT NULL)),
     CHECK (kind <> 'discount' OR discount_bp IS NOT NULL),
-    CHECK (kind <> 'free' OR (buy_qty IS NOT NULL AND free_qty IS NOT NULL))
+    CHECK (kind <> 'free' OR (buy_qty IS NOT NULL AND free_qty IS NOT NULL)),
+    CHECK (valid_from IS NULL OR valid_to IS NULL OR valid_to >= valid_from)
 );
 CREATE INDEX ix_party_scheme_party ON party_scheme(workspace_id, party_id);
 CREATE INDEX ix_party_scheme_group ON party_scheme(workspace_id, group_id);
+
+CREATE TABLE sales_line (
+    id               TEXT PRIMARY KEY,
+    doc_id           TEXT NOT NULL REFERENCES sales_doc(id),
+    part_id          TEXT NOT NULL,
+    line_no          INTEGER NOT NULL,
+    product_id       TEXT NOT NULL REFERENCES product(id),
+    -- Thousandths of the unit, as everywhere in Vahikosha.
+    qty              INTEGER NOT NULL CHECK (qty > 0),
+    free_qty         INTEGER NOT NULL DEFAULT 0 CHECK (free_qty >= 0),
+    unit             TEXT,
+    -- Rates in paise per unit. gst_mode says whether a rate includes GST.
+    gst_mode         TEXT NOT NULL CHECK (gst_mode IN ('before', 'with')),
+    gst_rate_bp      INTEGER,
+    -- The price the price list (or a party price) gave when the line was made.
+    list_rate_paise  INTEGER,
+    -- The rate on this order. Differs from list_rate only when someone changed it.
+    rate_paise       INTEGER NOT NULL CHECK (rate_paise >= 0),
+    discount_bp      INTEGER NOT NULL DEFAULT 0 CHECK (discount_bp BETWEEN 0 AND 10000),
+    scheme_id        TEXT REFERENCES party_scheme(id),
+    scheme_text      TEXT,
+    price_changed_by TEXT REFERENCES app_user(id),
+    price_changed_at INTEGER,
+    price_reason     TEXT,
+    -- 1 when an offline line kept the phone's rate although the server would give another one.
+    phone_price      INTEGER NOT NULL DEFAULT 0 CHECK (phone_price IN (0, 1)),
+    -- Before GST, after discount, paise: kept so totals never drift with later price changes.
+    amount_paise     INTEGER NOT NULL CHECK (amount_paise >= 0),
+    note             TEXT,
+    UNIQUE (doc_id, line_no),
+    FOREIGN KEY (part_id, doc_id) REFERENCES sales_doc_part(id, doc_id)
+);
+CREATE INDEX ix_sales_line_part ON sales_line(part_id);
+CREATE INDEX ix_sales_line_product ON sales_line(product_id);
 
 -- Tally invoices (and, for returns, credit notes) linked to a part of an order or return.
 -- Vahikosha suggests; an Owner or Accountant confirms or rejects. A voucher is linked to at most

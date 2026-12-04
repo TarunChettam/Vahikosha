@@ -11,9 +11,14 @@
 //!   party prices are never touched). The list rate, the chosen rate, who, when and why are kept.
 //! - Schemes are set per party or per party group, never company-wide. The best one applies.
 //! - Short stock never blocks an order; pending lines show the free stock instead.
-//! - An order waits for approval when a party is over its credit limit or has a bill overdue by
-//!   more than the organisation's limit (30 days at first), or when an offline order's prices
-//!   differ from the server's.
+//! - An order waits for approval when a party is over its credit limit (bills outstanding plus
+//!   confirmed orders not yet invoiced) or has a bill overdue by more than the organisation's
+//!   limit (30 days at first), when an offline order's prices differ from the server's or are
+//!   above the MRP, or when it came from an expired quotation.
+//!
+//! What a viewer sees is cut to their rights: parts of businesses they cannot see are hidden, and
+//! money (prices, credit figures) only with prices.view (and receivables.view for credit) in that
+//! part's business.
 //!
 //! Quantities are thousandths of the unit; money is paise; GST rates are basis points.
 
@@ -21,7 +26,7 @@ use std::collections::{HashMap, HashSet};
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vk_store::clock::now_ms;
@@ -46,6 +51,11 @@ pub const PHONE_APPROVAL: &str = "Prices changed since the phone's copy";
 const MAX_LINES: usize = 500;
 const MAX_QTY: i64 = 1_000_000_000_000;
 const MAX_RATE: i64 = 100_000_000_000;
+/// Dating a document further back than this needs sales.approve; further ahead is refused.
+const BACKDATE_DAYS: i64 = 7;
+const AHEAD_DAYS: i64 = 30;
+/// Audit detail keys that are safe to show anyone who can see the document.
+const SAFE_KEYS: &[&str] = &["kind", "label", "status", "reason", "note", "to", "from", "revises", "offline", "lines_replaced"];
 
 fn prefix(kind: &str) -> &'static str {
     match kind {
@@ -129,6 +139,11 @@ impl Access {
         self.co(ws).is_some_and(|c| c.ctx.perms.allows(module, action))
     }
 
+    /// Prices and credit figures of a part: prices.view and receivables.view in its business.
+    fn sees_money(&self, ws: &str) -> bool {
+        self.has(ws, "prices", "view") && self.has(ws, "receivables", "view")
+    }
+
     fn party_scope(&self, ws: &str, module: &str, action: &str) -> Option<PartyScope> {
         let co = self.co(ws)?;
         co.ctx.perms.scope(module, action).map(|s| PartyScope::new(&co.ctx, s))
@@ -164,27 +179,44 @@ impl Access {
         Ok((d.created_by == self.me && self.every(c, d, "sales", "create")?) || self.every(c, d, "sales", "edit")?)
     }
 
-    /// SQL condition on a sales_doc `d`: made by this person, or with a part they can see.
+    /// SQL condition on a part `pt` joined to its party `p`: a part this person can see.
+    fn part_vis(&self) -> String {
+        let ors: Vec<String> = self
+            .cos
+            .iter()
+            .filter(|co| safe_id(&co.ctx.workspace_id))
+            .filter_map(|co| {
+                co.ctx
+                    .perms
+                    .scope("sales", "view")
+                    .map(|s| format!("(pt.workspace_id = '{}' AND {})", co.ctx.workspace_id, PartyScope::new(&co.ctx, s).sql()))
+            })
+            .collect();
+        if ors.is_empty() { "0".into() } else { format!("({})", ors.join(" OR ")) }
+    }
+
+    /// SQL condition on a sales_doc `d`: a part this person can see, or made by them while they
+    /// still have sales.view in one of its businesses.
     fn vis_sql(&self) -> String {
-        let mut ors = Vec::new();
-        for co in &self.cos {
-            let ws = &co.ctx.workspace_id;
-            if let Some(s) = co.ctx.perms.scope("sales", "view")
-                && safe_id(ws)
-            {
-                ors.push(format!("(pt.workspace_id = '{ws}' AND {})", PartyScope::new(&co.ctx, s).sql()));
-            }
-        }
         let me = if safe_id(&self.me) { self.me.as_str() } else { "-" };
-        let parts = if ors.is_empty() {
+        let views: Vec<String> = self
+            .cos
+            .iter()
+            .filter(|co| co.ctx.perms.allows("sales", "view") && safe_id(&co.ctx.workspace_id))
+            .map(|co| format!("'{}'", co.ctx.workspace_id))
+            .collect();
+        let mine = if views.is_empty() {
             "0".to_string()
         } else {
             format!(
-                "EXISTS (SELECT 1 FROM sales_doc_part pt JOIN party p ON p.id = pt.party_id WHERE pt.doc_id = d.id AND ({}))",
-                ors.join(" OR ")
+                "(d.created_by = '{me}' AND EXISTS (SELECT 1 FROM sales_doc_part pc WHERE pc.doc_id = d.id AND pc.workspace_id IN ({})))",
+                views.join(",")
             )
         };
-        format!("(d.created_by = '{me}' OR {parts})")
+        format!(
+            "({mine} OR EXISTS (SELECT 1 FROM sales_doc_part pt JOIN party p ON p.id = pt.party_id WHERE pt.doc_id = d.id AND {}))",
+            self.part_vis()
+        )
     }
 }
 
@@ -199,6 +231,8 @@ struct Line {
     /// The product's Tally stock item, and its closing quantity in the copy.
     item: Option<String>,
     closing: Option<i64>,
+    mrp: Option<i64>,
+    hidden: bool,
     qty: i64,
     free_qty: i64,
     unit: Option<String>,
@@ -212,6 +246,7 @@ struct Line {
     price_changed_by: Option<String>,
     price_changed_at: Option<i64>,
     price_reason: Option<String>,
+    phone_price: bool,
     amount: i64,
     note: Option<String>,
 }
@@ -220,11 +255,19 @@ impl Line {
     fn gst(&self) -> i64 {
         self.gst_bp.map(|g| div_round(self.amount as i128 * g as i128, 10_000)).unwrap_or(0)
     }
+    fn snapshot(&self) -> Value {
+        json!({
+            "line_id": self.id, "product_id": self.product_id, "qty": self.qty, "rate_paise": self.rate, "gst_mode": self.gst_mode,
+            "list_rate_paise": self.list_rate, "discount_bp": self.discount_bp, "price_changed_by": self.price_changed_by,
+            "price_changed_at": self.price_changed_at, "price_reason": self.price_reason, "phone_price": self.phone_price,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
 struct Part {
     id: String,
+    doc_id: String,
     ws: String,
     party_id: String,
     party_name: String,
@@ -249,7 +292,8 @@ struct Doc {
     salesperson_id: Option<String>,
     notes: Option<String>,
     return_reason: Option<String>,
-    approval_reasons: Vec<String>,
+    /// Stored reasons: {part_id, workspace_id, kind, figures}.
+    approval_reasons: Vec<Value>,
     approved_by: Option<String>,
     approved_at: Option<i64>,
     approval_note: Option<String>,
@@ -284,6 +328,10 @@ impl Doc {
     fn linkable(&self) -> bool {
         matches!((self.kind.as_str(), self.status.as_str()), ("order", "confirmed" | "closed") | ("return", "submitted" | "received" | "closed"))
     }
+    /// The first line with neither a list price nor a rate (an enquiry line nobody priced).
+    fn unpriced(&self) -> Option<String> {
+        self.parts.iter().flat_map(|p| &p.lines).find(|l| l.list_rate.is_none() && l.rate == 0).map(|l| l.product_name.clone())
+    }
 }
 
 const DOC_COLS: &str = "d.id, d.organisation_id, d.kind, d.fy, d.number, d.revision, d.status, d.doc_date, d.valid_until, d.follow_up_on,
@@ -291,8 +339,17 @@ const DOC_COLS: &str = "d.id, d.organisation_id, d.kind, d.fy, d.number, d.revis
     d.approval_note, d.received_by, d.received_at, d.cancel_reason, d.cancelled_by, d.cancelled_at, d.offline, d.created_at,
     d.created_by, d.submitted_at, d.updated_at, d.version";
 
+fn parse_reasons(s: Option<String>) -> Vec<Value> {
+    let v: Vec<Value> = s.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    v.into_iter()
+        .map(|r| match r {
+            Value::String(t) => json!({ "part_id": null, "workspace_id": null, "kind": "other", "figures": { "text": t } }),
+            o => o,
+        })
+        .collect()
+}
+
 fn doc_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Doc> {
-    let reasons: Option<String> = r.get(15)?;
     Ok(Doc {
         id: r.get(0)?,
         org: r.get(1)?,
@@ -309,7 +366,7 @@ fn doc_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Doc> {
         salesperson_id: r.get(12)?,
         notes: r.get(13)?,
         return_reason: r.get(14)?,
-        approval_reasons: reasons.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
+        approval_reasons: parse_reasons(r.get(15)?),
         approved_by: r.get(16)?,
         approved_at: r.get(17)?,
         approval_note: r.get(18)?,
@@ -330,7 +387,7 @@ fn doc_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Doc> {
 
 const LINE_COLS: &str = "l.id, l.line_no, l.product_id, pr.name, i.name, i.closing_qty, l.qty, l.free_qty, l.unit, l.gst_mode, l.gst_rate_bp,
     l.list_rate_paise, l.rate_paise, l.discount_bp, l.scheme_id, l.scheme_text, l.price_changed_by, l.price_changed_at, l.price_reason,
-    l.amount_paise, l.note";
+    l.amount_paise, l.note, l.phone_price, pr.mrp_paise, pr.hidden_at IS NOT NULL";
 
 const LINE_FROM: &str = "FROM sales_line l JOIN product pr ON pr.id = l.product_id
     LEFT JOIN tally_stock_item i ON i.workspace_id = pr.workspace_id AND i.guid = pr.tally_item_guid AND i.deleted_in_tally = 0";
@@ -358,17 +415,28 @@ fn line_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Line> {
         price_reason: r.get(18)?,
         amount: r.get(19)?,
         note: r.get(20)?,
+        phone_price: r.get(21)?,
+        mrp: r.get(22)?,
+        hidden: r.get(23)?,
     })
 }
 
-fn load_parts(c: &Connection, where_: &str, arg: &str) -> rusqlite::Result<Vec<Part>> {
+fn load_parts(c: &Connection, where_: &str, args: &[&dyn ToSql]) -> rusqlite::Result<Vec<Part>> {
     let mut parts: Vec<Part> = c
         .prepare(&format!(
-            "SELECT pt.id, pt.workspace_id, pt.party_id, p.name, pt.invoice_guid FROM sales_doc_part pt JOIN party p ON p.id = pt.party_id
+            "SELECT pt.id, pt.doc_id, pt.workspace_id, pt.party_id, p.name, pt.invoice_guid FROM sales_doc_part pt JOIN party p ON p.id = pt.party_id
              WHERE {where_} ORDER BY pt.rowid"
         ))?
-        .query_map([arg], |r| {
-            Ok(Part { id: r.get(0)?, ws: r.get(1)?, party_id: r.get(2)?, party_name: r.get(3)?, invoice_guid: r.get(4)?, lines: vec![] })
+        .query_map(args, |r| {
+            Ok(Part {
+                id: r.get(0)?,
+                doc_id: r.get(1)?,
+                ws: r.get(2)?,
+                party_id: r.get(3)?,
+                party_name: r.get(4)?,
+                invoice_guid: r.get(5)?,
+                lines: vec![],
+            })
         })?
         .collect::<rusqlite::Result<_>>()?;
     let mut st = c.prepare(&format!("SELECT {LINE_COLS} {LINE_FROM} WHERE l.part_id = ?1 ORDER BY l.line_no"))?;
@@ -382,14 +450,15 @@ fn load_doc(c: &Connection, id: &str) -> rusqlite::Result<Option<Doc>> {
     let Some(mut d) = c.query_row(&format!("SELECT {DOC_COLS} FROM sales_doc d WHERE d.id = ?1"), [id], doc_row).optional()? else {
         return Ok(None);
     };
-    d.parts = load_parts(c, "pt.doc_id = ?1", id)?;
+    d.parts = load_parts(c, "pt.doc_id = ?1", &[&id])?;
     Ok(Some(d))
 }
 
-/// The document, if this person may see it (made it, or can see at least one part).
+/// The document, if this person may see it: a part they can see, or made by them while they
+/// still have sales.view in one of its businesses.
 fn visible_doc(c: &Connection, acc: &Access, id: &str) -> ApiResult<Doc> {
     let d = load_doc(c, id)?.filter(|d| d.org == acc.org).ok_or(ApiError::NotFound)?;
-    if d.created_by == acc.me {
+    if d.created_by == acc.me && d.parts.iter().any(|p| acc.has(&p.ws, "sales", "view")) {
         return Ok(d);
     }
     for p in &d.parts {
@@ -403,7 +472,8 @@ fn visible_doc(c: &Connection, acc: &Access, id: &str) -> ApiResult<Doc> {
 // ---------- invoiced quantities and free stock ----------
 
 /// Quantity invoiced per line: the confirmed Tally vouchers' items for each line's stock item,
-/// handed to that product's lines in line order (quantity plus free quantity each).
+/// handed to that product's lines in line order (quantity plus free quantity each). Vouchers
+/// cancelled or deleted in Tally do not count.
 fn invoiced(c: &Connection, p: &Part) -> rusqlite::Result<HashMap<String, i64>> {
     let mut got: HashMap<String, i64> = c
         .prepare(
@@ -429,9 +499,15 @@ fn invoiced(c: &Connection, p: &Part) -> rusqlite::Result<HashMap<String, i64>> 
     Ok(out)
 }
 
+/// A confirmed link to a voucher that is still live in Tally (not cancelled, not deleted).
 fn any_confirmed_link(c: &Connection, d: &Doc) -> rusqlite::Result<bool> {
     for p in &d.parts {
-        let n: bool = c.query_row("SELECT EXISTS (SELECT 1 FROM sales_voucher_link WHERE part_id = ?1 AND status = 'confirmed')", [&p.id], |r| r.get(0))?;
+        let n: bool = c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sales_voucher_link k JOIN tally_voucher v ON v.workspace_id = k.workspace_id AND v.guid = k.voucher_guid
+               WHERE k.part_id = ?1 AND k.status = 'confirmed' AND v.deleted_in_tally = 0 AND v.is_cancelled = 0)",
+            [&p.id],
+            |r| r.get(0),
+        )?;
         if n {
             return Ok(true);
         }
@@ -440,21 +516,25 @@ fn any_confirmed_link(c: &Connection, d: &Doc) -> rusqlite::Result<bool> {
 }
 
 /// Free stock per business, worked out once per request.
-#[derive(Default)]
 struct Stock {
+    org: String,
     reserved: HashMap<String, HashMap<String, i64>>,
     fresh: HashMap<String, Value>,
 }
 
 impl Stock {
+    fn new(org: &str) -> Stock {
+        Stock { org: org.to_string(), reserved: HashMap::new(), fresh: HashMap::new() }
+    }
+
     /// What confirmed orders still have to deliver, per product, in this business.
     fn reserved_in(&mut self, c: &Connection, ws: &str) -> rusqlite::Result<&HashMap<String, i64>> {
         if !self.reserved.contains_key(ws) {
             let mut m: HashMap<String, i64> = HashMap::new();
             let parts = load_parts(
                 c,
-                "pt.workspace_id = ?1 AND pt.doc_id IN (SELECT id FROM sales_doc WHERE kind = 'order' AND status = 'confirmed')",
-                ws,
+                "pt.workspace_id = ?1 AND pt.doc_id IN (SELECT id FROM sales_doc WHERE organisation_id = ?2 AND kind = 'order' AND status = 'confirmed')",
+                &[&ws, &self.org],
             )?;
             for p in &parts {
                 let inv = invoiced(c, p)?;
@@ -508,13 +588,13 @@ fn part_totals(p: &Part) -> (i64, i64) {
     p.lines.iter().fold((0, 0), |(b, g), l| (b + l.amount, g + l.gst()))
 }
 
-/// Not invoiced, partly invoiced, or invoiced (orders only).
-fn progress(c: &Connection, d: &Doc, parts: &[&Part]) -> rusqlite::Result<Option<&'static str>> {
+/// Not invoiced, partly invoiced, or invoiced (orders only), over every part of the order.
+fn progress(c: &Connection, d: &Doc) -> rusqlite::Result<Option<&'static str>> {
     if d.kind != "order" {
         return Ok(None);
     }
     let (mut want, mut got) = (0i64, 0i64);
-    for p in parts {
+    for p in &d.parts {
         let inv = invoiced(c, p)?;
         for l in &p.lines {
             want += l.qty + l.free_qty;
@@ -530,22 +610,82 @@ fn progress(c: &Connection, d: &Doc, parts: &[&Part]) -> rusqlite::Result<Option
     }))
 }
 
-fn company_tag(acc: &Access, c: &Connection, ws: &str) -> rusqlite::Result<Value> {
-    let name = match acc.co(ws) {
+fn company_name(acc: &Access, c: &Connection, ws: &str) -> rusqlite::Result<Option<String>> {
+    Ok(match acc.co(ws) {
         Some(co) => Some(co.name.clone()),
         None => c.query_row("SELECT name FROM workspace WHERE id = ?1", [ws], |r| r.get(0)).optional()?,
-    };
-    Ok(json!({ "id": ws, "name": name }))
+    })
 }
 
-fn doc_ref(c: &Connection, id: Option<&str>) -> rusqlite::Result<Value> {
+fn company_tag(acc: &Access, c: &Connection, ws: &str) -> rusqlite::Result<Value> {
+    Ok(json!({ "id": ws, "name": company_name(acc, c, ws)? }))
+}
+
+/// A linked document: its label only when this person may see it.
+fn doc_ref(c: &Connection, acc: &Access, id: Option<&str>) -> ApiResult<Value> {
     let Some(id) = id else { return Ok(Value::Null) };
-    Ok(c.query_row("SELECT kind, fy, number, revision, status FROM sales_doc WHERE id = ?1", [id], |r| {
-        let kind: String = r.get(0)?;
-        Ok(json!({ "id": id, "kind": kind, "label": label(&kind, &r.get::<_, String>(1)?, r.get(2)?, r.get(3)?), "status": r.get::<_, String>(4)? }))
+    Ok(match visible_doc(c, acc, id) {
+        Ok(d) => json!({ "id": id, "kind": d.kind, "label": d.label(), "status": d.status, "visible": true }),
+        Err(_) => json!({ "id": id, "kind": null, "label": null, "status": null, "visible": false }),
     })
-    .optional()?
-    .unwrap_or(Value::Null))
+}
+
+/// Approval reasons this person may see: only for parts they see, and money only with
+/// prices.view and receivables.view in that part's business.
+fn reasons_json(c: &Connection, acc: &Access, d: &Doc) -> ApiResult<Vec<Value>> {
+    let mut out = Vec::new();
+    for r in &d.approval_reasons {
+        let kind = r["kind"].as_str().unwrap_or("other");
+        let f = &r["figures"];
+        let part = match r["part_id"].as_str() {
+            Some(pid) => match d.parts.iter().find(|p| p.id == pid) {
+                Some(p) if acc.sees_part(c, p)? => Some(p),
+                _ => continue,
+            },
+            None => None,
+        };
+        let who = match part {
+            Some(p) => format!("{} ({})", p.party_name, company_name(acc, c, &p.ws)?.unwrap_or_default()),
+            None => String::new(),
+        };
+        let money = part.is_some_and(|p| acc.sees_money(&p.ws));
+        let prices = part.is_some_and(|p| acc.has(&p.ws, "prices", "view"));
+        let money_of = |k: &str| inr(f[k].as_i64().unwrap_or(0));
+        let (text, shown) = match kind {
+            "credit_limit" if money => (
+                format!(
+                    "{who} is over the credit limit of {}: {} outstanding + {} on confirmed orders + {} on this order",
+                    money_of("limit_paise"),
+                    money_of("outstanding_paise"),
+                    money_of("open_orders_paise"),
+                    money_of("order_paise")
+                ),
+                true,
+            ),
+            "credit_limit" => (format!("{who} is over the credit limit"), false),
+            "overdue" if acc.has(part.map(|p| p.ws.as_str()).unwrap_or(""), "receivables", "view") => (
+                format!("{who} has bill {} overdue by {} days (limit {})", f["bill"].as_str().unwrap_or(""), f["overdue_days"], f["limit_days"]),
+                true,
+            ),
+            "overdue" => (format!("{who} has a bill overdue by more than {} days", f["limit_days"]), false),
+            "phone_price" => (format!("{who}: {PHONE_APPROVAL}"), false),
+            "mrp" if prices => (
+                format!("{who}: {} is priced above its MRP of {}", f["product"].as_str().unwrap_or(""), money_of("mrp_paise")),
+                true,
+            ),
+            "mrp" => (format!("{who}: {} is priced above its MRP", f["product"].as_str().unwrap_or("")), false),
+            "quotation_expired" => (format!("Quotation expired on {}", f["date"].as_str().unwrap_or("")), true),
+            _ => (f["text"].as_str().unwrap_or("Needs approval").to_string(), false),
+        };
+        out.push(json!({
+            "kind": kind,
+            "part_id": r["part_id"],
+            "workspace_id": r["workspace_id"],
+            "text": text,
+            "figures": if shown { f.clone() } else { Value::Null },
+        }));
+    }
+    Ok(out)
 }
 
 /// The row a list shows.
@@ -560,7 +700,7 @@ fn summary(c: &Connection, acc: &Access, d: &Doc, today: &str) -> ApiResult<Valu
     let (b, g) = seen.iter().map(|p| part_totals(p)).fold((0, 0), |(a, b), (x, y)| (a + x, b + y));
     let mut companies = Vec::new();
     for p in &seen {
-        companies.push(company_tag(acc, c, &p.ws)?["name"].clone());
+        companies.push(company_name(acc, c, &p.ws)?);
     }
     Ok(json!({
         "id": d.id,
@@ -569,7 +709,7 @@ fn summary(c: &Connection, acc: &Access, d: &Doc, today: &str) -> ApiResult<Valu
         "number": d.number,
         "revision": d.revision,
         "status": d.status,
-        "progress": progress(c, d, &seen)?,
+        "progress": progress(c, d)?,
         "doc_date": d.doc_date,
         "valid_until": d.valid_until,
         "expired": d.expired(today),
@@ -582,23 +722,27 @@ fn summary(c: &Connection, acc: &Access, d: &Doc, today: &str) -> ApiResult<Valu
         "created_by": person(c, Some(&d.created_by))?,
         "created_at": d.created_at,
         "offline": d.offline,
-        "approval_reasons": d.approval_reasons,
+        "approval_reasons": reasons_json(c, acc, d)?,
         "version": d.version,
     }))
 }
 
 fn links_json(c: &Connection, p: &Part) -> rusqlite::Result<Vec<Value>> {
     c.prepare(
-        "SELECT k.voucher_guid, v.number, v.vdate, v.voucher_type, v.amount_paise, IFNULL(v.deleted_in_tally, 1), u.display_name, k.decided_at
+        "SELECT k.voucher_guid, v.number, v.vdate, v.voucher_type, v.amount_paise, IFNULL(v.deleted_in_tally, 1), IFNULL(v.is_cancelled, 0),
+                u.display_name, k.decided_at
          FROM sales_voucher_link k LEFT JOIN tally_voucher v ON v.workspace_id = k.workspace_id AND v.guid = k.voucher_guid
          LEFT JOIN app_user u ON u.id = k.decided_by
          WHERE k.part_id = ?1 AND k.status = 'confirmed' ORDER BY v.vdate, k.decided_at",
     )?
     .query_map([&p.id], |r| {
+        let deleted: bool = r.get(5)?;
+        let cancelled: bool = r.get(6)?;
         Ok(json!({
             "voucher_guid": r.get::<_, String>(0)?, "number": r.get::<_, Option<String>>(1)?, "date": r.get::<_, Option<String>>(2)?,
             "voucher_type": r.get::<_, Option<String>>(3)?, "amount_paise": r.get::<_, Option<i64>>(4)?,
-            "deleted_in_tally": r.get::<_, bool>(5)?, "confirmed_by": r.get::<_, Option<String>>(6)?, "confirmed_at": r.get::<_, i64>(7)?,
+            "deleted_in_tally": deleted, "cancelled_in_tally": cancelled, "removed_in_tally": deleted || cancelled,
+            "confirmed_by": r.get::<_, Option<String>>(7)?, "confirmed_at": r.get::<_, i64>(8)?,
         }))
     })?
     .collect()
@@ -609,10 +753,40 @@ fn full_doc(c: &Connection, acc: &Access, id: &str) -> ApiResult<Value> {
     doc_json(c, acc, &d)
 }
 
+/// History from the audit log, cut to what this viewer may see: events of hidden parts are left
+/// out and only plain keys (no money, no other businesses) are shown.
+fn history_json(c: &Connection, acc: &Access, d: &Doc) -> ApiResult<Vec<Value>> {
+    let rows: Vec<(String, i64, Option<String>, String)> = c
+        .prepare(
+            "SELECT a.action, a.at, u.display_name, a.detail FROM audit_log a LEFT JOIN app_user u ON u.id = a.actor_user_id
+             WHERE a.entity_type = 'sales_doc' AND a.entity_id = ?1 ORDER BY a.seq",
+        )?
+        .query_map([&d.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut out = Vec::new();
+    for (action, at, by, detail) in rows {
+        let detail: Value = serde_json::from_str(&detail).unwrap_or(Value::Null);
+        if let Some(pid) = detail["part_id"].as_str() {
+            match d.parts.iter().find(|p| p.id == pid) {
+                Some(p) if acc.sees_part(c, p)? => {}
+                _ => continue,
+            }
+        }
+        let mut safe = serde_json::Map::new();
+        for k in SAFE_KEYS {
+            if let Some(v) = detail.get(*k) {
+                safe.insert((*k).to_string(), v.clone());
+            }
+        }
+        out.push(json!({ "action": action, "at": at, "by": by, "detail": safe }));
+    }
+    Ok(out)
+}
+
 fn doc_json(c: &Connection, acc: &Access, d: &Doc) -> ApiResult<Value> {
     let today = books::india_today(now_ms());
     let mut v = summary(c, acc, d, &today)?;
-    let mut stock = Stock::default();
+    let mut stock = Stock::new(&d.org);
     let mut parts = Vec::new();
     let mut hidden = 0;
     for p in &d.parts {
@@ -627,6 +801,11 @@ fn doc_json(c: &Connection, acc: &Access, d: &Doc) -> ApiResult<Value> {
             let done = inv.get(&l.id).copied().unwrap_or(0);
             let free = if d.kind == "return" { Value::Null } else { stock.free(c, &p.ws, &l.product_id, l.closing)? };
             let money = |x: Value| if priced { x } else { Value::Null };
+            let scheme_text = match (&l.scheme_id, priced) {
+                (Some(_), true) => json!(l.scheme_text),
+                (Some(_), false) => json!("Scheme applied"),
+                (None, _) => Value::Null,
+            };
             lines.push(json!({
                 "id": l.id,
                 "line_no": l.line_no,
@@ -640,11 +819,12 @@ fn doc_json(c: &Connection, acc: &Access, d: &Doc) -> ApiResult<Value> {
                 "rate_paise": money(json!(l.rate)),
                 "discount_bp": money(json!(l.discount_bp)),
                 "scheme_id": l.scheme_id,
-                "scheme_text": l.scheme_text,
+                "scheme_text": scheme_text,
                 "price_changed": l.price_changed_by.is_some(),
                 "price_changed_by": person(c, l.price_changed_by.as_deref())?,
                 "price_changed_at": l.price_changed_at,
                 "price_reason": l.price_reason,
+                "phone_price": l.phone_price,
                 "amount_paise": money(json!(l.amount)),
                 "gst_paise": money(json!(l.gst())),
                 "note": l.note,
@@ -663,7 +843,7 @@ fn doc_json(c: &Connection, acc: &Access, d: &Doc) -> ApiResult<Value> {
             "sees_prices": priced,
             "lines": lines,
             "totals": if priced { totals_json(b, g) } else { Value::Null },
-            "tally_invoice_made": !links.is_empty(),
+            "tally_invoice_made": links.iter().any(|l| l["removed_in_tally"] == false),
             "links": links,
         }));
     }
@@ -672,8 +852,8 @@ fn doc_json(c: &Connection, acc: &Access, d: &Doc) -> ApiResult<Value> {
     v["fy"] = json!(d.fy);
     v["notes"] = json!(d.notes);
     v["return_reason"] = json!(d.return_reason);
-    v["source"] = doc_ref(c, d.source_id.as_deref())?;
-    v["replaced_by"] = doc_ref(c, d.replaced_by.as_deref())?;
+    v["source"] = doc_ref(c, acc, d.source_id.as_deref())?;
+    v["replaced_by"] = doc_ref(c, acc, d.replaced_by.as_deref())?;
     v["submitted_at"] = json!(d.submitted_at);
     v["updated_at"] = json!(d.updated_at);
     v["approved_by"] = person(c, d.approved_by.as_deref())?;
@@ -684,19 +864,7 @@ fn doc_json(c: &Connection, acc: &Access, d: &Doc) -> ApiResult<Value> {
     v["cancel_reason"] = json!(d.cancel_reason);
     v["cancelled_by"] = person(c, d.cancelled_by.as_deref())?;
     v["cancelled_at"] = json!(d.cancelled_at);
-    v["history"] = json!(c
-        .prepare(
-            "SELECT a.action, a.at, u.display_name, a.detail FROM audit_log a LEFT JOIN app_user u ON u.id = a.actor_user_id
-             WHERE a.entity_type = 'sales_doc' AND a.entity_id = ?1 ORDER BY a.seq"
-        )?
-        .query_map([&d.id], |r| {
-            let detail: String = r.get(3)?;
-            Ok(json!({
-                "action": r.get::<_, String>(0)?, "at": r.get::<_, i64>(1)?, "by": r.get::<_, Option<String>>(2)?,
-                "detail": serde_json::from_str::<Value>(&detail).unwrap_or(Value::Null),
-            }))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?);
+    v["history"] = json!(history_json(c, acc, d)?);
     v["can"] = can_json(c, acc, d)?;
     Ok(v)
 }
@@ -761,14 +929,19 @@ pub fn overdue_limit(c: &Connection, org: &str) -> rusqlite::Result<i64> {
     Ok(c.query_row("SELECT overdue_days FROM sales_settings WHERE organisation_id = ?1", [org], |r| r.get(0)).optional()?.unwrap_or(30))
 }
 
+/// sales.approve in every business of the organisation, and able to open all of them.
+fn approves_everywhere(c: &Connection, acc: &Access) -> rusqlite::Result<bool> {
+    let total: i64 = c.query_row("SELECT COUNT(*) FROM workspace WHERE organisation_id = ?1 AND deleted_at IS NULL", [&acc.org], |r| r.get(0))?;
+    Ok(total as usize == acc.cos.len() && acc.cos.iter().all(|co| co.ctx.perms.allows("sales", "approve")))
+}
+
 pub async fn get_settings(State(state): State<AppState>, ctx: WsCtx) -> ApiResult<Json<Value>> {
     ctx.require("sales", "view")?;
-    let ws = ctx.workspace_id.clone();
     state
         .db(move |s| {
             s.store.read(|c| {
-                let org = org_of(c, &ws)?;
-                Ok(Json(json!({ "overdue_days": overdue_limit(c, &org)?, "can_change": ctx.perms.allows("sales", "approve") })))
+                let acc = Access::load(c, &ctx)?;
+                Ok(Json(json!({ "overdue_days": overdue_limit(c, &acc.org)?, "can_change": approves_everywhere(c, &acc)? })))
             })
         })
         .await
@@ -779,16 +952,21 @@ pub struct SettingsInput {
     overdue_days: i64,
 }
 
+/// The overdue limit applies to the whole organisation, so changing it needs sales.approve in
+/// every business of it.
 pub async fn put_settings(State(state): State<AppState>, ctx: WsCtx, Json(b): Json<SettingsInput>) -> ApiResult<Json<Value>> {
     ctx.require("sales", "approve")?;
     if !(1..=3650).contains(&b.overdue_days) {
         return Err(ApiError::BadRequest("overdue days must be 1 to 3650".into()));
     }
-    let ws = ctx.workspace_id.clone();
     state
         .db(move |s| {
             s.store.write(|tx| {
-                let org = org_of(tx, &ws)?;
+                let acc = Access::load(tx, &ctx)?;
+                if !approves_everywhere(tx, &acc)? {
+                    return Err(ApiError::Forbidden);
+                }
+                let org = org_of(tx, &ctx.workspace_id)?;
                 let old = overdue_limit(tx, &org)?;
                 tx.execute(
                     "INSERT INTO sales_settings (organisation_id, overdue_days, updated_at, updated_by) VALUES (?1, ?2, ?3, ?4)
@@ -913,7 +1091,7 @@ fn applicable_schemes(c: &Connection, ws: &str, party: &str, product: &str, qty:
 }
 
 /// The scheme with the lowest effective price for the party (party-specific wins ties). A scheme
-/// that would cost more than the list price is not used.
+/// that would not cost less than the list price is not used.
 fn best_scheme(schemes: &[Scheme], list_before: Option<i64>, gst: Option<i64>, qty: i64) -> Option<usize> {
     let cap = list_before.map(|l| l as i128 * 1_000_000);
     schemes
@@ -939,10 +1117,16 @@ pub async fn list_schemes(State(state): State<AppState>, ctx: WsCtx, Query(q): Q
         .db(move |s| {
             s.store.read(|c| {
                 let arch = if q.include_archived { "" } else { " AND s.archived_at IS NULL" };
+                // A party's schemes only for parties in the viewer's scope; group schemes for all.
+                let scope = ctx.perms.scope("parties", "view").or(ctx.perms.scope("sales", "view")).map(|s| PartyScope::new(&ctx, s));
+                let party_ok = match &scope {
+                    Some(s) => format!("(s.party_id IS NULL OR EXISTS (SELECT 1 FROM party p WHERE p.id = s.party_id AND {}))", s.sql()),
+                    None => "s.party_id IS NULL".to_string(),
+                };
                 let rows: Vec<Scheme> = match q.party_id.as_deref().filter(|p| !p.is_empty()) {
                     Some(pid) => {
-                        let scope = ctx.perms.scope("parties", "view").or(ctx.perms.scope("sales", "view")).ok_or(ApiError::Forbidden)?;
-                        if !PartyScope::new(&ctx, scope).allows_party(c, &ws, pid)? {
+                        let scope = scope.as_ref().ok_or(ApiError::Forbidden)?;
+                        if !scope.allows_party(c, &ws, pid)? {
                             return Err(ApiError::NotFound);
                         }
                         c.prepare(&format!(
@@ -954,7 +1138,7 @@ pub async fn list_schemes(State(state): State<AppState>, ctx: WsCtx, Query(q): Q
                         .collect::<rusqlite::Result<_>>()?
                     }
                     None => c
-                        .prepare(&format!("SELECT {SCHEME_COLS} FROM party_scheme s WHERE s.workspace_id = ?1{arch} ORDER BY s.created_at"))?
+                        .prepare(&format!("SELECT {SCHEME_COLS} FROM party_scheme s WHERE s.workspace_id = ?1{arch} AND {party_ok} ORDER BY s.created_at"))?
                         .query_map([&ws], scheme_row)?
                         .collect::<rusqlite::Result<_>>()?,
                 };
@@ -1166,14 +1350,25 @@ fn convert_mode(price: i64, from: &str, to: &str, gst: Option<i64>) -> i64 {
     if to == "with" { with.unwrap_or(price) } else { before.unwrap_or(price) }
 }
 
-/// Before GST, after discount, in paise.
-fn amount_of(rate: i64, mode: &str, gst: Option<i64>, qty: i64, discount_bp: i64) -> i64 {
-    let before = both_sides(rate, mode, gst).0.unwrap_or(rate);
-    div_round(before as i128 * qty as i128 * (10_000 - discount_bp) as i128, 1000 * 10_000)
+/// Before GST, after discount, in paise. The total is worked out in the rate's own mode and GST
+/// is taken out once at the end, so a rate with GST does not lose paise per unit.
+pub fn amount_of(rate: i64, mode: &str, gst: Option<i64>, qty: i64, discount_bp: i64) -> i64 {
+    let gross = rate as i128 * qty as i128 * (10_000 - discount_bp) as i128;
+    match (mode, gst) {
+        ("with", Some(g)) => div_round(gross * 10_000, 1000 * 10_000 * (10_000 + g as i128)),
+        _ => div_round(gross, 1000 * 10_000),
+    }
+}
+
+fn mrp_check(name: &str, unit: &Option<String>, gst_bp: Option<i64>, mrp: Option<i64>, rate: i64, mode: &str) -> Option<String> {
+    let tax = prices::Tax { name: name.to_string(), unit: unit.clone(), gst_bp, mrp };
+    prices::mrp_problem(rate, mode, &tax)
 }
 
 #[derive(Deserialize, Clone)]
 pub struct LineIn {
+    /// The line being changed, when editing a draft (keeps its price history).
+    line_id: Option<String>,
     product_id: String,
     qty: i64,
     rate_paise: Option<i64>,
@@ -1195,16 +1390,27 @@ struct NewLine {
     discount_bp: i64,
     scheme_id: Option<String>,
     scheme_text: Option<String>,
-    changed: bool,
+    changed_by: Option<String>,
+    changed_at: Option<i64>,
     price_reason: Option<String>,
+    phone_price: bool,
     amount: i64,
     note: Option<String>,
 }
 
+/// Who writes, when, and from where.
+struct Writer<'a> {
+    me: &'a str,
+    now: i64,
+    offline: bool,
+}
+
 /// Price one line. Only people with prices.view may set a rate or discount; others get the list
-/// rate. An offline line keeps the phone's rate and says so when it differs from the server's.
+/// rate (or, on an edited line, keep the rate it had). An offline line keeps the phone's rate and
+/// is flagged when it differs from the server's. A line edited without changing its price keeps
+/// who changed it, when and why.
 #[allow(clippy::too_many_arguments)]
-fn price_line(c: &Connection, ws: &str, party: &str, day: &str, kind: &str, l: &LineIn, may_price: bool, offline: bool) -> ApiResult<NewLine> {
+fn price_line(c: &Connection, ws: &str, party: &str, day: &str, kind: &str, l: &LineIn, may_price: bool, prev: Option<&Line>, w: &Writer<'_>) -> ApiResult<NewLine> {
     if l.qty <= 0 || l.qty > MAX_QTY {
         return Err(ApiError::BadRequest("every line needs a quantity above zero".into()));
     }
@@ -1212,30 +1418,55 @@ fn price_line(c: &Connection, ws: &str, party: &str, day: &str, kind: &str, l: &
     if p.hidden {
         return Err(ApiError::BadRequest(format!("{} is hidden and cannot be sold", p.name)));
     }
+    let prev = prev.filter(|x| x.product_id == l.product_id);
     let cmp = compute(c, ws, party, &l.product_id, l.qty, day, p.gst_bp)?;
     let mut mode = cmp.gst_mode.clone();
     let mut list = cmp.list_rate;
-    let mut discount = cmp.discount_bp;
-    let mut rate = list;
-    let mut changed = false;
-    if may_price {
-        if let Some(m) = l.gst_mode.as_deref() {
-            if !matches!(m, "before" | "with") {
-                return Err(ApiError::BadRequest("GST mode must be before or with".into()));
+    let (rate, discount, mut changed_by, mut changed_at, mut reason, mut phone);
+    if !may_price {
+        match prev {
+            Some(x) => {
+                (mode, list) = (x.gst_mode.clone(), x.list_rate);
+                (rate, discount) = (Some(x.rate), x.discount_bp);
+                (changed_by, changed_at, reason, phone) = (x.price_changed_by.clone(), x.price_changed_at, x.price_reason.clone(), x.phone_price);
             }
-            if m != mode {
-                list = list.map(|x| convert_mode(x, &mode, m, p.gst_bp));
-                mode = m.to_string();
+            None => {
+                (rate, discount) = (list, cmp.discount_bp);
+                (changed_by, changed_at, reason, phone) = (None, None, None, false);
             }
         }
-        rate = l.rate_paise.or(list);
-        if let Some(d) = l.discount_bp {
-            if !(0..=10_000).contains(&d) {
-                return Err(ApiError::BadRequest("a discount is 0% to 100%".into()));
-            }
-            discount = d;
+    } else {
+        let want = l.gst_mode.clone().or(prev.map(|x| x.gst_mode.clone())).unwrap_or_else(|| mode.clone());
+        if !matches!(want.as_str(), "before" | "with") {
+            return Err(ApiError::BadRequest("GST mode must be before or with".into()));
         }
-        changed = rate.is_some() && (rate != list || discount != cmp.discount_bp);
+        if want != mode {
+            list = list.map(|x| convert_mode(x, &mode, &want, p.gst_bp));
+            mode = want;
+        }
+        rate = l.rate_paise.or(prev.map(|x| x.rate)).or(list);
+        discount = l.discount_bp.or(prev.map(|x| x.discount_bp)).unwrap_or(cmp.discount_bp);
+        if !(0..=10_000).contains(&discount) {
+            return Err(ApiError::BadRequest("a discount is 0% to 100%".into()));
+        }
+        let differs = rate.is_some() && (rate != list || discount != cmp.discount_bp);
+        (changed_by, changed_at, reason, phone) = (None, None, text(&l.price_reason, 300)?, false);
+        match prev {
+            Some(x) if Some(x.rate) == rate && x.discount_bp == discount && x.gst_mode == mode => {
+                // Price unchanged: keep its story.
+                list = x.list_rate;
+                (changed_by, changed_at, phone) = (x.price_changed_by.clone(), x.price_changed_at, x.phone_price);
+                reason = reason.or(x.price_reason.clone());
+            }
+            _ if differs => {
+                (changed_by, changed_at) = (Some(w.me.to_string()), Some(w.now));
+                phone = w.offline;
+                if w.offline && reason.is_none() {
+                    reason = Some(PHONE_REASON.into());
+                }
+            }
+            _ => reason = None,
+        }
     }
     let rate = match rate {
         Some(r) => r,
@@ -1251,15 +1482,11 @@ fn price_line(c: &Connection, ws: &str, party: &str, day: &str, kind: &str, l: &
     if !(0..=MAX_RATE).contains(&rate) {
         return Err(ApiError::BadRequest("the rate is not valid".into()));
     }
-    let mut reason = text(&l.price_reason, 300)?;
-    if changed && offline && reason.is_none() {
-        reason = Some(PHONE_REASON.into());
-    }
-    if changed && !offline {
-        let tax = prices::Tax { name: p.name.clone(), unit: p.unit.clone(), gst_bp: p.gst_bp, mrp: p.mrp };
-        if let Some(msg) = prices::mrp_problem(rate, &mode, &tax) {
-            return Err(ApiError::BadRequest(msg));
-        }
+    // Online, a price above the MRP is refused; offline it is kept and the order waits.
+    if !w.offline
+        && let Some(msg) = mrp_check(&p.name, &p.unit, p.gst_bp, p.mrp, rate, &mode)
+    {
+        return Err(ApiError::BadRequest(msg));
     }
     let scheme = cmp.best.map(|i| &cmp.schemes[i]);
     Ok(NewLine {
@@ -1273,8 +1500,10 @@ fn price_line(c: &Connection, ws: &str, party: &str, day: &str, kind: &str, l: &
         discount_bp: discount,
         scheme_id: scheme.map(|s| s.id.clone()),
         scheme_text: scheme.map(Scheme::text),
-        changed,
-        price_reason: if changed { reason } else { None },
+        price_reason: if changed_by.is_some() { reason } else { None },
+        changed_by,
+        changed_at,
+        phone_price: phone,
         amount: amount_of(rate, &mode, p.gst_bp, l.qty, discount),
         gst_mode: mode,
         note: text(&l.note, 300)?,
@@ -1289,7 +1518,7 @@ pub struct QuoteQuery {
     qty: Option<i64>,
 }
 
-/// What the order form shows for one line.
+/// What the order form shows for one line. Prices and scheme details only with prices.view.
 pub async fn quote(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<QuoteQuery>) -> ApiResult<Json<Value>> {
     let ws = q.workspace_id.clone().filter(|w| !w.is_empty()).unwrap_or_else(|| ctx.workspace_id.clone());
     let qty = q.qty.unwrap_or(1000);
@@ -1301,9 +1530,6 @@ pub async fn quote(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<Qu
             s.store.read(|c| {
                 let acc = Access::load(c, &ctx)?;
                 let co = acc.co(&ws).ok_or(ApiError::NotFound)?;
-                if !co.ctx.perms.allows("sales", "create") && !co.ctx.perms.allows("sales", "view") {
-                    return Err(ApiError::Forbidden);
-                }
                 let scope = co.ctx.perms.scope("sales", "create").or(co.ctx.perms.scope("sales", "view")).ok_or(ApiError::Forbidden)?;
                 if !PartyScope::new(&co.ctx, scope).allows_party(c, &ws, &q.party_id)? {
                     return Err(ApiError::NotFound);
@@ -1311,7 +1537,7 @@ pub async fn quote(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<Qu
                 let p = product_info(c, &ws, &q.product_id)?.ok_or(ApiError::NotFound)?;
                 let today = books::india_today(now_ms());
                 let sees = co.ctx.perms.allows("prices", "view");
-                let mut stock = Stock::default();
+                let mut stock = Stock::new(&acc.org);
                 let closing = product_closing(c, &ws, &q.product_id)?;
                 let mut out = json!({
                     "company": { "id": ws, "name": co.name },
@@ -1322,7 +1548,15 @@ pub async fn quote(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<Qu
                 });
                 let cmp = compute(c, &ws, &q.party_id, &q.product_id, qty, &today, p.gst_bp)?;
                 out["free_qty"] = json!(cmp.free_qty);
-                out["scheme"] = cmp.best.map(|i| cmp.schemes[i].json()).unwrap_or(Value::Null);
+                out["scheme"] = match cmp.best {
+                    Some(i) if sees => {
+                        let mut v = cmp.schemes[i].json();
+                        v["applies"] = json!(true);
+                        v
+                    }
+                    Some(_) => json!({ "applies": true, "free_qty": cmp.free_qty, "text": "Scheme applied" }),
+                    None => Value::Null,
+                };
                 if sees {
                     let list_before = cmp.resolved.as_ref().and_then(|r| r.entry.price.map(|x| both_sides(x, &r.entry.gst_mode, p.gst_bp).0.unwrap_or(x)));
                     out["price"] = cmp.resolved.as_ref().map(|r| r.json(p.gst_bp)).unwrap_or(Value::Null);
@@ -1383,9 +1617,53 @@ struct CleanPart {
     lines: Vec<NewLine>,
 }
 
+fn voucher_types(c: &Connection, ws: &str, base: &str) -> rusqlite::Result<Vec<String>> {
+    let mut v: Vec<String> = c
+        .prepare("SELECT name FROM tally_master WHERE workspace_id = ?1 AND kind = 'voucher_type' AND deleted_in_tally = 0 AND parent = ?2")?
+        .query_map(params![ws, base], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    v.push(base.to_string());
+    Ok(v)
+}
+
+fn base_type(kind: &str) -> &'static str {
+    if kind == "return" { "Credit Note" } else { "Sales" }
+}
+
+/// A voucher of this business that is live in Tally, of the right family (Sales or Credit
+/// Note), for this party's ledger.
+fn check_voucher(c: &Connection, ws: &str, guid: &str, base: &str, party: &str, party_name: &str) -> ApiResult<()> {
+    if guid.is_empty() || guid.len() > 100 {
+        return Err(ApiError::BadRequest("that Tally voucher is not valid".into()));
+    }
+    let v: Option<(String, Option<String>, bool, bool, bool)> = c
+        .query_row(
+            "SELECT voucher_type, party, is_cancelled, is_optional, deleted_in_tally FROM tally_voucher WHERE workspace_id = ?1 AND guid = ?2",
+            params![ws, guid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let (vtype, vparty, cancelled, optional, deleted) = v.ok_or_else(|| ApiError::BadRequest("that voucher is not in this company's Tally copy".into()))?;
+    if cancelled || optional || deleted {
+        return Err(ApiError::BadRequest("that voucher is cancelled, optional or deleted in Tally".into()));
+    }
+    if !voucher_types(c, ws, base)?.contains(&vtype) {
+        return Err(ApiError::BadRequest(format!("a {vtype} voucher cannot be used here; it must be {base}")));
+    }
+    let ledger = party_ledger_name(c, ws, party)?;
+    if ledger.is_none() || ledger != vparty {
+        return Err(ApiError::BadRequest(format!("that voucher is for another party, not {party_name}")));
+    }
+    Ok(())
+}
+
+/// Earlier lines of the document being edited, by ID, with the business they belong to.
+type PrevLines = HashMap<String, (String, Line)>;
+
 /// Check every part: a business the person may write sales in, a party in their scope there,
 /// products of that business. One part per business.
-fn clean_parts(c: &Connection, acc: &Access, anchor: &str, kind: &str, parts: &[PartIn], day: &str, offline: bool) -> ApiResult<Vec<CleanPart>> {
+#[allow(clippy::too_many_arguments)]
+fn clean_parts(c: &Connection, acc: &Access, anchor: &str, kind: &str, parts: &[PartIn], day: &str, prev: &PrevLines, w: &Writer<'_>) -> ApiResult<Vec<CleanPart>> {
     if parts.is_empty() {
         return Err(ApiError::BadRequest("choose the party".into()));
     }
@@ -1398,11 +1676,10 @@ fn clean_parts(c: &Connection, acc: &Access, anchor: &str, kind: &str, parts: &[
         }
         let co = acc.co(&ws).ok_or(ApiError::NotFound)?;
         let scope = co.ctx.perms.scope("sales", "create").ok_or(ApiError::Forbidden)?;
-        let live: bool = c.query_row(
-            "SELECT EXISTS (SELECT 1 FROM party WHERE id = ?1 AND workspace_id = ?2 AND archived_at IS NULL)",
-            params![p.party_id, ws],
-            |r| r.get(0),
-        )?;
+        let (live, party_name): (bool, String) = c
+            .query_row("SELECT archived_at IS NULL, name FROM party WHERE id = ?1 AND workspace_id = ?2", params![p.party_id, ws], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?
+            .unwrap_or((false, String::new()));
         if !live || !PartyScope::new(&co.ctx, scope).allows_party(c, &ws, &p.party_id)? {
             return Err(ApiError::NotFound);
         }
@@ -1415,35 +1692,54 @@ fn clean_parts(c: &Connection, acc: &Access, anchor: &str, kind: &str, parts: &[
         let may_price = co.ctx.perms.allows("prices", "view");
         let mut lines = Vec::new();
         for l in &p.lines {
-            lines.push(price_line(c, &ws, &p.party_id, day, kind, l, may_price, offline)?);
+            let before = l.line_id.as_ref().and_then(|id| prev.get(id)).filter(|(pws, _)| *pws == ws).map(|(_, x)| x);
+            lines.push(price_line(c, &ws, &p.party_id, day, kind, l, may_price, before, w)?);
         }
         let invoice_guid = if kind == "return" { text(&p.invoice_guid, 100)? } else { None };
         if let Some(g) = &invoice_guid {
-            let ok: bool = c.query_row("SELECT EXISTS (SELECT 1 FROM tally_voucher WHERE workspace_id = ?1 AND guid = ?2)", params![ws, g], |r| r.get(0))?;
-            if !ok {
-                return Err(ApiError::BadRequest("that Tally invoice is not in this company's copy".into()));
-            }
+            check_voucher(c, &ws, g, "Sales", &p.party_id, &party_name)?;
         }
         out.push(CleanPart { ws, party_id: p.party_id.clone(), invoice_guid, lines });
     }
     Ok(out)
 }
 
-fn insert_line(tx: &Transaction<'_>, doc: &str, part: &str, no: i64, l: &NewLine, me: &str, now: i64) -> rusqlite::Result<()> {
+/// Dates more than 7 days back need sales.approve in every part's business; more than 30 days
+/// ahead are refused.
+fn check_date(c: &Connection, acc: &Access, doc_date: &str, parts: &[(String, String)]) -> ApiResult<()> {
+    let today = books::india_today(now_ms());
+    if books::add_days(&today, AHEAD_DAYS).is_some_and(|max| doc_date > max.as_str()) {
+        return Err(ApiError::BadRequest(format!("the date cannot be more than {AHEAD_DAYS} days ahead")));
+    }
+    if books::add_days(&today, -BACKDATE_DAYS).is_some_and(|min| doc_date < min.as_str()) {
+        for (ws, party) in parts {
+            if !acc.allows(c, ws, party, "sales", "approve")? {
+                return Err(ApiError::Denied(
+                    "sales_backdate",
+                    format!("Only an Owner or Accountant can date a document more than {BACKDATE_DAYS} days back"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn insert_line(tx: &Transaction<'_>, doc: &str, part: &str, no: i64, l: &NewLine) -> rusqlite::Result<()> {
     tx.execute(
         "INSERT INTO sales_line (id, doc_id, part_id, line_no, product_id, qty, free_qty, unit, gst_mode, gst_rate_bp, list_rate_paise,
-            rate_paise, discount_bp, scheme_id, scheme_text, price_changed_by, price_changed_at, price_reason, amount_paise, note)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+            rate_paise, discount_bp, scheme_id, scheme_text, price_changed_by, price_changed_at, price_reason, phone_price, amount_paise, note)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
         params![
             new_id(), doc, part, no, l.product_id, l.qty, l.free_qty, l.unit, l.gst_mode, l.gst_bp, l.list_rate, l.rate, l.discount_bp,
-            l.scheme_id, l.scheme_text, l.changed.then_some(me), l.changed.then_some(now), l.price_reason, l.amount, l.note
+            l.scheme_id, l.scheme_text, l.changed_by, l.changed_at, l.price_reason, l.phone_price, l.amount, l.note
         ],
     )?;
     Ok(())
 }
 
-/// Replace the document's parts and lines. A part keeps its ID while its business stays.
-fn write_parts(tx: &Transaction<'_>, doc: &str, parts: &[CleanPart], me: &str, now: i64) -> rusqlite::Result<()> {
+/// Replace a draft's parts and lines (the caller has put the old lines in the audit log). A part
+/// keeps its ID while its business stays.
+fn write_parts(tx: &Transaction<'_>, doc: &str, parts: &[CleanPart]) -> rusqlite::Result<()> {
     let old: HashMap<String, String> = tx
         .prepare("SELECT workspace_id, id FROM sales_doc_part WHERE doc_id = ?1")?
         .query_map([doc], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -1473,7 +1769,7 @@ fn write_parts(tx: &Transaction<'_>, doc: &str, parts: &[CleanPart], me: &str, n
         };
         for l in &p.lines {
             no += 1;
-            insert_line(tx, doc, &pid, no, l, me, now)?;
+            insert_line(tx, doc, &pid, no, l)?;
         }
     }
     Ok(())
@@ -1489,12 +1785,12 @@ fn next_number(c: &Connection, org: &str, kind: &str, fy: &str) -> rusqlite::Res
 
 /// The salesperson named, if they work in one of the parts' businesses; else the first party's
 /// salesperson, else the person writing.
-fn pick_salesperson(c: &Connection, given: &Option<String>, parts: &[CleanPart], me: &str) -> ApiResult<String> {
+fn pick_salesperson(c: &Connection, given: &Option<String>, parts: &[(String, String)], me: &str) -> ApiResult<String> {
     if let Some(sp) = given.as_deref().filter(|s| !s.is_empty()) {
-        for p in parts {
+        for (ws, _) in parts {
             let ok: bool = c.query_row(
                 "SELECT EXISTS (SELECT 1 FROM workspace_member WHERE workspace_id = ?1 AND user_id = ?2 AND status = 'active')",
-                params![p.ws, sp],
+                params![ws, sp],
                 |r| r.get(0),
             )?;
             if ok {
@@ -1503,8 +1799,8 @@ fn pick_salesperson(c: &Connection, given: &Option<String>, parts: &[CleanPart],
         }
         return Err(ApiError::BadRequest("that salesperson does not work in these companies".into()));
     }
-    if let Some(p) = parts.first()
-        && let Some(sp) = c.query_row("SELECT salesperson_id FROM party WHERE id = ?1", [&p.party_id], |r| r.get::<_, Option<String>>(0))?
+    if let Some((_, party)) = parts.first()
+        && let Some(sp) = c.query_row("SELECT salesperson_id FROM party WHERE id = ?1", [party], |r| r.get::<_, Option<String>>(0))?
     {
         return Ok(sp);
     }
@@ -1524,18 +1820,29 @@ pub async fn create_doc(State(state): State<AppState>, ctx: WsCtx, Json(b): Json
             s.store.write(|tx| {
                 let acc = Access::load(tx, &ctx)?;
                 // Sent again by a phone that did not hear the answer: the same document, once.
-                if let Some(owner) = tx.query_row("SELECT created_by FROM sales_doc WHERE id = ?1", [&id], |r| r.get::<_, String>(0)).optional()? {
-                    return if owner == me { Ok(Json(full_doc(tx, &acc, &id)?)) } else { Err(ApiError::Conflict("this ID is already used".into())) };
+                // Any other use of the ID gets the same answer, whoever and wherever it belongs.
+                let found: Option<(String, String)> =
+                    tx.query_row("SELECT created_by, organisation_id FROM sales_doc WHERE id = ?1", [&id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+                if let Some((owner, org)) = found {
+                    if owner == me && org == acc.org
+                        && let Ok(v) = full_doc(tx, &acc, &id)
+                    {
+                        return Ok(Json(v));
+                    }
+                    return Err(ApiError::Conflict("this ID is already used".into()));
                 }
                 let now = now_ms();
+                let w = Writer { me: &me, now, offline: b.offline };
                 let doc_date = date_opt(&b.doc_date)?.unwrap_or_else(|| books::india_today(now));
                 let fy = fy_of(&doc_date).ok_or_else(|| ApiError::BadRequest("dates must be YYYY-MM-DD".into()))?;
                 let valid_until = date_opt(&b.valid_until)?.filter(|_| kind == "quotation");
                 let follow_up_on = date_opt(&b.follow_up_on)?;
                 let notes = text(&b.notes, 2000)?;
                 let return_reason = if kind == "return" { text(&b.return_reason, 500)? } else { None };
-                let parts = clean_parts(tx, &acc, &anchor, &kind, b.parts.as_deref().unwrap_or(&[]), &doc_date, b.offline)?;
-                let salesperson = pick_salesperson(tx, &b.salesperson_id, &parts, &me)?;
+                let parts = clean_parts(tx, &acc, &anchor, &kind, b.parts.as_deref().unwrap_or(&[]), &doc_date, &HashMap::new(), &w)?;
+                let keys: Vec<(String, String)> = parts.iter().map(|p| (p.ws.clone(), p.party_id.clone())).collect();
+                check_date(tx, &acc, &doc_date, &keys)?;
+                let salesperson = pick_salesperson(tx, &b.salesperson_id, &keys, &me)?;
                 let source = match b.source_id.as_deref().filter(|s| !s.is_empty()) {
                     Some(src) => Some(visible_doc(tx, &acc, src)?.id),
                     None => None,
@@ -1548,11 +1855,11 @@ pub async fn create_doc(State(state): State<AppState>, ctx: WsCtx, Json(b): Json
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?15, ?16)",
                     params![id, acc.org, kind, fy, number, doc_date, valid_until, follow_up_on, status, source, salesperson, notes, return_reason, b.offline, now, me],
                 )?;
-                write_parts(tx, &id, &parts, &me, now)?;
-                let changed = parts.iter().flat_map(|p| &p.lines).filter(|l| l.changed).count();
+                write_parts(tx, &id, &parts)?;
+                let changed = parts.iter().flat_map(|p| &p.lines).filter(|l| l.changed_by.is_some()).count();
                 ctx.audit(tx, "sales.doc_created", "sales_doc", Some(&id), json!({
                     "kind": kind, "label": label(&kind, &fy, number, 0), "offline": b.offline,
-                    "companies": parts.iter().map(|p| p.ws.clone()).collect::<Vec<_>>(), "prices_changed": changed,
+                    "companies": keys.iter().map(|k| k.0.clone()).collect::<Vec<_>>(), "prices_changed": changed,
                 }))?;
                 if b.submit && kind != "enquiry" {
                     submit(tx, &ctx, &acc, &id)?;
@@ -1563,14 +1870,40 @@ pub async fn create_doc(State(state): State<AppState>, ctx: WsCtx, Json(b): Json
         .await
 }
 
-/// Reasons an order waits for approval: credit limit, overdue bills, phone prices.
-fn approval_reasons(c: &Connection, acc: &Access, d: &Doc) -> ApiResult<Vec<String>> {
+fn reason(p: Option<&Part>, kind: &str, figures: Value) -> Value {
+    json!({ "part_id": p.map(|p| p.id.clone()), "workspace_id": p.map(|p| p.ws.clone()), "kind": kind, "figures": figures })
+}
+
+/// Confirmed orders of this party in this business, other than `except`, not yet invoiced:
+/// their value with GST, in proportion to the quantity still to deliver.
+fn open_orders_value(c: &Connection, org: &str, ws: &str, party: &str, except: &str) -> rusqlite::Result<i64> {
+    let parts = load_parts(
+        c,
+        "pt.workspace_id = ?1 AND pt.party_id = ?2 AND pt.doc_id <> ?3
+         AND pt.doc_id IN (SELECT id FROM sales_doc WHERE organisation_id = ?4 AND kind = 'order' AND status = 'confirmed')",
+        &[&ws, &party, &except, &org],
+    )?;
+    let mut total = 0i64;
+    for p in &parts {
+        let inv = invoiced(c, p)?;
+        for l in &p.lines {
+            let all = l.qty + l.free_qty;
+            let left = (all - inv.get(&l.id).copied().unwrap_or(0)).max(0);
+            if all > 0 {
+                total += div_round((l.amount + l.gst()) as i128 * left as i128, all as i128);
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// Reasons an order waits for approval: credit limit, overdue bills, phone prices, MRP.
+fn approval_reasons(c: &Connection, d: &Doc) -> ApiResult<Vec<Value>> {
     let mut out = Vec::new();
     let limit_days = overdue_limit(c, &d.org)?;
     let today = books::india_today(now_ms());
     let all = PartyScope { scope: Scope::Workspace, user_id: String::new(), branches: vec![] };
     for p in &d.parts {
-        let company = company_tag(acc, c, &p.ws)?["name"].as_str().unwrap_or_default().to_string();
         let (b, g) = part_totals(p);
         let with_gst = b + g;
         let limit: Option<i64> = c.query_row("SELECT credit_limit_paise FROM party WHERE id = ?1", [&p.party_id], |r| r.get(0))?;
@@ -1578,34 +1911,34 @@ fn approval_reasons(c: &Connection, acc: &Access, d: &Doc) -> ApiResult<Vec<Stri
             Some(ledger) => books::open_bills(c, &p.ws, &all, Some(true), Some(&ledger), &today)?,
             None => vec![],
         };
+        // What the party owes us only; advances and what we owe them are never netted off.
         let outstanding: i64 = bills.iter().map(|b| b.pending).sum();
-        if let Some(lim) = limit
-            && outstanding + with_gst > lim
-        {
-            out.push(format!(
-                "{} ({company}) is over the credit limit of {}: {} outstanding + {} on this order",
-                p.party_name,
-                inr(lim),
-                inr(outstanding),
-                inr(with_gst)
-            ));
+        if let Some(lim) = limit {
+            let open = open_orders_value(c, &d.org, &p.ws, &p.party_id, &d.id)?;
+            if outstanding + open + with_gst > lim {
+                out.push(reason(Some(p), "credit_limit", json!({
+                    "limit_paise": lim, "outstanding_paise": outstanding, "open_orders_paise": open, "order_paise": with_gst,
+                })));
+            }
         }
         if let Some(worst) = bills.iter().filter(|b| b.overdue_days > limit_days).max_by_key(|b| b.overdue_days) {
-            out.push(format!(
-                "{} ({company}) has bill {} overdue by {} days (limit {limit_days})",
-                p.party_name, worst.bill, worst.overdue_days
-            ));
+            out.push(reason(Some(p), "overdue", json!({ "bill": worst.bill, "overdue_days": worst.overdue_days, "limit_days": limit_days })));
         }
-    }
-    if d.parts.iter().flat_map(|p| &p.lines).any(|l| l.price_reason.as_deref() == Some(PHONE_REASON)) {
-        out.push(PHONE_APPROVAL.into());
+        if p.lines.iter().any(|l| l.phone_price) {
+            out.push(reason(Some(p), "phone_price", json!({})));
+        }
+        for l in &p.lines {
+            if mrp_check(&l.product_name, &l.unit, l.gst_bp, l.mrp, l.rate, &l.gst_mode).is_some() {
+                out.push(reason(Some(p), "mrp", json!({ "product": l.product_name, "rate_paise": l.rate, "gst_mode": l.gst_mode, "mrp_paise": l.mrp })));
+            }
+        }
     }
     Ok(out)
 }
 
 /// Send a draft on: a quotation is sent, a return is submitted, an order is checked for credit
 /// and confirmed or left waiting for approval.
-fn submit(tx: &Transaction<'_>, ctx: &WsCtx, acc: &Access, id: &str) -> ApiResult<()> {
+fn submit(tx: &Transaction<'_>, ctx: &WsCtx, _acc: &Access, id: &str) -> ApiResult<()> {
     let d = load_doc(tx, id)?.ok_or(ApiError::NotFound)?;
     if d.status != "draft" || d.replaced_by.is_some() {
         return Err(ApiError::Conflict("only a draft can be sent".into()));
@@ -1613,11 +1946,18 @@ fn submit(tx: &Transaction<'_>, ctx: &WsCtx, acc: &Access, id: &str) -> ApiResul
     if d.parts.iter().all(|p| p.lines.is_empty()) {
         return Err(ApiError::BadRequest("add at least one product".into()));
     }
+    if matches!(d.kind.as_str(), "order" | "quotation")
+        && let Some(name) = d.unpriced()
+    {
+        return Err(ApiError::BadRequest(format!("enter a rate for {name}")));
+    }
     let (status, reasons) = match d.kind.as_str() {
         "quotation" => ("sent", vec![]),
         "return" => ("submitted", vec![]),
         "order" => {
-            let r = approval_reasons(tx, acc, &d)?;
+            // Reasons carried from conversion (an expired quotation) stay; the rest are fresh.
+            let mut r: Vec<Value> = d.approval_reasons.iter().filter(|r| r["kind"] == "quotation_expired").cloned().collect();
+            r.extend(approval_reasons(tx, &d)?);
             (if r.is_empty() { "confirmed" } else { "waiting_approval" }, r)
         }
         _ => return Err(ApiError::Conflict("an enquiry is not sent; make a quotation from it".into())),
@@ -1627,8 +1967,18 @@ fn submit(tx: &Transaction<'_>, ctx: &WsCtx, acc: &Access, id: &str) -> ApiResul
         "UPDATE sales_doc SET status = ?2, approval_reasons = ?3, submitted_at = ?4, updated_at = ?4, updated_by = ?5, version = version + 1 WHERE id = ?1",
         params![id, status, (!reasons.is_empty()).then(|| json!(reasons).to_string()), now, ctx.auth.user_id],
     )?;
-    ctx.audit(tx, "sales.doc_submitted", "sales_doc", Some(id), json!({ "status": status, "approval_reasons": reasons }))?;
+    let kinds: Vec<&str> = reasons.iter().filter_map(|r| r["kind"].as_str()).collect();
+    ctx.audit(tx, "sales.doc_submitted", "sales_doc", Some(id), json!({ "status": status, "reason_kinds": kinds }))?;
     Ok(())
+}
+
+#[derive(Deserialize, Default)]
+pub struct ListQuery {
+    kind: Option<String>,
+    status: Option<String>,
+    q: Option<String>,
+    party_id: Option<String>,
+    workspace_id: Option<String>,
 }
 
 pub async fn list_docs(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<ListQuery>) -> ApiResult<Json<Value>> {
@@ -1665,8 +2015,11 @@ pub async fn list_docs(State(state): State<AppState>, ctx: WsCtx, Query(q): Quer
                     let digits: String = t.rsplit('/').next().unwrap_or("").chars().take_while(char::is_ascii_digit).collect();
                     let t = t.replace(['%', '_'], "");
                     let n = digits.parse::<i64>().unwrap_or(-1);
+                    // Party names match only on parts this person can see.
                     arg(format!("%{t}%"), &mut cond, &format!(
-                        "(d.notes LIKE ? OR d.number = {n} OR EXISTS (SELECT 1 FROM sales_doc_part x JOIN party y ON y.id = x.party_id WHERE x.doc_id = d.id AND y.name LIKE ?))"
+                        "(d.notes LIKE ? OR d.number = {n} OR EXISTS (SELECT 1 FROM sales_doc_part pt JOIN party p ON p.id = pt.party_id
+                           WHERE pt.doc_id = d.id AND {} AND p.name LIKE ?))",
+                        acc.part_vis()
                     ));
                 }
                 let where_ = cond.join(" AND ");
@@ -1686,15 +2039,6 @@ pub async fn list_docs(State(state): State<AppState>, ctx: WsCtx, Query(q): Quer
             })
         })
         .await
-}
-
-#[derive(Deserialize, Default)]
-pub struct ListQuery {
-    kind: Option<String>,
-    status: Option<String>,
-    q: Option<String>,
-    party_id: Option<String>,
-    workspace_id: Option<String>,
 }
 
 pub async fn get_doc(State(state): State<AppState>, ctx: WsCtx, Path((_ws, id)): Path<(String, String)>) -> ApiResult<Json<Value>> {
@@ -1728,6 +2072,7 @@ pub async fn update_doc(State(state): State<AppState>, ctx: WsCtx, Path((_ws, id
                     return Err(ApiError::Forbidden);
                 }
                 let now = now_ms();
+                let w = Writer { me: &me, now, offline: false };
                 let doc_date = match date_opt(&b.doc_date)? {
                     Some(x) => x,
                     None => d.doc_date.clone(),
@@ -1745,9 +2090,11 @@ pub async fn update_doc(State(state): State<AppState>, ctx: WsCtx, Path((_ws, id
                 let follow_up_on = keep_date(&b.follow_up_on, &d.follow_up_on)?;
                 let notes = keep(&b.notes, &d.notes, 2000)?;
                 let return_reason = if d.kind == "return" { keep(&b.return_reason, &d.return_reason, 500)? } else { None };
-                let parts_changed = b.parts.is_some();
+                let mut keys: Vec<(String, String)> = d.parts.iter().map(|p| (p.ws.clone(), p.party_id.clone())).collect();
+                let mut detail = json!({ "lines_replaced": b.parts.is_some() });
                 if let Some(parts_in) = &b.parts {
-                    let parts = clean_parts(tx, &acc, &anchor, &d.kind, parts_in, &doc_date, false)?;
+                    let prev: PrevLines = d.parts.iter().flat_map(|p| p.lines.iter().map(|l| (l.id.clone(), (p.ws.clone(), l.clone())))).collect();
+                    let parts = clean_parts(tx, &acc, &anchor, &d.kind, parts_in, &doc_date, &prev, &w)?;
                     if d.created_by != me {
                         for p in &parts {
                             if !acc.allows(tx, &p.ws, &p.party_id, "sales", "edit")? {
@@ -1755,14 +2102,16 @@ pub async fn update_doc(State(state): State<AppState>, ctx: WsCtx, Path((_ws, id
                             }
                         }
                     }
-                    write_parts(tx, &id, &parts, &me, now)?;
+                    keys = parts.iter().map(|p| (p.ws.clone(), p.party_id.clone())).collect();
+                    // The lines being replaced, kept in the audit log (not shown to viewers).
+                    detail["old_lines"] = json!(d.parts.iter().flat_map(|p| p.lines.iter().map(Line::snapshot)).collect::<Vec<_>>());
+                    write_parts(tx, &id, &parts)?;
+                }
+                if doc_date != d.doc_date {
+                    check_date(tx, &acc, &doc_date, &keys)?;
                 }
                 let salesperson = match b.salesperson_id.as_deref().filter(|s| !s.is_empty()) {
-                    Some(_) => {
-                        let fresh = load_parts(tx, "pt.doc_id = ?1", &id)?;
-                        let cp: Vec<CleanPart> = fresh.iter().map(|p| CleanPart { ws: p.ws.clone(), party_id: p.party_id.clone(), invoice_guid: None, lines: vec![] }).collect();
-                        Some(pick_salesperson(tx, &b.salesperson_id, &cp, &me)?)
-                    }
+                    Some(_) => Some(pick_salesperson(tx, &b.salesperson_id, &keys, &me)?),
                     None => d.salesperson_id.clone(),
                 };
                 tx.execute(
@@ -1770,9 +2119,7 @@ pub async fn update_doc(State(state): State<AppState>, ctx: WsCtx, Path((_ws, id
                         updated_at = ?8, updated_by = ?9, version = version + 1 WHERE id = ?1",
                     params![id, doc_date, valid_until, follow_up_on, notes, return_reason, salesperson, now, me],
                 )?;
-                let before = d.parts.iter().map(part_totals).fold(0, |a, (x, _)| a + x);
-                let after: i64 = tx.query_row("SELECT IFNULL(SUM(amount_paise), 0) FROM sales_line WHERE doc_id = ?1", [&id], |r| r.get(0))?;
-                ctx.audit(tx, "sales.doc_changed", "sales_doc", Some(&id), json!({ "lines_replaced": parts_changed, "before_gst": [before, after] }))?;
+                ctx.audit(tx, "sales.doc_changed", "sales_doc", Some(&id), detail)?;
                 if b.submit {
                     submit(tx, &ctx, &acc, &id)?;
                 }
@@ -1790,17 +2137,46 @@ pub struct ActionInput {
     version: Option<i64>,
 }
 
-/// Copy a document's parts and lines (prices kept as they are) into a new document.
+/// Copy a document's parts and lines (prices kept as they are) into a new document, after
+/// checking again that every party is live and in this person's scope and no product is hidden.
 #[allow(clippy::too_many_arguments)]
-fn copy_doc(tx: &Transaction<'_>, src: &Doc, kind: &str, fy: &str, number: i64, revision: i64, source: Option<&str>, doc_date: &str, me: &str, now: i64) -> ApiResult<String> {
+fn copy_doc(
+    tx: &Transaction<'_>,
+    acc: &Access,
+    src: &Doc,
+    kind: &str,
+    fy: &str,
+    number: i64,
+    revision: i64,
+    source: Option<&str>,
+    doc_date: &str,
+    reasons: &[Value],
+    me: &str,
+    now: i64,
+) -> ApiResult<String> {
+    for p in &src.parts {
+        let live: bool = tx.query_row("SELECT archived_at IS NULL FROM party WHERE id = ?1", [&p.party_id], |r| r.get(0))?;
+        if !live {
+            return Err(ApiError::BadRequest(format!("{} is archived", p.party_name)));
+        }
+        if !acc.allows(tx, &p.ws, &p.party_id, "sales", "create")? {
+            return Err(ApiError::Forbidden);
+        }
+        if let Some(l) = p.lines.iter().find(|l| l.hidden) {
+            return Err(ApiError::BadRequest(format!("{} is hidden and cannot be sold; change the lines first", l.product_name)));
+        }
+    }
     let id = new_id();
     let status = if kind == "enquiry" { "open" } else { "draft" };
     let valid_until = if kind == "quotation" { src.valid_until.clone() } else { None };
     tx.execute(
         "INSERT INTO sales_doc (id, organisation_id, kind, fy, number, revision, doc_date, valid_until, follow_up_on, status, source_id,
-            salesperson_id, notes, return_reason, offline, created_at, created_by, updated_at, updated_by)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, 0, ?14, ?15, ?14, ?15)",
-        params![id, src.org, kind, fy, number, revision, doc_date, valid_until, src.follow_up_on, status, source, src.salesperson_id, src.notes, now, me],
+            salesperson_id, notes, return_reason, approval_reasons, offline, created_at, created_by, updated_at, updated_by)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, ?14, 0, ?15, ?16, ?15, ?16)",
+        params![
+            id, src.org, kind, fy, number, revision, doc_date, valid_until, src.follow_up_on, status, source, src.salesperson_id, src.notes,
+            (!reasons.is_empty()).then(|| json!(reasons).to_string()), now, me
+        ],
     )?;
     let mut no = 0;
     for p in &src.parts {
@@ -1813,9 +2189,9 @@ fn copy_doc(tx: &Transaction<'_>, src: &Doc, kind: &str, fy: &str, number: i64, 
             no += 1;
             tx.execute(
                 "INSERT INTO sales_line (id, doc_id, part_id, line_no, product_id, qty, free_qty, unit, gst_mode, gst_rate_bp, list_rate_paise,
-                    rate_paise, discount_bp, scheme_id, scheme_text, price_changed_by, price_changed_at, price_reason, amount_paise, note)
+                    rate_paise, discount_bp, scheme_id, scheme_text, price_changed_by, price_changed_at, price_reason, phone_price, amount_paise, note)
                  SELECT ?1, ?2, ?3, ?4, product_id, qty, free_qty, unit, gst_mode, gst_rate_bp, list_rate_paise, rate_paise, discount_bp,
-                    scheme_id, scheme_text, price_changed_by, price_changed_at, price_reason, amount_paise, note
+                    scheme_id, scheme_text, price_changed_by, price_changed_at, price_reason, phone_price, amount_paise, note
                  FROM sales_line WHERE id = ?5",
                 params![new_id(), id, pid, no, l.id],
             )?;
@@ -1838,6 +2214,9 @@ pub async fn doc_action(
             s.store.write(|tx| {
                 let acc = Access::load(tx, &ctx)?;
                 let d = visible_doc(tx, &acc, &id)?;
+                if matches!(action.as_str(), "submit" | "approve" | "close") && b.version.is_none() {
+                    return Err(ApiError::BadRequest("send the version you are acting on".into()));
+                }
                 if b.version.is_some_and(|v| v != d.version) {
                     return Err(ApiError::Conflict("someone else changed this document. Open it again to see the latest.".into()));
                 }
@@ -1874,7 +2253,6 @@ pub async fn doc_action(
                                 updated_by = ?2, version = version + 1 WHERE id = ?1",
                             params![id, me, now, note],
                         )?;
-                        detail["approval_reasons"] = json!(d.approval_reasons);
                     }
                     "convert" => {
                         let to = b.to.as_deref().unwrap_or("");
@@ -1892,10 +2270,18 @@ pub async fn doc_action(
                         if d.parts.iter().all(|p| p.lines.is_empty()) {
                             return Err(ApiError::BadRequest("add the products to the enquiry first".into()));
                         }
+                        if let Some(name) = d.unpriced() {
+                            return Err(ApiError::BadRequest(format!("enter a rate for {name}")));
+                        }
                         let today = books::india_today(now);
                         let fy = fy_of(&today).unwrap_or_default();
                         let number = next_number(tx, &d.org, to, &fy)?;
-                        let new = copy_doc(tx, &d, to, &fy, number, 0, Some(&id), &today, &me, now)?;
+                        // An expired quotation may still become an order, which then waits for approval.
+                        let reasons: Vec<Value> = match &d.valid_until {
+                            Some(v) if to == "order" && d.expired(&today) => vec![reason_expired(v)],
+                            _ => vec![],
+                        };
+                        let new = copy_doc(tx, &acc, &d, to, &fy, number, 0, Some(&id), &today, &reasons, &me, now)?;
                         set(if k == "enquiry" { "quoted" } else { "accepted" })?;
                         ctx.audit(tx, "sales.doc_created", "sales_doc", Some(&new), json!({ "kind": to, "label": label(to, &fy, number, 0), "from": d.label() }))?;
                         detail["to"] = json!(new);
@@ -1913,7 +2299,7 @@ pub async fn doc_action(
                             params![d.org, d.fy, d.number],
                             |r| r.get(0),
                         )?;
-                        let new = copy_doc(tx, &d, "quotation", &d.fy, d.number, rev, d.source_id.as_deref(), &d.doc_date, &me, now)?;
+                        let new = copy_doc(tx, &acc, &d, "quotation", &d.fy, d.number, rev, d.source_id.as_deref(), &d.doc_date, &[], &me, now)?;
                         tx.execute(
                             "UPDATE sales_doc SET replaced_by = ?2, updated_at = ?3, updated_by = ?4, version = version + 1 WHERE id = ?1",
                             params![id, new, now, me],
@@ -1987,20 +2373,11 @@ pub async fn doc_action(
         .await
 }
 
+fn reason_expired(date: &str) -> Value {
+    reason(None, "quotation_expired", json!({ "date": date }))
+}
+
 // ---------- linking Tally invoices ----------
-
-fn voucher_types(c: &Connection, ws: &str, base: &str) -> rusqlite::Result<Vec<String>> {
-    let mut v: Vec<String> = c
-        .prepare("SELECT name FROM tally_master WHERE workspace_id = ?1 AND kind = 'voucher_type' AND deleted_in_tally = 0 AND parent = ?2")?
-        .query_map(params![ws, base], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    v.push(base.to_string());
-    Ok(v)
-}
-
-fn base_type(kind: &str) -> &'static str {
-    if kind == "return" { "Credit Note" } else { "Sales" }
-}
 
 fn voucher_items(c: &Connection, ws: &str, guid: &str) -> rusqlite::Result<Vec<Value>> {
     c.prepare("SELECT item, ABS(qty), unit, rate_paise, ABS(amount_paise) FROM tally_voucher_item WHERE workspace_id = ?1 AND voucher_guid = ?2 ORDER BY line_no")?
@@ -2092,6 +2469,9 @@ pub async fn decide_invoice(State(state): State<AppState>, ctx: WsCtx, Path((_ws
     if !matches!(b.decision.as_str(), "confirm" | "reject") {
         return Err(ApiError::BadRequest("decide confirm or reject".into()));
     }
+    if b.voucher_guid.is_empty() || b.voucher_guid.len() > 100 || b.part_id.len() > 64 {
+        return Err(ApiError::BadRequest("that Tally voucher is not valid".into()));
+    }
     let me = ctx.auth.user_id.clone();
     state
         .db(move |s| {
@@ -2108,28 +2488,19 @@ pub async fn decide_invoice(State(state): State<AppState>, ctx: WsCtx, Path((_ws
                 if !d.linkable() {
                     return Err(ApiError::Conflict(format!("Tally vouchers cannot be linked to this {} while it is {}", d.kind, d.status)));
                 }
+                let exists: bool = tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM tally_voucher WHERE workspace_id = ?1 AND guid = ?2)",
+                    params![p.ws, b.voucher_guid],
+                    |r| r.get(0),
+                )?;
+                if !exists {
+                    return Err(ApiError::BadRequest("that voucher is not in this company's Tally copy".into()));
+                }
                 let prev: Option<String> = tx
                     .query_row("SELECT status FROM sales_voucher_link WHERE part_id = ?1 AND voucher_guid = ?2", params![p.id, b.voucher_guid], |r| r.get(0))
                     .optional()?;
                 let status = if b.decision == "confirm" {
-                    let v: Option<(String, Option<String>, bool, bool, bool)> = tx
-                        .query_row(
-                            "SELECT voucher_type, party, is_cancelled, is_optional, deleted_in_tally FROM tally_voucher WHERE workspace_id = ?1 AND guid = ?2",
-                            params![p.ws, b.voucher_guid],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-                        )
-                        .optional()?;
-                    let (vtype, party, cancelled, optional, deleted) = v.ok_or_else(|| ApiError::BadRequest("that voucher is not in this company's Tally copy".into()))?;
-                    if cancelled || optional || deleted {
-                        return Err(ApiError::BadRequest("that voucher is cancelled, optional or deleted in Tally".into()));
-                    }
-                    if !voucher_types(tx, &p.ws, base_type(&d.kind))?.contains(&vtype) {
-                        return Err(ApiError::BadRequest(format!("a {vtype} voucher cannot be linked here; it must be {}", base_type(&d.kind))));
-                    }
-                    let ledger = party_ledger_name(tx, &p.ws, &p.party_id)?;
-                    if ledger.is_none() || ledger != party {
-                        return Err(ApiError::BadRequest(format!("that voucher is for another party, not {}", p.party_name)));
-                    }
+                    check_voucher(tx, &p.ws, &b.voucher_guid, base_type(&d.kind), &p.party_id, &p.party_name)?;
                     let elsewhere: bool = tx.query_row(
                         "SELECT EXISTS (SELECT 1 FROM sales_voucher_link WHERE workspace_id = ?1 AND voucher_guid = ?2 AND status = 'confirmed' AND part_id <> ?3)",
                         params![p.ws, b.voucher_guid, p.id],
@@ -2175,7 +2546,8 @@ pub async fn pending(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<
         .db(move |s| {
             s.store.read(|c| {
                 let acc = Access::load(c, &ctx)?;
-                let mut stock = Stock::default();
+                let mut stock = Stock::new(&acc.org);
+                let mut docs: HashMap<String, (String, String)> = HashMap::new();
                 let mut rows = Vec::new();
                 for co in &acc.cos {
                     let ws = &co.ctx.workspace_id;
@@ -2187,21 +2559,24 @@ pub async fn pending(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<
                     let parts = load_parts(
                         c,
                         &format!(
-                            "pt.workspace_id = ?1 AND pt.doc_id IN (SELECT id FROM sales_doc WHERE kind = 'order' AND status = 'confirmed') AND {}",
+                            "pt.workspace_id = ?1 AND pt.doc_id IN (SELECT id FROM sales_doc WHERE organisation_id = ?2 AND kind = 'order' AND status = 'confirmed') AND {}",
                             ps.sql()
                         ),
-                        ws,
+                        &[ws, &acc.org],
                     )?;
                     for p in &parts {
                         if q.party_id.as_deref().is_some_and(|x| !x.is_empty() && x != p.party_id) {
                             continue;
                         }
-                        let (kind, fy, number, revision, date): (String, String, i64, i64, String) = c.query_row(
-                            "SELECT d.kind, d.fy, d.number, d.revision, d.doc_date FROM sales_doc d JOIN sales_doc_part pt ON pt.doc_id = d.id WHERE pt.id = ?1",
-                            [&p.id],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-                        )?;
-                        let doc_id: String = c.query_row("SELECT doc_id FROM sales_doc_part WHERE id = ?1", [&p.id], |r| r.get(0))?;
+                        if !docs.contains_key(&p.doc_id) {
+                            let row: (String, String, i64, i64, String) = c.query_row(
+                                "SELECT kind, fy, number, revision, doc_date FROM sales_doc WHERE id = ?1",
+                                [&p.doc_id],
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                            )?;
+                            docs.insert(p.doc_id.clone(), (label(&row.0, &row.1, row.2, row.3), row.4));
+                        }
+                        let (doc_label, date) = docs[&p.doc_id].clone();
                         let inv = invoiced(c, p)?;
                         for l in &p.lines {
                             if q.product_id.as_deref().is_some_and(|x| !x.is_empty() && x != l.product_id) {
@@ -2213,8 +2588,8 @@ pub async fn pending(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<
                                 continue;
                             }
                             rows.push(json!({
-                                "doc_id": doc_id,
-                                "label": label(&kind, &fy, number, revision),
+                                "doc_id": p.doc_id,
+                                "label": doc_label,
                                 "doc_date": date,
                                 "company": { "id": ws, "name": co.name },
                                 "party": { "id": p.party_id, "name": p.party_name },
@@ -2235,4 +2610,20 @@ pub async fn pending(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<
             })
         })
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rate_with_gst_keeps_every_paisa() {
+        // 100 units at 2,831.99 with 18% GST: 2,83,199.00 with GST in all, 2,39,999.15 before.
+        let before = amount_of(283_199, "with", Some(1800), 100_000, 0);
+        assert_eq!(before, 23_999_915);
+        assert_eq!(before + div_round(before as i128 * 1800, 10_000), 28_319_900);
+        assert_eq!(amount_of(240_000, "before", Some(1800), 2_500, 1000), 540_000);
+        assert_eq!(fy_of("2027-03-31").as_deref(), Some("26-27"));
+        assert_eq!(fy_of("2027-04-01").as_deref(), Some("27-28"));
+    }
 }
