@@ -7,7 +7,8 @@
 #   * the database key is checked against the copied database before anything is switched;
 #   * if any step fails, the old server is started again exactly as before.
 #
-# Exit codes: 0 moved, 10 nothing to move, 1 failed (old setup left running).
+# Exit codes: 0 moved, 10 no old data found, 11 the service already has its own data
+# (moved before), 1 failed (old setup left running).
 
 param(
     [Parameter(Mandatory = $true)][string]$ServerExe,
@@ -23,6 +24,27 @@ function Log([string]$m) {
     Add-Content -LiteralPath $LogFile -Value $line -Encoding UTF8
 }
 
+# Turns a value written in the old start script into a plain path: strips quotes and PowerShell
+# back-ticks, and fills in $variables set earlier in the same script and $env: variables.
+function Resolve-ScriptValue([string]$v, [hashtable]$vars) {
+    if (-not $v) { return $null }
+    $v = $v.Trim() -replace '`', ''
+    $v = $v.Trim('"', "'", ' ', ',')
+    for ($i = 0; $i -lt 5; $i++) {
+        $v = [regex]::Replace($v, '\$\{?env:(\w+)\}?', { param($m) [Environment]::GetEnvironmentVariable($m.Groups[1].Value) })
+        $v = [regex]::Replace($v, '\$\{?(\w+)\}?', { param($m)
+                $n = $m.Groups[1].Value
+                if ($vars.ContainsKey($n)) { $vars[$n] } else { $m.Value } })
+    }
+    $v = [Environment]::ExpandEnvironmentVariables($v)
+    if ($v -match '\$') { return $null }   # something we could not fill in
+    return $v
+}
+
+function Test-DataDir([string]$d) {
+    return ($d -and (Test-Path -LiteralPath (Join-Path $d 'db\office.vkdb')))
+}
+
 function Find-OldSetup {
     $found = [ordered]@{ Task = $null; Script = $null; DataDir = $null; KeyFile = $null }
     $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
@@ -34,22 +56,51 @@ function Find-OldSetup {
             if ($m.Success) { $found.Script = $m.Groups[1].Value }
         }
     }
-    $sources = @()
+
+    # 1. The old server that is running now: its command line holds the real data folder.
+    $procs = Get-CimInstance Win32_Process -Filter "Name='vahikosha-server.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.ExecutablePath -ne $ServerExe }
+    foreach ($p in $procs) {
+        $m = [regex]::Match([string]$p.CommandLine, '(?i)--data-dir\s+(?:"([^"]+)"|(\S+))')
+        if ($m.Success) {
+            $d = if ($m.Groups[1].Success) { $m.Groups[1].Value } else { $m.Groups[2].Value }
+            Log "running old server $($p.ProcessId) uses data folder: $d"
+            if (-not $found.DataDir -and (Test-DataDir $d)) { $found.DataDir = $d }
+        }
+    }
+
+    # 2. The old start script, with its $variables filled in.
     if ($found.Script -and (Test-Path -LiteralPath $found.Script)) {
-        $sources += (Get-Content -LiteralPath $found.Script -Raw)
+        $src = Get-Content -LiteralPath $found.Script -Raw
+        $vars = @{}
+        foreach ($m in [regex]::Matches($src, '(?m)^\s*\$(\w+)\s*=\s*([''"])([^''"\r\n]*)\2\s*$')) {
+            $vars[$m.Groups[1].Value] = Resolve-ScriptValue $m.Groups[3].Value $vars
+        }
+        if (-not $found.DataDir) {
+            # "--data-dir", "`"$base\data`""   or   --data-dir "$base\data"   or   --data-dir C:\x
+            $m = [regex]::Match($src, '(?i)--data-dir[''"]?\s*,?\s*(?:"`"([^`"]+)`""|"([^"]+)"|''([^'']+)''|(\S+))')
+            if ($m.Success) {
+                $raw = $null
+                foreach ($g in 1..4) { if (-not $raw -and $m.Groups[$g].Success) { $raw = $m.Groups[$g].Value } }
+                $d = Resolve-ScriptValue $raw $vars
+                Log "start script data folder: $raw -> $d"
+                if (Test-DataDir $d) { $found.DataDir = $d }
+            }
+        }
+        $m = [regex]::Match($src, '(?i)VK_DB_KEY_FILE[''"]?\s*[=,]\s*([''"])([^''"]+)\1')
+        if ($m.Success) {
+            $k = Resolve-ScriptValue $m.Groups[2].Value $vars
+            Log "start script key file: $($m.Groups[2].Value) -> $k"
+            if ($k -and (Test-Path -LiteralPath $k)) { $found.KeyFile = $k }
+        }
     }
-    foreach ($s in $sources) {
-        $m = [regex]::Match($s, '(?i)--data-dir[''"\s]+([^''"\r\n]+?)[''"]?(\s|\r|\n|$)')
-        if ($m.Success) { $found.DataDir = [Environment]::ExpandEnvironmentVariables($m.Groups[1].Value.Trim()) }
-        $m = [regex]::Match($s, '(?i)VK_DB_KEY_FILE[''"]?\s*[=,]\s*[''"]([^''"]+)[''"]')
-        if ($m.Success) { $found.KeyFile = [Environment]::ExpandEnvironmentVariables($m.Groups[1].Value.Trim()) }
-    }
+
+    # 3. The places the hand-made setup used, newest database first.
     if (-not $found.DataDir) {
-        # The places the hand-made setup used, newest database first.
         $candidates = @(
             (Join-Path $env:LOCALAPPDATA 'Vahikosha-test\data'),
             (Join-Path $env:LOCALAPPDATA 'Packages\Claude_pzs8sxrjxfjjc\LocalCache\Local\Vahikosha-test\data')
-        ) | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'db\office.vkdb') }
+        ) | Where-Object { Test-DataDir $_ }
         $found.DataDir = $candidates |
             Sort-Object { (Get-Item -LiteralPath (Join-Path $_ 'db\office.vkdb')).LastWriteTime } -Descending |
             Select-Object -First 1
@@ -88,8 +139,20 @@ if (-not $old.DataDir -or -not (Test-Path -LiteralPath (Join-Path $old.DataDir '
     exit 10
 }
 if (Test-Path -LiteralPath (Join-Path $NewDataDir 'db\office.vkdb')) {
-    Log "the service already has data in $NewDataDir; not moving anything"
-    exit 10
+    if (Test-Path -LiteralPath (Join-Path $NewDataDir 'setup-code.sha256')) {
+        # An empty server that was never set up (the setup code is still waiting): set it aside.
+        $aside = Join-Path $NewDataDir "unused-empty-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+        New-Item -ItemType Directory -Force -Path $aside | Out-Null
+        foreach ($p in @('db', 'keys', 'tls', 'setup-code.sha256')) {
+            $t = Join-Path $NewDataDir $p
+            if (Test-Path -LiteralPath $t) { Move-Item -LiteralPath $t -Destination $aside }
+        }
+        Log "the new server had only an empty, never-set-up database; set aside in $aside"
+    }
+    else {
+        Log "the service already has its own data in $NewDataDir; not moving anything"
+        exit 11
+    }
 }
 
 try {
