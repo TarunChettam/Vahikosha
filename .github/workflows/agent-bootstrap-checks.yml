@@ -40,5 +40,4 @@ jobs:
           test -f docs/agents/WORKFLOW.md
           echo "Agent configuration files are present."
 
-# Bootstrap hygiene only, not application CI. Add verified lint, typecheck,
-# test and build jobs after inspecting the repository's actual manifests.
+# Bootstrap hygiene only. Application tests, type check and build run in ci.yml.
