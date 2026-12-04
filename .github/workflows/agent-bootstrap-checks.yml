@@ -1,0 +1,44 @@
+name: Agent Bootstrap Checks
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-bootstrap-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  repository-hygiene:
+    name: Repository hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check whitespace errors
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git diff --check "${{ github.event.pull_request.base.sha }}" "${{ github.sha }}"
+          else
+            git diff --check HEAD^ HEAD
+          fi
+
+      - name: Check agent instruction files
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f CLAUDE.md
+          test -f .github/copilot-instructions.md
+          test -d .claude/agents
+          test -d .github/agents
+          test -f docs/agents/WORKFLOW.md
+          echo "Agent configuration files are present."
+
+# Bootstrap hygiene only, not application CI. Add verified lint, typecheck,
+# test and build jobs after inspecting the repository's actual manifests.
