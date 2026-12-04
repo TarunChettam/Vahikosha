@@ -24,6 +24,8 @@ pub struct Master {
     pub master_id: i64,
     pub alter_id: i64,
     pub closing: String,
+    /// Ledgers: opening balance as Tally writes it ("-5000.00" is debit); empty for none.
+    pub opening: String,
     pub gstin: Option<String>,
     pub opening_bill: Option<(String, String, String)>,
     /// Stock items: closing quantity as Tally writes it (" 10 Nos" when unset).
@@ -117,6 +119,7 @@ impl Model {
             master_id: self.next_id,
             alter_id: alter,
             closing: String::new(),
+            opening: String::new(),
             gstin: None,
             opening_bill: None,
             qty: None,
@@ -532,6 +535,9 @@ fn master_xml(x: &Master, flavor: Flavor) -> String {
             if let Some(a) = &x.alias {
                 let more: String = x.more_aliases.iter().map(|m| format!("<NAME>{}</NAME>", esc(m))).collect();
                 s.push_str(&format!("<LANGUAGENAME.LIST><NAME.LIST TYPE=\"String\"><NAME>{}</NAME><NAME>{}</NAME>{more}</NAME.LIST></LANGUAGENAME.LIST>", esc(&x.name), esc(a)));
+            }
+            if !x.opening.is_empty() {
+                s.push_str(&format!("<OPENINGBALANCE TYPE=\"Amount\">{}</OPENINGBALANCE>", x.opening));
             }
             s.push_str(&format!("<CLOSINGBALANCE TYPE=\"Amount\">{}</CLOSINGBALANCE><ISBILLWISEON TYPE=\"Logical\">Yes</ISBILLWISEON>", x.closing));
             if let Some(g) = &x.gstin {

@@ -859,6 +859,7 @@ pub fn party_view(c: &Connection, org: &str, all: &[Company], id: &str) -> ApiRe
             "company": co.tag(),
             "party": { "id": pid, "name": name, "gstin": gstin, "phone": phone },
             "sees_balances": sees(&money_scope),
+            "ledger": ledger,
         });
         if let (true, Some(scope), Some(ledger)) = (sees(&money_scope), money_scope.as_ref(), ledger.as_deref()) {
             let bills = books::open_bills(c, co.id(), scope, None, Some(ledger), &today)?;
