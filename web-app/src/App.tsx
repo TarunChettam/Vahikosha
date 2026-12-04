@@ -99,6 +99,7 @@ export function App() {
             if (o.must_change_password) setStage({ name: "change-password", password, next: o });
             else afterLogin(o);
           }}
+          // Locking on Back keeps every saved item; only the key goes until the next unlock.
           onOffline={canOffline ? () => setStage({ name: "offline-unlock" }) : undefined}
         />
       );
@@ -111,6 +112,6 @@ export function App() {
     case "offline-unlock":
       return <OfflineUnlock login={status.link?.last_login_id ?? ""} unlock={offline.unlock} onUnlocked={() => setStage({ name: "offline" })} onBack={() => setStage({ name: "sign-in" })} />;
     case "offline":
-      return <OfflineDesk onBack={async () => { await offline.lock(); setStage({ name: "sign-in" }); }} backLabel="Sign in" />;
+      return <OfflineDesk login={status.link?.last_login_id ?? null} onBack={async () => { await offline.lock(); setStage({ name: "sign-in" }); }} backLabel="Sign in" />;
   }
 }

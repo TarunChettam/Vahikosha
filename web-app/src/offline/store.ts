@@ -10,6 +10,10 @@
 
 import { flushOutbox, FlushResult, OutboxItem, SentItem, withItem, withoutItem } from "./outbox";
 import type { SalesPack } from "./salesPack";
+import { createSignal } from "./sync";
+
+/** Fired when the offline copy has just been opened (after sign-in, or with the password). */
+export const unlocked = createSignal<string>();
 
 const DB = "vk-offline";
 const STORE = "kv";
@@ -126,6 +130,7 @@ export async function prepare(login: string, password: string): Promise<void> {
         if ((await open_(key, { iv: meta.iv, data: meta.check })) === CHECK) {
           live = { login: l, key };
           await put("session", live);
+          unlocked.emit(l);
           return;
         }
       } catch {
@@ -136,6 +141,7 @@ export async function prepare(login: string, password: string): Promise<void> {
       const old = await get<Blob_>(`data:${l}`);
       if (old) await put(`locked:${l}:${Date.now()}`, { meta, data: old });
       await del(`data:${l}`);
+      await del(`pending:${l}`);
       await delPrefix(`thumb:${l}:`);
     }
     const salt = crypto.getRandomValues(new Uint8Array(16));
@@ -144,13 +150,15 @@ export async function prepare(login: string, password: string): Promise<void> {
     await put(`meta:${l}`, { salt: [...salt], iv: check.iv, check: check.data });
     live = { login: l, key };
     await put("session", live);
+    unlocked.emit(l);
   } catch {
     live = null; // Offline work is a convenience; sign-in goes on without it.
   }
 }
 
-/** With no signal: unlock with the password. */
-export async function unlock(login: string, password: string): Promise<boolean> {
+/** Unlock with the password: with no signal, or signed in while the copy was locked. `keep`
+ *  keeps the key until sign-out, as after a sign-in. A wrong password changes nothing. */
+export async function unlock(login: string, password: string, keep = false): Promise<boolean> {
   const l = norm(login);
   const meta = await get<Meta>(`meta:${l}`);
   if (!meta) return false;
@@ -161,6 +169,8 @@ export async function unlock(login: string, password: string): Promise<boolean> 
     return false;
   }
   live = { login: l, key };
+  if (keep) await put("session", live).catch(() => undefined);
+  unlocked.emit(l);
   return true;
 }
 
@@ -169,6 +179,22 @@ async function current(): Promise<{ login: string; key: CryptoKey } | null> {
   const s = await get<{ login: string; key: CryptoKey }>("session").catch(() => undefined);
   live = s ?? null;
   return live;
+}
+
+export const sameLogin = (a: string | null | undefined, b: string | null | undefined) => !!a && !!b && norm(a) === norm(b);
+
+/** Is the offline copy open for this person (not someone else who used this phone)? */
+export async function unlockedFor(login: string | null | undefined): Promise<boolean> {
+  return sameLogin((await current())?.login, login);
+}
+
+/** What waits in the outbox, readable while the copy is locked: only the counts are kept in the
+ *  clear (never what was written), so a locked phone can still say "work waiting to send". */
+export type Pending = { waiting: number; refused: number };
+export async function pendingCount(login: string | null | undefined): Promise<Pending> {
+  if (!login) return { waiting: 0, refused: 0 };
+  const v = await get<Pending>(`pending:${norm(login)}`).catch(() => undefined);
+  return v ?? { waiting: 0, refused: 0 };
 }
 
 /** Who the open offline copy belongs to (null when locked). */
@@ -253,6 +279,8 @@ async function save(d: OfflineData) {
   const c = await current();
   if (!c) throw new Error("Offline work is locked. Sign in again.");
   await put(`data:${c.login}`, await seal(c.key, JSON.stringify(d)));
+  const refused = d.outbox.filter((x) => x.error).length;
+  await put(`pending:${c.login}`, { waiting: d.outbox.length - refused, refused } satisfies Pending).catch(() => undefined);
 }
 
 // One change at a time, so two quick saves never lose each other.

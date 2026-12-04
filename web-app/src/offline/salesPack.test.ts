@@ -111,12 +111,30 @@ describe("the offline form becomes the request the server takes", () => {
     expect(body.parts).toEqual([{
       workspace_id: "ws1", party_id: "ganesh", invoice_guid: null,
       lines: [
-        { product_id: "fan", qty: 5_000, rate_paise: 240_000, gst_mode: "before", discount_bp: 500, note: null },
-        { product_id: "bulb", qty: 10_000, rate_paise: 5_500, gst_mode: "before", price_reason: "Festival offer", note: null },
+        { product_id: "fan", qty: 5_000, rate_paise: 240_000, gst_mode: "before", phone_list_rate_paise: 240_000, discount_bp: 500, note: null },
+        { product_id: "bulb", qty: 10_000, rate_paise: 5_500, gst_mode: "before", phone_list_rate_paise: 6_000, price_reason: "Festival offer", note: null },
       ],
     }]);
     // 5 fans at 2,400 less 5% = 11,400; 10 bulbs at 55 = 550; GST 18%.
     expect(offlineTotals(d, draftQuotes(pack(c), d), toPaise)).toEqual({ before_gst: 1_195_000, gst: 215_100, with_gst: 1_410_100, missing: 0 });
+  });
+
+  it("a rate typed by hand is final: the scheme's discount does not come off it", () => {
+    const c = co({ schemes: [scheme({ id: "disc", party_id: "ganesh", product_id: "fan", kind: "discount", discount_bp: 500, text: "Scheme: 5% off" })] });
+    const d = orderFor(ganesh, [{ product: fan, qty: "1", rate: "2300" }]);
+    const line = offlineInput(pack(c), d, toPaise).parts[0]!.lines[0]!;
+    expect(line).toEqual({ product_id: "fan", qty: 1_000, rate_paise: 230_000, gst_mode: "before", phone_list_rate_paise: 240_000, note: null });
+    expect(offlineTotals(d, draftQuotes(pack(c), d), toPaise).before_gst).toBe(230_000);
+    // Typing the list rate itself is not a change: the discount stays.
+    const same = orderFor(ganesh, [{ product: fan, qty: "1", rate: "2400" }]);
+    expect(offlineInput(pack(c), same, toPaise).parts[0]!.lines[0]).toMatchObject({ discount_bp: 500 });
+    expect(offlineTotals(same, draftQuotes(pack(c), same), toPaise).before_gst).toBe(228_000);
+  });
+
+  it("no price on the phone: the typed rate goes with no list rate to compare", () => {
+    const d = orderFor(ganesh, [{ product: { ...fan, id: "nothing" }, qty: "1", rate: "100" }]);
+    const c = co({ products: [...co().products, { ...fan, id: "nothing", name: "New" }] });
+    expect(offlineInput(pack(c), d, toPaise).parts[0]!.lines[0]).toEqual({ product_id: "nothing", qty: 1_000, rate_paise: 10_000, gst_mode: "before", note: null });
   });
 
   it("covers several companies: the linked party is used, and a company without prices gets no rate", () => {
@@ -124,7 +142,7 @@ describe("the offline form becomes the request the server takes", () => {
     d.parties.vam = { id: "shree", name: "Shree Metals" };
     const body = offlineInput(pack(), d, toPaise);
     expect(body.parts.map((p) => [p.workspace_id, p.party_id])).toEqual([["ws1", "lakshmi"], ["vam", "shree"]]);
-    expect(body.parts[0]!.lines[0]).toMatchObject({ rate_paise: 283_200, gst_mode: "with" });
+    expect(body.parts[0]!.lines[0]).toMatchObject({ rate_paise: 283_200, gst_mode: "with", phone_list_rate_paise: 283_200 });
     expect(body.parts[1]!.lines[0]).toEqual({ product_id: "bolt", qty: 2_000, note: null });
     expect(offlineTotals(d, draftQuotes(pack(), d), toPaise).missing).toBe(1);
   });

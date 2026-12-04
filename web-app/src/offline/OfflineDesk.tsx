@@ -8,18 +8,25 @@ import { SearchBox, useDebounced } from "../ui/list";
 import { dmy, qty, rupees } from "../ui/money";
 import { autoAllocate } from "../shell/pages/money/Entries";
 import { inr, toPaise, todayIso } from "../shell/pages/money/shared";
-import { addToOutbox, CataloguePack, CatProduct, currentLogin, getThumb, load, lockedCount, OfflineData, offlinePrice, OutboxItem, PackParty, removeFromOutbox, unlockOld } from "./store";
+import { addToOutbox, CataloguePack, CatProduct, currentLogin, getThumb, hasData, isUnlocked, load, lockedCount, unlock, unlockedFor, OfflineData, offlinePrice, OutboxItem, PackParty, removeFromOutbox, unlockOld } from "./store";
 import { cleared } from "./outbox";
 import { OfflineSales } from "./OfflineSales";
 
-export function OfflineDesk({ onBack, backLabel }: { onBack?: () => void; backLabel?: string }) {
+export function OfflineDesk({ onBack, backLabel, login, initialView }: { onBack?: () => void; backLabel?: string; login?: string | null; initialView?: "parties" | "sales" | "catalogue" }) {
   const [data, setData] = useState<OfflineData | null>(null);
+  // Saved work that is locked (the key goes at sign-out): never shown as "nothing saved".
+  const [locked, setLocked] = useState<boolean | null>(null);
   const [q, setQ] = useState("");
   const [party, setParty] = useState<PackParty | null>(null);
   const [mode, setMode] = useState<"receipt" | "note">("receipt");
-  const [view, setView] = useState<"parties" | "sales" | "catalogue">("parties");
+  const [view, setView] = useState<"parties" | "sales" | "catalogue">(initialView ?? "parties");
   const [fixing, setFixing] = useState<OutboxItem | null>(null);
-  const reload = () => load().then(setData);
+  const reload = async () => {
+    const open = login ? await unlockedFor(login) : await isUnlocked();
+    const saved = !open && (await hasData(login ?? (await currentLogin())));
+    setLocked(saved);
+    setData(open ? await load() : { pack: null, outbox: [] });
+  };
   useEffect(() => void reload(), []);
   // Refresh now and then: the outbox empties itself in the background when the phone is online.
   useEffect(() => {
@@ -32,7 +39,18 @@ export function OfflineDesk({ onBack, backLabel }: { onBack?: () => void; backLa
     return (data?.pack?.parties ?? []).filter((p) => !t || p.name.toLowerCase().includes(t) || (p.phone ?? "").includes(t)).slice(0, 60);
   }, [data, q]);
 
-  if (!data) return <Loading label="Opening offline work" />;
+  if (!data || locked === null) return <Loading label="Opening offline work" />;
+  if (locked && login) {
+    return (
+      <div className="page">
+        <PageHeader title="Working offline" actions={onBack ? <Button icon="back" onClick={onBack}>{backLabel ?? "Back"}</Button> : undefined} />
+        <Banner tone="warning" title="Locked: enter your password to see saved work">
+          Work saved on this phone is kept, locked with your password. Nothing has been lost.
+        </Banner>
+        <PasswordUnlock login={login} label="Open saved work" onOpened={() => void reload()} />
+      </div>
+    );
+  }
   const pack = data.pack;
   const cat = data.catalogue ?? null;
   const sales = data.sales ?? null;
@@ -247,6 +265,30 @@ function Outbox({ data, onChange, onFix }: { data: OfflineData; onChange: () => 
         </>
       ) : null}
     </Card>
+  );
+}
+
+/** Open the locked offline copy with the password, while signed in or not. A wrong password
+ *  changes nothing. */
+export function PasswordUnlock({ login, label, onOpened }: { login: string; label: string; onOpened: () => void }) {
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  return (
+    <form className="filters" onSubmit={async (e) => {
+      e.preventDefault();
+      setBusy(true);
+      setError(null);
+      const ok = await unlock(login, password, true).catch(() => false);
+      setBusy(false);
+      if (!ok) return setError("That password does not open the offline work on this phone.");
+      setPassword("");
+      onOpened();
+    }}>
+      <TextInput type="password" autoComplete="current-password" aria-label="Your password" placeholder="Your password" value={password} onChange={(e) => setPassword(e.target.value)} />
+      <Button type="submit" variant="primary" size="sm" busy={busy}>{label}</Button>
+      {error ? <span className="field-error" role="alert">{error}</span> : null}
+    </form>
   );
 }
 

@@ -9,10 +9,11 @@ import { dmy, qty, rupees } from "../../../ui/money";
 import type { Perm } from "../../session";
 import { useSession } from "../../session";
 import type { Freshness } from "../Tally";
-import { KIND, PROGRESS, STATUS, reasonText } from "./logic";
+import { KIND, PROGRESS, STATUS, reasonText, replacedLabel } from "./logic";
 import type { DocSummary, FreeStock as FreeStockT, Progress } from "./types";
 
-export function StatusBadge({ status, expired }: { status: DocSummary["status"]; expired?: boolean }) {
+export function StatusBadge({ status, expired, replaced }: { status: DocSummary["status"]; expired?: boolean; replaced?: string | null }) {
+  if (replaced) return <Badge tone="neutral">{replaced}</Badge>;
   if (expired) return <Badge tone="warning">Expired</Badge>;
   const [label, tone] = STATUS[status] ?? [status, "neutral"];
   return <Badge tone={tone}>{label}</Badge>;
@@ -37,7 +38,7 @@ export function FreeStock({ f, unit, want }: { f: FreeStockT | null | undefined;
   const short = want != null && f.free_qty != null && want > Math.max(0, f.free_qty);
   return (
     <span className="free-stock">
-      <span className="num">{f.free_qty == null ? "Not in Tally" : `${qty(f.free_qty, unit)} free`}</span>
+      <span className="num">{f.free_qty == null ? "Not in Tally" : f.free_qty < 0 ? `${qty(-f.free_qty, unit)} short` : `${qty(f.free_qty, unit)} free`}</span>
       <span title={`Tally copy: ${label}, last synced ${when}`}><Badge tone={tone}>{label}</Badge></span>
       {short ? <Badge tone="warning">Short: will stay pending</Badge> : null}
     </span>
@@ -51,6 +52,8 @@ export function Money({ paise }: { paise: number | null | undefined }) {
 
 /** The documents of a list: a dense table on a PC, cards on a phone. */
 export function DocRows({ docs, onOpen, showReasons }: { docs: DocSummary[]; onOpen: (id: string) => void; showReasons?: boolean }) {
+  const labels = new Map(docs.map((d) => [d.id, d.label]));
+  const replaced = (d: DocSummary) => replacedLabel(d.replaced_by, d.replaced_by ? labels.get(d.replaced_by) : null);
   return (
     <>
       <div className="table-wrap sales-table">
@@ -62,7 +65,8 @@ export function DocRows({ docs, onOpen, showReasons }: { docs: DocSummary[]; onO
           </thead>
           <tbody>
             {docs.map((d) => (
-              <tr key={d.id} className="row-link" tabIndex={0} onClick={() => onOpen(d.id)} onKeyDown={(k) => k.key === "Enter" && onOpen(d.id)}>
+              <tr key={d.id} className="row-link" tabIndex={0} role="link" aria-label={`Open ${KIND[d.kind].one.toLowerCase()} ${d.label}, ${[...new Set(d.parties)].join(", ")}`}
+                onClick={() => onOpen(d.id)} onKeyDown={(k) => (k.key === "Enter" || k.key === " ") && (k.preventDefault(), onOpen(d.id))}>
                 <td>
                   <span className="cell-main mono">{d.label}</span>
                   <div className="cell-sub">{KIND[d.kind].one}{d.offline ? " · from a phone offline" : ""}</div>
@@ -75,7 +79,7 @@ export function DocRows({ docs, onOpen, showReasons }: { docs: DocSummary[]; onO
                 </td>
                 <td>{d.companies.filter(Boolean).join(", ")}</td>
                 <td className="num-col"><Money paise={d.totals?.with_gst} /></td>
-                <td><div className="badge-stack"><StatusBadge status={d.status} expired={d.expired} /><ProgressBadge p={d.progress} status={d.status} /></div></td>
+                <td><div className="badge-stack"><StatusBadge status={d.status} expired={d.expired} replaced={replaced(d)} /><ProgressBadge p={d.progress} status={d.status} /></div></td>
               </tr>
             ))}
           </tbody>
@@ -92,7 +96,7 @@ export function DocRows({ docs, onOpen, showReasons }: { docs: DocSummary[]; onO
               <span className="cell-main">{[...new Set(d.parties)].join(", ") || "—"}</span>
               <span className="cell-sub">{dmy(d.doc_date)} · {d.companies.filter(Boolean).join(", ")}</span>
               {showReasons && d.approval_reasons.length ? <span className="cell-sub">{d.approval_reasons.map(reasonText).join(" · ")}</span> : null}
-              <span className="badge-stack"><StatusBadge status={d.status} expired={d.expired} /><ProgressBadge p={d.progress} status={d.status} /></span>
+              <span className="badge-stack"><StatusBadge status={d.status} expired={d.expired} replaced={replaced(d)} /><ProgressBadge p={d.progress} status={d.status} /></span>
             </button>
           </li>
         ))}
@@ -159,6 +163,7 @@ export function CompanyProductPicker({ ws, onPick, autoFocus, label = "Product" 
     <div className="search picker">
       <Icon name="search" size={16} />
       <input id={id} className="input" role="combobox" aria-label={label} aria-expanded={hits.length > 0} aria-controls={`${id}-list`} autoComplete="off" autoFocus={autoFocus}
+        aria-autocomplete="list" aria-activedescendant={hits[active] ? `${id}-opt-${active}` : undefined}
         placeholder="Type a product name, other name or barcode" value={q} onChange={(e) => setQ(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === "ArrowDown") (e.preventDefault(), setActive((a) => Math.min(hits.length - 1, a + 1)));
@@ -168,7 +173,7 @@ export function CompanyProductPicker({ ws, onPick, autoFocus, label = "Product" 
       {hits.length ? (
         <ul id={`${id}-list`} role="listbox" className="search-results">
           {hits.map((h, i) => (
-            <li key={h.id} role="option" aria-selected={i === active} className="search-hit" onMouseDown={(e) => (e.preventDefault(), pick(h))}>
+            <li key={h.id} id={`${id}-opt-${i}`} role="option" aria-selected={i === active} className="search-hit" onMouseDown={(e) => (e.preventDefault(), pick(h))}>
               <span className="cell-main">{h.name}</span>
               {h.brand ? <span className="cell-sub">{h.brand}</span> : null}
             </li>

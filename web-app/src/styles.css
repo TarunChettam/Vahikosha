@@ -245,6 +245,9 @@ button.chip { border: 0; cursor: pointer; }
 button.chip:hover { filter: brightness(0.97); }
 .table .num-col { text-align: right; }
 .row-link { cursor: pointer; }
+/* Keyboard focus on a row: a 2px ring inside the row, so the table border does not hide it. */
+.row-link:focus-visible { outline: var(--vk-border-focus) solid var(--vk-color-focus); outline-offset: -3px; }
+.row-link:focus-visible td { background: var(--vk-color-selected); }
 .row-link:hover td { background: var(--vk-color-surface-sunken); }
 .profile-btn { display: inline-flex; align-items: center; gap: var(--vk-space-2); border: 0; background: transparent; cursor: pointer; padding: 4px 8px; border-radius: var(--vk-radius-sm); }
 .profile-btn:hover { background: var(--vk-color-surface-sunken); }
@@ -636,11 +639,47 @@ a.btn { text-decoration: none; }
   .line-main > .btn { grid-column: 3; grid-row: 1; justify-self: end; align-self: start; min-height: var(--vk-size-touch-target-min); min-width: var(--vk-size-touch-target-min); }
   .line-info, .line-changed { padding-left: 0; }
   .add-line { grid-template-columns: minmax(0, 1fr); }
-  .sales-total-bar, .save-bar.sales-total-bar { position: sticky; bottom: 0; margin: 0 calc(-1 * var(--vk-space-4)); border-radius: 0; flex-direction: row; align-items: center; gap: var(--vk-space-2); padding: var(--vk-space-2) var(--vk-space-4); }
+  .sales-total-bar, .save-bar.sales-total-bar { position: sticky; bottom: 0; margin: 0; border-radius: var(--vk-radius-md); flex-direction: row; align-items: center; gap: var(--vk-space-2); padding: var(--vk-space-2) var(--vk-space-4); }
   .sales-total-bar .total-bar-sums { flex: 1 1 100%; gap: 2px var(--vk-space-3); }
   .sales-total-bar .total-bar-sums .cell-sub, .sales-total-bar .bar-cancel { display: none; }
   .save-bar.sales-total-bar .filters { flex: 1 1 100%; flex-direction: row; }
   .sales-total-bar .filters .btn { flex: 1; min-height: var(--vk-size-touch-target-min); }
   .part-totals { justify-content: flex-start; }
   .totals-kv { margin-left: 0; }
+}
+
+/* Phase 5a QA: returns' invoice, "not this one" list. */
+.part-invoice { display: flex; flex-wrap: wrap; gap: var(--vk-space-1) var(--vk-space-2); align-items: center; margin-bottom: var(--vk-space-3); }
+.rejected { border-top: var(--vk-border-thin) solid var(--vk-color-border); padding-top: var(--vk-space-2); }
+.rejected summary { cursor: pointer; font: var(--vk-type-label); color: var(--vk-color-text-muted); min-height: 32px; display: flex; align-items: center; }
+.rejected summary:focus-visible { outline: var(--vk-border-focus) solid var(--vk-color-focus); outline-offset: 2px; }
+.sales-form-page, .sales-form > *, .line-card, .line-card > *, .line-main > * { min-width: 0; }
+
+@media (max-width: 900px) {
+  /* The order form never scrolls sideways on a phone. */
+  .sales-form-page { overflow-x: clip; }
+  .line-details-inline .table-wrap { max-width: 100%; }
+
+  /* Document lines become one stacked card per line: product on top, then label / value rows. */
+  .doc-lines { border: 0; background: transparent; overflow: visible; }
+  .doc-lines table, .doc-lines tbody, .doc-lines tr, .doc-lines td { display: block; width: 100%; }
+  .doc-lines thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  .doc-lines tr { border: var(--vk-border-thin) solid var(--vk-color-border); border-radius: var(--vk-radius-sm); background: var(--vk-color-surface); padding: var(--vk-space-2) var(--vk-space-3); margin-bottom: var(--vk-space-2); }
+  .doc-lines tbody tr:hover { background: var(--vk-color-surface); }
+  .doc-lines td { height: auto; border: 0; padding: 4px 0; text-align: right; }
+  .doc-lines td.line-cell-product { text-align: left; padding-bottom: var(--vk-space-2); }
+  .doc-lines td[data-label] { display: flex; justify-content: space-between; align-items: baseline; gap: var(--vk-space-3); flex-wrap: wrap; }
+  .doc-lines td[data-label]::before { content: attr(data-label); color: var(--vk-color-text-muted); font: var(--vk-type-caption); text-align: left; }
+  .doc-lines td[data-label] > * { margin-left: auto; }
+  .doc-lines .col-gst, .doc-lines .col-stock { display: flex; }
+
+  /* Touch targets: at least 44px on a phone. Desktop stays dense. */
+  .btn, .btn-sm, .icon-btn, .tab, .search .input, .input, .select, .segmented button { min-height: var(--vk-size-touch-target-min); }
+  .icon-btn { min-width: var(--vk-size-touch-target-min); }
+  .link-btn { min-height: var(--vk-size-touch-target-min); display: inline-flex; align-items: center; }
+  .check { min-height: var(--vk-size-touch-target-min); align-items: center; }
+  .check input { width: 22px; height: 22px; margin: 0; }
+  .dialog-footer .btn { flex: 1; }
+  .picked .btn, .line-changed .btn { min-height: var(--vk-size-touch-target-min); }
+  .rejected summary { min-height: var(--vk-size-touch-target-min); }
 }

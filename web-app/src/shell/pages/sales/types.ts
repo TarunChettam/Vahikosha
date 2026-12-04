@@ -24,6 +24,8 @@ export type DocSummary = {
   doc_date: string; valid_until: string | null; expired: boolean; follow_up_on: string | null;
   companies: (string | null)[]; parties: string[]; totals: Totals | null;
   salesperson: Ref | null; created_by: Ref; created_at: number; offline: boolean; approval_reasons: ApprovalReason[]; version: number;
+  /** The ID of the newer revision or document that replaced this one. */
+  replaced_by?: string | null;
 };
 
 export type FreeStock = { tally_qty: number | null; on_orders_qty: number; free_qty: number | null; freshness: Freshness };
@@ -46,6 +48,8 @@ export type InvoiceLink = {
 export type DocPart = {
   id: string; company: Ref; party: { id: string; name: string }; invoice_guid: string | null; sees_prices: boolean;
   lines: DocLine[]; totals: Totals | null; tally_invoice_made: boolean; links: InvoiceLink[];
+  /** Returns: the Tally invoice the goods came on. `missing` when it is no longer in the Tally data. */
+  invoice?: { guid: string; number: string | null; date: string | null; amount_paise: number | null; missing?: boolean } | null;
 };
 
 /** A linked document; `visible` false (label null) when this person may not open it. */
@@ -106,5 +110,7 @@ export type InvoiceSuggestion = {
 };
 export type Invoices = {
   doc_id: string; label: string; kind: Kind; status: DocStatus; freshness_note: string;
-  parts: { part_id: string; company: Ref; party: { id: string; name: string }; ledger: string | null; links: InvoiceLink[]; suggestions: InvoiceSuggestion[]; can_decide: boolean }[];
+  parts: { part_id: string; company: Ref; party: { id: string; name: string }; ledger: string | null; links: InvoiceLink[]; suggestions: InvoiceSuggestion[]; can_decide: boolean;
+    /** Vouchers someone marked "Not this one"; they can still be linked after all. */
+    rejected?: { voucher_guid: string; number: string | null; date: string | null; amount_paise: number | null; decided_by_name: string | null; decided_at: number }[] }[];
 };

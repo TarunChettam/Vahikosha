@@ -200,6 +200,19 @@ export function lineRate(l: Pick<DraftLine, "rate">, q: OfflineQuote | null, toP
   return typed ?? q?.list_rate_paise ?? null;
 }
 
+/** Did the person type a rate other than the list (or slab) rate? Then that rate is final: the
+ *  scheme's discount does not come off it (its free quantity still applies), as on the server. */
+export function typedRate(l: Pick<DraftLine, "rate">, q: OfflineQuote | null, toPaise: (s: string) => number | null): boolean {
+  if (!l.rate.trim()) return false;
+  const r = toPaise(l.rate);
+  return r != null && r !== (q?.list_rate_paise ?? null);
+}
+
+/** The discount a line gets: the scheme's, unless the rate was typed by hand. */
+export function lineDiscount(l: Pick<DraftLine, "rate">, q: OfflineQuote | null, toPaise: (s: string) => number | null): number {
+  return !q || typedRate(l, q, toPaise) ? 0 : q.discount_bp;
+}
+
 export function offlineTotals(d: Draft, quotes: Record<string, OfflineQuote | null>, toPaise: (s: string) => number | null): TotalsT & { missing: number } {
   const rows: { before: number; gst: number }[] = [];
   let missing = 0;
@@ -211,7 +224,7 @@ export function offlineTotals(d: Draft, quotes: Record<string, OfflineQuote | nu
       missing++;
       continue;
     }
-    rows.push(lineMoney(rate, q.gst_mode, q.gst_rate_bp, n, q.discount_bp));
+    rows.push(lineMoney(rate, q.gst_mode, q.gst_rate_bp, n, lineDiscount(l, q, toPaise)));
   }
   return { ...sumTotals(rows), missing };
 }
@@ -235,10 +248,11 @@ export function offlineProblems(pack: SalesPack, d: Draft, toPaise: (s: string) 
   return out;
 }
 
-/** The request body for POST /sales/docs, sent later with offline:true. The phone's rate goes
- *  with every line the person can price (the rate they saw is the one the party was told); the
- *  server keeps it and sends the order for approval when it differs from its own. Without
- *  prices.view the server prices the line. */
+/** The request body for POST /sales/docs, sent later with offline:true. Every line the person
+ *  can price carries the rate it goes with and `phone_list_rate_paise`, the rate the phone's copy
+ *  gave before any change. The server then tells a deliberate change (kept, no approval) from a
+ *  price list that changed since the copy was saved (kept, the order waits for approval). A typed
+ *  rate is final: no scheme discount on top. Without prices.view the server prices the line. */
 export function offlineInput(pack: SalesPack, d: Draft, toPaise: (s: string) => number | null) {
   const quotes = draftQuotes(pack, d);
   // A company with a party and no products (the party picked first, products added elsewhere) is
@@ -254,12 +268,14 @@ export function offlineInput(pack: SalesPack, d: Draft, toPaise: (s: string) => 
         .map((l) => {
           const q = quotes[l.key] ?? null;
           const rate = q?.sees_prices ? lineRate(l, q, toPaise) : null;
-          const typed = !!l.rate.trim() && rate != null && rate !== q?.list_rate_paise;
+          const typed = rate != null && typedRate(l, q, toPaise);
+          const discount = rate != null ? lineDiscount(l, q, toPaise) : 0;
           return {
             product_id: l.product!.id,
             qty: parseQty(l.qty) ?? 0,
             ...(rate != null ? { rate_paise: rate, gst_mode: q!.gst_mode } : {}),
-            ...(rate != null && q!.discount_bp > 0 ? { discount_bp: q!.discount_bp } : {}),
+            ...(rate != null && q!.list_rate_paise != null ? { phone_list_rate_paise: q!.list_rate_paise } : {}),
+            ...(discount > 0 ? { discount_bp: discount } : {}),
             ...(typed && l.reason.trim() ? { price_reason: l.reason.trim() } : {}),
             note: l.note.trim() || null,
           };

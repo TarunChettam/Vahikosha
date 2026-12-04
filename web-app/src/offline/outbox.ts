@@ -76,6 +76,19 @@ export function classify(e: unknown): "retry" | "refused" {
   return "refused";
 }
 
+/** The words kept with a refused item: the server's own message (e.g. "Lakshmi Stores is archived
+ *  in Vahikosha…"), never a bare "not found". */
+export function refusalText(e: unknown): string {
+  const err = (e ?? {}) as ApiError;
+  const msg = (err.message ?? "").trim();
+  const bare = !msg || /^(not found|forbidden|conflict|bad request|error)$/i.test(msg);
+  if (!bare) return msg;
+  if (err.status === 404) return "Vahikosha could not find the party or a product for you. It may have been given to someone else, or removed.";
+  if (err.status === 403) return "Your role cannot do this in that company any more. Ask your Owner.";
+  if (err.status === 409) return "Vahikosha already has something with this ID. Check Sales & Orders before sending it again.";
+  return msg || "Vahikosha did not accept it";
+}
+
 /** Add an item, or replace the one with the same ID (a fixed item keeps its place: its time). */
 export function withItem(d: OutboxData, item: OutboxItem): OutboxData {
   const others = d.outbox.filter((x) => x.id !== item.id);
@@ -168,7 +181,7 @@ async function run(store: Store, api: Api, opts: FlushOptions): Promise<FlushRes
       out.refused++;
       await store.update((d) => ({
         ...d,
-        outbox: d.outbox.map((x) => (x.id === it.id ? { ...x, error: err.message || "Vahikosha did not accept it", error_code: err.code, next_at: undefined } : x)),
+        outbox: d.outbox.map((x) => (x.id === it.id ? { ...x, error: refusalText(err), error_code: err.code, next_at: undefined } : x)),
       }));
     }
   }

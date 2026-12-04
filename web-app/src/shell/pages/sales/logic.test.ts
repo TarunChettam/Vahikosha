@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { toPaise } from "../money/shared";
 import {
-  Draft, LineQuote, docToDraft, isDateError, draftProblems, draftToInput, draftTotals, emptyDraft, groupByCompany, historyText, lineMoney,
+  Draft, LineQuote, docToDraft, isDateError, lineDiscount, replacedLabel, draftProblems, draftToInput, draftTotals, emptyDraft, groupByCompany, historyText, lineMoney,
   parsePercent, parseQty, priceChanged, qtyText, rateText, shortBy,
 } from "./logic";
 import type { Doc } from "./types";
@@ -113,7 +113,26 @@ describe("prices that stay on this order", () => {
   });
 });
 
+describe("a rate typed by hand is final", () => {
+  it("does not take the scheme's discount off a typed rate", () => {
+    const sq = q(162_000, { discount_bp: 500 });
+    expect(lineDiscount({ rate: "" }, sq, toPaise)).toBe(500);
+    expect(lineDiscount({ rate: "1620" }, sq, toPaise)).toBe(500);
+    expect(lineDiscount({ rate: "1600" }, sq, toPaise)).toBe(0);
+    // 24 Ltr at 1,600 typed: 38,400 before GST, no 5% off
+    const t = draftTotals([line("1", "A", "24", "1600")], { "1": sq }, toPaise);
+    expect(t.before_gst).toBe(3_840_000);
+    // 24 Ltr at the list 1,620 with the scheme's 5% off: 36,936
+    expect(draftTotals([line("1", "A", "24")], { "1": sq }, toPaise).before_gst).toBe(3_693_600);
+  });
+});
+
 describe("other helpers", () => {
+  it("labels a replaced quotation", () => {
+    expect(replacedLabel("x", "QT/26-27/0004-R1")).toBe("Replaced by -R1");
+    expect(replacedLabel("x", null)).toBe("Replaced");
+    expect(replacedLabel(null, "QT/26-27/0004-R1")).toBeNull();
+  });
   it("short stock stays pending, never blocks", () => {
     expect(shortBy(15_000, 12_000)).toBe(3000);
     expect(shortBy(5000, 12_000)).toBe(0);
@@ -126,7 +145,8 @@ describe("other helpers", () => {
     expect(isDateError("bad_request", "add at least one product")).toBe(false);
   });
   it("words the history", () => {
-    expect(historyText("sales.doc_submitted", { status: "waiting_approval", approval_reasons: [] })).toBe("Sent on: Waiting for approval");
+    expect(historyText("sales.doc_submitted", { status: "waiting_approval", approval_reasons: [] })).toBe("Sent for approval");
+    expect(historyText("sales.doc_submitted", { status: "confirmed" })).toBe("Sent on: Confirmed");
     expect(historyText("sales.doc_cancelled", { reason: "Party asked", note: null })).toBe("Cancelled: Party asked");
   });
   it("puts a saved draft back in the form with its changed prices", () => {

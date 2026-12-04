@@ -371,7 +371,7 @@ function LineCard({ line: l, n, kind, anchorPath, party, cos, quote, active, onA
         ) : null}
         <div className="line-field line-amount">
           <span className="line-label">Amount</span>
-          <span className="num cell-main">{q?.sees_prices && n3 != null && (typed ?? q.list_rate_paise) != null ? inr(estimate(typed ?? q.list_rate_paise!, q, n3)) : "—"}</span>
+          <span className="num cell-main">{q?.sees_prices && n3 != null && (typed ?? q.list_rate_paise) != null ? inr(estimate(typed ?? q.list_rate_paise!, q, n3, changed)) : "—"}</span>
         </div>
         <Button size="sm" variant="ghost" icon="delete" aria-label={`Remove line ${n}`} onClick={(e) => (e.stopPropagation(), onRemove())} />
       </div>
@@ -380,7 +380,7 @@ function LineCard({ line: l, n, kind, anchorPath, party, cos, quote, active, onA
         {quote?.error ? <span className="field-error"><Icon name="status-danger" size={16} />{quote.error}</span> : null}
         {q ? (
           <>
-            {q.sees_prices && q.price ? <span className="cell-sub">List {q.list_rate_paise != null ? inr(q.list_rate_paise) : "—"} · {FROM_LABEL[q.price.from]}{q.price.list ? ` (${q.price.list.name})` : ""}{q.discount_bp ? ` · ${percent(q.discount_bp)} off` : ""}</span> : null}
+            {q.sees_prices && q.price ? <span className="cell-sub">List {q.list_rate_paise != null ? inr(q.list_rate_paise) : "—"} · {FROM_LABEL[q.price.from]}{q.price.list ? ` (${q.price.list.name})` : ""}{q.discount_bp ? (changed ? ` · scheme ${percent(q.discount_bp)} off not applied: rate typed by hand` : ` · ${percent(q.discount_bp)} off`) : ""}</span> : null}
             {noPrice ? <Badge tone="warning">No price for this party yet: enter a rate</Badge> : null}
             {!q.sees_prices && kind !== "enquiry" ? <span className="cell-sub">Priced by the office's price list.</span> : null}
             {kind !== "return" ? <FreeStock f={q.free_stock} unit={q.product.unit} /> : null}
@@ -403,8 +403,9 @@ function LineCard({ line: l, n, kind, anchorPath, party, cos, quote, active, onA
   );
 }
 
-function estimate(rate: number, q: Quote, n3: number) {
-  return lineMoney(rate, q.gst_mode ?? "before", q.product.gst_rate_bp, n3, q.discount_bp ?? 0).before;
+function estimate(rate: number, q: Quote, n3: number, typedByHand: boolean) {
+  // Same sums as the server; a rate typed by hand gets no scheme discount on top (logic.lineDiscount).
+  return lineMoney(rate, q.gst_mode ?? "before", q.product.gst_rate_bp, n3, typedByHand ? 0 : q.discount_bp ?? 0).before;
 }
 
 // ---------- the details of the line in focus ----------

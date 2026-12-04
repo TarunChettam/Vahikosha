@@ -11,7 +11,7 @@ import { inr, toPaise, todayIso } from "../shell/pages/money/shared";
 import { Draft, DraftParty, emptyDraft, groupByCompany, lineKey, lineMoney, parseQty } from "../shell/pages/sales/logic";
 import { cleared, OutboxItem } from "./outbox";
 import {
-  aboveMrp, draftQuotes, findCompany, invoiceProducts, lineRate, offlineProblems, offlineTotals, OfflineQuote, outboxItemFor, packAge,
+  aboveMrp, draftQuotes, findCompany, invoiceProducts, lineDiscount, lineRate, offlineProblems, offlineTotals, OfflineQuote, outboxItemFor, packAge,
   PackCompany, PackParty, PackProduct, SalesPack,
 } from "./salesPack";
 import { addToOutbox, removeFromOutbox } from "./store";
@@ -129,7 +129,12 @@ function OfflineDocForm({ pack, initial, createdAt, note, replaces, onDone, onCa
   }
 
   return (
-    <div className="stack">
+    <div
+      className="stack"
+      onKeyDown={(e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === "Enter") (e.preventDefault(), void save());
+      }}
+    >
       <Card title={`${replaces ? "Fix" : "New"} ${isReturn ? "return request" : "order"} · ${firstParty?.name ?? ""}`}
         actions={onCancel ? <Button size="sm" variant="ghost" onClick={() => (d.lines.length && !window.confirm("Leave without saving? What you typed here will be lost.") ? undefined : onCancel())}>Other party</Button> : <Button size="sm" variant="ghost" onClick={onDone}>Back</Button>}>
         <div className="form">
@@ -138,7 +143,7 @@ function OfflineDocForm({ pack, initial, createdAt, note, replaces, onDone, onCa
           {problems.length ? <Banner tone="danger" title="Before saving"><ul className="reason-list">{problems.map((p) => <li key={p}>{p}</li>)}</ul></Banner> : null}
           {error ? <Banner tone="danger">{error}</Banner> : null}
           <div className="form-row">
-            <Field label="Date" hint="More than 7 days back needs an Owner or Accountant when it is sent.">{(p) => <TextInput {...p} type="date" value={d.doc_date} onChange={(e) => set((x) => ({ ...x, doc_date: e.target.value }))} />}</Field>
+            <Field label="Date" hint="The day it was written. An order that reaches Vahikosha more than 7 days later waits for approval.">{(p) => <TextInput {...p} type="date" value={d.doc_date} onChange={(e) => set((x) => ({ ...x, doc_date: e.target.value }))} />}</Field>
           </div>
           {isReturn ? (
             <Field label="Why the goods are returned" hint="For example: damaged in transport, wrong shade sent.">
@@ -156,7 +161,7 @@ function OfflineDocForm({ pack, initial, createdAt, note, replaces, onDone, onCa
           <section key={part.company_id} className="card part-edit" aria-label={`${co.name} lines`}>
             <header className="part-edit-head">
               <h2 className="card-title">{sellCos.length > 1 || parts.length > 1 ? co.name : "Products"}</h2>
-              {i > 0 || !part.party ? (
+              {i > 0 || !part.party || replaces ? (
                 <PartyChoice co={co} value={part.party} hint={firstParty && !part.party ? `No party in ${co.name} is linked to ${firstParty.name} on this phone. Pick it here.` : undefined}
                   onChange={(p) => set((x) => ({ ...x, parties: { ...x.parties, [co.id]: p } }))} />
               ) : null}
@@ -209,7 +214,7 @@ function OfflineDocForm({ pack, initial, createdAt, note, replaces, onDone, onCa
           ) : <span className="cell-sub">{d.lines.length} line{d.lines.length === 1 ? "" : "s"} · number given when sent</span>}
         </div>
         <div className="filters">
-          <Button variant="primary" icon="approve" busy={busy} onClick={() => void save()}>Save on this phone</Button>
+          <Button variant="primary" icon="approve" busy={busy} onClick={() => void save()} title="Ctrl+Enter">Save on this phone</Button>
         </div>
       </div>
     </div>
@@ -266,6 +271,7 @@ function OfflineLine({ n, co, product, kind, qtyText, rate, reason, name, quote:
   const n3 = parseQty(qtyText);
   const r = lineRate({ rate }, q, toPaise);
   const typed = !!rate.trim() && r != null && r !== q?.list_rate_paise;
+  const disc = lineDiscount({ rate }, q, toPaise);
   const unit = product?.unit ?? null;
   const fs = product?.free_stock;
   const short = kind === "order" && fs?.free_qty != null && n3 != null && n3 + (q?.free_qty ?? 0) > Math.max(0, fs.free_qty);
@@ -293,7 +299,7 @@ function OfflineLine({ n, co, product, kind, qtyText, rate, reason, name, quote:
         ) : null}
         <div className="line-field line-amount">
           <span className="line-label">Amount</span>
-          <span className="num cell-main">{q?.sees_prices && n3 != null && r != null ? inr(lineMoney(r, q.gst_mode, q.gst_rate_bp, n3, q.discount_bp).before) : "—"}</span>
+          <span className="num cell-main">{q?.sees_prices && n3 != null && r != null ? inr(lineMoney(r, q.gst_mode, q.gst_rate_bp, n3, disc).before) : "—"}</span>
         </div>
         <Button size="sm" variant="ghost" icon="delete" aria-label={`Remove line ${n}`} onClick={onRemove} />
       </div>
@@ -301,7 +307,8 @@ function OfflineLine({ n, co, product, kind, qtyText, rate, reason, name, quote:
         {q?.sees_prices ? (
           <span className="cell-sub">
             {q.list_rate_paise != null ? `List ${inr(q.list_rate_paise)}${q.price_from ? ` · ${q.price_from}` : ""}` : null}
-            {q.discount_bp ? ` · ${percent(q.discount_bp)} off` : ""}
+            {disc ? ` · ${percent(disc)} off` : ""}
+            {typed && q.discount_bp ? ` · ${q.scheme?.text ?? "Scheme"} not applied: rate typed by hand` : ""}
           </span>
         ) : q ? <span className="cell-sub">Priced by the office's price list when sent.</span> : null}
         {q?.sees_prices && q.list_rate_paise == null && !rate.trim() ? <Badge tone="warning">No price on this phone: enter a rate, or the office prices it when sent</Badge> : null}

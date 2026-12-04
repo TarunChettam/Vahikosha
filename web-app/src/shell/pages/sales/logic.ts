@@ -71,8 +71,9 @@ const HISTORY_LABEL: Record<string, string> = {
 
 /** One history row as a sentence head, e.g. "Sent on: Waiting for approval". */
 export function historyText(action: string, detail: Record<string, unknown> | null): string {
-  const head = HISTORY_LABEL[action] ?? action.replace(/^sales\./, "").replace(/_/g, " ");
   const d = detail ?? {};
+  if (action === "sales.doc_submitted" && d.status === "waiting_approval") return "Sent for approval";
+  const head = HISTORY_LABEL[action] ?? action.replace(/^sales\./, "").replace(/_/g, " ");
   const bits: string[] = [];
   if (action === "sales.doc_submitted" && typeof d.status === "string") bits.push(STATUS[d.status as DocStatus]?.[0] ?? d.status);
   if (typeof d.label === "string") bits.push(d.label);
@@ -208,6 +209,30 @@ export function priceChanged(l: Pick<DraftLine, "rate">, q: LineQuote | null | u
   return r != null && r !== (q?.list_rate_paise ?? null);
 }
 
+/** The discount a line gets. A rate typed by hand that differs from the list (or scheme) rate is
+ *  final: the scheme's discount is not taken off it again (the server does the same). */
+export function lineDiscount(l: Pick<DraftLine, "rate">, q: LineQuote, toPaise: (s: string) => number | null): number {
+  return priceChanged(l, q, toPaise) ? 0 : q.discount_bp;
+}
+
+/** Why an order waits, as a short heading per kind (the full sentence comes from the server). */
+export const REASON_KIND: Record<string, string> = {
+  credit_limit: "Over the credit limit",
+  overdue: "Bill overdue",
+  phone_price: "Price list changed since the phone's copy",
+  mrp: "Priced above MRP",
+  quotation_expired: "Quotation expired",
+  backdated: "Written on the phone N days before it reached the server",
+  other: "Needs approval",
+};
+
+/** "Replaced by -R1": a revised quotation's chip; null when it is not replaced. */
+export function replacedLabel(replacedBy: string | null | undefined, label: string | null | undefined): string | null {
+  if (!replacedBy) return null;
+  const rev = label?.match(/-R\d+$/)?.[0];
+  return rev ? `Replaced by ${rev}` : label ? `Replaced by ${label}` : "Replaced";
+}
+
 /** Estimated totals of the form from the quotes it has. Lines without a quote or price are left out. */
 export function draftTotals(lines: DraftLine[], quotes: Record<string, LineQuote | null | undefined>, toPaise: (s: string) => number | null): TotalsT & { missing: number } {
   const rows: { before: number; gst: number }[] = [];
@@ -221,7 +246,7 @@ export function draftTotals(lines: DraftLine[], quotes: Record<string, LineQuote
       missing++;
       continue;
     }
-    rows.push(lineMoney(rate, q.gst_mode, q.gst_rate_bp, n, q.discount_bp));
+    rows.push(lineMoney(rate, q.gst_mode, q.gst_rate_bp, n, lineDiscount(l, q, toPaise)));
   }
   return { ...sumTotals(rows), missing };
 }

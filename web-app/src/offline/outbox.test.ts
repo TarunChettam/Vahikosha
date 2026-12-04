@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { backoffMs, BACKOFF_MAX_MS, classify, cleared, due, flushOutbox, OutboxData, OutboxItem, pathFor, requestBody } from "./outbox";
+import { backoffMs, BACKOFF_MAX_MS, classify, cleared, refusalText, due, flushOutbox, OutboxData, OutboxItem, pathFor, requestBody } from "./outbox";
 
 const item = (id: string, created_at: number, over: Partial<OutboxItem> = {}): OutboxItem => ({
   id, type: "sales_doc", kind: "order", workspace_id: "ws1", party: { id: "p1", name: "Lakshmi Stores" }, body: { kind: "order", submit: true, parts: [] }, created_at, ...over,
@@ -166,6 +166,21 @@ describe("refused items stay until the person acts", () => {
     // Fixed (or "Try again"): the refusal is cleared, the ID and the time stay.
     const fixed = cleared({ ...st.get().outbox[0]!, attempts: 3, next_at: 9, last_problem: "x" });
     expect(fixed).toEqual(item("bad", 1));
+  });
+
+  it("keeps the server's own words (archived party, product no longer sold), never a bare 'not found'", async () => {
+    const st = memStore({ outbox: [item("a", 1), item("b", 2), item("c", 3)] });
+    const answers: Record<string, unknown> = {
+      a: { status: 409, code: "party_archived", message: "Lakshmi Stores is archived in Vahikosha. Unarchive it or choose another party." },
+      b: { status: 409, code: "product_unavailable", message: "Ceiling Fan is no longer sold in Demo Traders." },
+      c: { status: 404, code: "not_found", message: "not found" },
+    };
+    await flushOutbox(st, async (_m, _p, b) => Promise.reject(answers[(b as { id: string }).id]), { now: () => 1 });
+    const err = Object.fromEntries(st.get().outbox.map((x) => [x.id, [x.error_code, x.error]]));
+    expect(err.a).toEqual(["party_archived", "Lakshmi Stores is archived in Vahikosha. Unarchive it or choose another party."]);
+    expect(err.b).toEqual(["product_unavailable", "Ceiling Fan is no longer sold in Demo Traders."]);
+    expect(err.c![1]).toMatch(/could not find the party or a product/);
+    expect(refusalText({ status: 403, message: "" })).toMatch(/Your role/);
   });
 
   it("keeps a conflict (ID already used) as a refusal, never as a new document", async () => {

@@ -124,13 +124,15 @@ function Docs({ kind, fixedStatus, onOpen, onNew, showReasons }: { kind: Kind; f
           ) : null}
         </div>
       </div>
-      <DocListBody list={list} kind={kind} onOpen={onOpen} onNew={onNew} showReasons={showReasons} filtered={!!dq || status !== (fixedStatus ?? "active") || !!company} waiting={!!fixedStatus} />
+      <DocListBody list={list} kind={kind} onOpen={onOpen} onNew={onNew} showReasons={showReasons} filtered={!!dq || status !== (fixedStatus ?? "active") || !!company} waiting={!!fixedStatus} hideReplaced={status === "draft"} />
     </div>
   );
 }
 
-function DocListBody({ list, kind, onOpen, onNew, showReasons, filtered, waiting }: {
+function DocListBody({ list, kind, onOpen, onNew, showReasons, filtered, waiting, hideReplaced }: {
   list: ReturnType<typeof useLoad<DocList>>; kind: Kind; onOpen: (id: string) => void; onNew?: (k: Kind) => void; showReasons?: boolean; filtered?: boolean; waiting?: boolean;
+  /** The Draft filter: a quotation replaced by a revision is not a draft any more. */
+  hideReplaced?: boolean;
 }) {
   if (list.error) {
     return (
@@ -140,7 +142,7 @@ function DocListBody({ list, kind, onOpen, onNew, showReasons, filtered, waiting
     );
   }
   if (!list.data) return <Loading label={`Loading ${KIND[kind].many.toLowerCase()}`} />;
-  const d = list.data;
+  const d = hideReplaced ? { ...list.data, docs: list.data.docs.filter((x) => !x.replaced_by) } : list.data;
   if (!d.docs.length) {
     return (
       <EmptyState icon={KIND[kind].icon} title={waiting ? "No order is waiting for approval" : filtered ? `No ${KIND[kind].many.toLowerCase()} match` : `No ${KIND[kind].many.toLowerCase()} yet`}
@@ -228,7 +230,8 @@ function PendingLines({ onOpen }: { onOpen: (id: string) => void }) {
               </thead>
               <tbody>
                 {rows.map((l) => (
-                  <tr key={l.line_id} className="row-link" tabIndex={0} onClick={() => onOpen(l.doc_id)} onKeyDown={(k) => k.key === "Enter" && onOpen(l.doc_id)}>
+                  <tr key={l.line_id} className="row-link" tabIndex={0} role="link" aria-label={`Open order ${l.label}: ${l.product.name} for ${l.party.name}`}
+                    onClick={() => onOpen(l.doc_id)} onKeyDown={(k) => (k.key === "Enter" || k.key === " ") && (k.preventDefault(), onOpen(l.doc_id))}>
                     <td><span className="cell-main mono">{l.label}</span><div className="cell-sub">{dmy(l.doc_date)}</div></td>
                     <td><div className="cell-main">{l.party.name}</div><div className="cell-sub">{l.company.name}</div></td>
                     <td>{l.product.name}</td>

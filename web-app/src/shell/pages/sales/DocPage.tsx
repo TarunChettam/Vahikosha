@@ -9,7 +9,7 @@ import { dmy, percent, qty, rupees } from "../../../ui/money";
 import { useSession } from "../../session";
 import { useLoad } from "../../useLoad";
 import { inr } from "../money/shared";
-import { KIND, historyText, reasonText } from "./logic";
+import { KIND, historyText, reasonText, replacedLabel } from "./logic";
 import { FreeStock, Money, ProgressBadge, StatusBadge } from "./shared";
 import type { Doc, DocPart, Invoices } from "./types";
 
@@ -95,7 +95,7 @@ export function DocPage({ id, onBack, onOpen, onEdit }: { id: string; onBack: ()
         }
       />
       <div className="badge-stack">
-        <StatusBadge status={d.status} expired={d.expired} />
+        <StatusBadge status={d.status} expired={d.expired} replaced={replacedLabel(d.replaced_by?.id, d.replaced_by?.label)} />
         <ProgressBadge p={d.progress} status={d.status} />
         {d.offline ? <Badge tone="info">Made on a phone offline</Badge> : null}
         {d.parts.length > 1 ? <Badge>{d.parts.length} companies</Badge> : null}
@@ -105,7 +105,13 @@ export function DocPage({ id, onBack, onOpen, onEdit }: { id: string; onBack: ()
       {d.status === "waiting_approval" ? (
         <Banner tone="warning" title="Waiting for approval" action={c.approve ? <Button size="sm" variant="primary" icon="approve" onClick={() => setAsking("approve")}>Approve</Button> : undefined}>
           <ul className="reason-list">{d.approval_reasons.map((r, i) => <li key={i}>{reasonText(r)}</li>)}</ul>
-          {!c.approve ? <p className="cell-sub">The Owner or an Accountant approves it. Nothing is needed from you.</p> : null}
+          {!c.approve ? (
+            <p className="cell-sub">
+              {s.can("sales", "approve") || d.hidden_parts > 0
+                ? "Approving needs someone who can open every company on this order (the Owner, or an Accountant in all of them)."
+                : "The Owner or an Accountant approves it. Nothing is needed from you."}
+            </p>
+          ) : null}
         </Banner>
       ) : null}
       {d.approved_by ? <Banner tone="success">Approved by {d.approved_by.name} on {formatDateTime(d.approved_at)}{d.approval_note ? `: ${d.approval_note}` : ""}.</Banner> : null}
@@ -138,7 +144,7 @@ export function DocPage({ id, onBack, onOpen, onEdit }: { id: string; onBack: ()
 
       {d.notes ? <Card title="Notes"><p className="pre-wrap">{d.notes}</p></Card> : null}
 
-      {(d.kind === "order" || d.kind === "return") && !["draft", "cancelled"].includes(d.status) ? <InvoicesPanel doc={d} onChanged={() => void doc.reload()} /> : null}
+      {(d.kind === "order" || d.kind === "return") && !["draft", "cancelled"].includes(d.status) ? <InvoicesPanel key={`${d.status}|${d.version}`} doc={d} onChanged={() => void doc.reload()} /> : null}
 
       <Card title="History">
         {d.history.length ? (
@@ -186,21 +192,31 @@ function PartCard({ p, d }: { p: DocPart; d: Doc }) {
       actions={<span className="cell-sub">Party: <button type="button" className="link-btn" onClick={() => p.company.id === s.workspaceId ? s.openParty(p.party.id) : s.openCompany(p.company.id, "parties", { party: p.party.id })}>{p.party.name}</button></span>}
       className="part-card"
     >
-      <div className="table-wrap">
+      {d.kind === "return" && p.invoice ? (
+        p.invoice.missing || !p.invoice.number ? (
+          <p className="cell-sub part-invoice"><Icon name="status-warning" size={16} /> Tally invoice no longer found in Tally data.</p>
+        ) : (
+          <p className="part-invoice">
+            <Icon name="sales-invoice" size={16} /> Goods came on Tally invoice <span className="cell-main">{p.invoice.number}</span>
+            {p.invoice.date ? `, ${longDate(p.invoice.date)}` : ""}{p.invoice.amount_paise != null ? `, ${inr(Math.abs(p.invoice.amount_paise))}` : ""}
+          </p>
+        )
+      ) : d.kind === "return" ? <p className="cell-sub part-invoice">No Tally invoice chosen.</p> : null}
+      <div className="table-wrap doc-lines">
         <table className="table table-compact">
           <thead>
             <tr>
               <th>Product</th>
               <th className="num-col">Quantity</th>
-              {p.sees_prices ? <><th className="num-col">Rate</th><th className="num-col hide-sm">GST</th><th className="num-col">Amount</th></> : null}
+              {p.sees_prices ? <><th className="num-col">Rate</th><th className="num-col col-gst">GST</th><th className="num-col">Amount</th></> : null}
               {showInvoiced ? <th className="num-col">Invoiced</th> : null}
-              {showStock ? <th className="hide-sm">Free stock</th> : null}
+              {showStock ? <th className="col-stock">Free stock</th> : null}
             </tr>
           </thead>
           <tbody>
             {p.lines.length === 0 ? <tr><td colSpan={6} className="muted">No products on this part.</td></tr> : p.lines.map((l) => (
               <tr key={l.id}>
-                <td>
+                <td className="line-cell-product">
                   <div className="cell-main">{l.product.name}</div>
                   {l.scheme_text ? <div className="cell-sub">{l.scheme_text}</div> : null}
                   {l.price_changed ? (
@@ -208,20 +224,20 @@ function PartCard({ p, d }: { p: DocPart; d: Doc }) {
                   ) : null}
                   {l.note ? <div className="cell-sub">{l.note}</div> : null}
                 </td>
-                <td className="num num-col">{qty(l.qty, l.unit)}{l.free_qty ? <div className="cell-sub">+{qty(l.free_qty)} free</div> : null}</td>
+                <td className="num num-col" data-label="Quantity">{qty(l.qty, l.unit)}{l.free_qty ? <div className="cell-sub">+{qty(l.free_qty)} free</div> : null}</td>
                 {p.sees_prices ? (
                   <>
-                    <td className="num num-col">
+                    <td className="num num-col" data-label="Rate">
                       <Money paise={l.rate_paise} />
                       <div className="cell-sub">{l.gst_mode === "with" ? "with GST" : "before GST"}{l.discount_bp ? ` · ${percent(l.discount_bp)} off` : ""}</div>
                       {l.price_changed && l.list_rate_paise != null && l.list_rate_paise !== l.rate_paise ? <div className="cell-sub">List {rupees(l.list_rate_paise)}</div> : null}
                     </td>
-                    <td className="num num-col hide-sm">{percent(l.gst_rate_bp)}</td>
-                    <td className="num num-col"><Money paise={l.amount_paise} /></td>
+                    <td className="num num-col col-gst" data-label="GST">{percent(l.gst_rate_bp)}</td>
+                    <td className="num num-col" data-label="Amount"><Money paise={l.amount_paise} /></td>
                   </>
                 ) : null}
-                {showInvoiced ? <td className="num num-col">{qty(l.invoiced_qty)}{l.remaining_qty ? <div className="cell-sub">{qty(l.remaining_qty)} left</div> : null}</td> : null}
-                {showStock ? <td className="hide-sm"><FreeStock f={l.free_stock} unit={l.unit} want={d.status === "confirmed" ? l.remaining_qty : l.qty + l.free_qty} /></td> : null}
+                {showInvoiced ? <td className="num num-col" data-label="Invoiced">{qty(l.invoiced_qty)}{l.remaining_qty ? <div className="cell-sub">{qty(l.remaining_qty)} left</div> : null}</td> : null}
+                {showStock ? <td className="col-stock" data-label="Free stock"><FreeStock f={l.free_stock} unit={l.unit} want={d.status === "confirmed" ? l.remaining_qty : l.qty + l.free_qty} /></td> : null}
               </tr>
             ))}
           </tbody>
@@ -299,11 +315,33 @@ function InvoicesPanel({ doc, onChanged }: { doc: Doc; onChanged: () => void }) 
                   ))}
                 </ul>
               </div>
-            ) : p.can_decide && p.ledger ? <p className="cell-sub">No matching Tally {word} found yet.</p> : null}
+            ) : p.can_decide && p.ledger && !p.links.some((l) => !(l.removed_in_tally ?? l.deleted_in_tally)) ? <p className="cell-sub">No matching Tally {word} found yet.</p> : null}
+            {p.rejected?.length ? (
+              <details className="rejected">
+                <summary>Not this one ({p.rejected.length})</summary>
+                <ul className="plain-list">
+                  {p.rejected.map((r) => (
+                    <li key={r.voucher_guid} className="suggest-row">
+                      <div>
+                        <div className="cell-main">{r.number ?? "Voucher"}{r.date ? <> · <span className="num">{dmy(r.date)}</span></> : null}{r.amount_paise != null ? <> · <span className="num">{inr(Math.abs(r.amount_paise))}</span></> : null}</div>
+                        <div className="cell-sub">Marked not this one by {r.decided_by_name ?? "someone"}, {formatDateTime(r.decided_at)}</div>
+                      </div>
+                      {p.can_decide ? <Button size="sm" icon="link" busy={busy === `${r.voucher_guid}|confirm`} onClick={() => void decide(p.part_id, r.voucher_guid, "confirm")}>Link it after all</Button> : null}
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            ) : null}
           </section>
         ))}
         {inv.data ? <p className="cell-sub">{inv.data.freshness_note}</p> : null}
       </div>
     </Card>
   );
+}
+
+/** "2026-11-12" -> "12 Nov 2026". */
+function longDate(iso: string) {
+  const d = new Date(`${iso}T00:00:00`);
+  return Number.isNaN(d.getTime()) ? dmy(iso) : new Intl.DateTimeFormat("en-IN", { day: "numeric", month: "short", year: "numeric" }).format(d);
 }

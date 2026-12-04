@@ -92,7 +92,7 @@ export function SignIn({ status, onSignedIn, onPending, onForget, onOffline }: {
         ) : null}
         {onOffline && error?.code === "network" ? (
           <Banner tone="info" title="No connection" action={<Button size="sm" icon="offline" onClick={onOffline}>Work offline</Button>}>
-            You can still write receipts and notes for your parties, and look up products and prices, on this phone. What you write is sent when you are back online.
+            You can still write receipts, notes, orders and return requests for your parties, and look up products and prices, on this phone. What you write is sent when you are back online.
           </Banner>
         ) : null}
         <div className="panel-actions">
