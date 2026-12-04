@@ -2627,3 +2627,73 @@ mod tests {
         assert_eq!(fy_of("2027-04-01").as_deref(), Some("27-28"));
     }
 }
+
+#[derive(Deserialize)]
+pub struct PartyInvoicesQuery {
+    workspace_id: Option<String>,
+    party_id: String,
+    q: Option<String>,
+}
+
+/// For the return form: this party's live Sales-family vouchers in one business, newest first.
+/// Needs sales.create there with the party in scope; amounts only with prices.view.
+pub async fn invoices_for_party(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<PartyInvoicesQuery>) -> ApiResult<Json<Value>> {
+    let ws = q.workspace_id.clone().filter(|w| !w.is_empty()).unwrap_or_else(|| ctx.workspace_id.clone());
+    let search = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|s| s.chars().take(100).collect::<String>());
+    state
+        .db(move |s| {
+            s.store.read(|c| {
+                let acc = Access::load(c, &ctx)?;
+                let co = acc.co(&ws).ok_or(ApiError::NotFound)?;
+                let scope = co.ctx.perms.scope("sales", "create").ok_or(ApiError::Forbidden)?;
+                if !PartyScope::new(&co.ctx, scope).allows_party(c, &ws, &q.party_id)? {
+                    return Err(ApiError::NotFound);
+                }
+                let sees = co.ctx.perms.allows("prices", "view");
+                let Some(ledger) = party_ledger_name(c, &ws, &q.party_id)? else {
+                    return Ok(json!({ "company": { "id": ws, "name": co.name }, "party_id": q.party_id, "sees_prices": sees, "invoices": [] }));
+                };
+                let types = voucher_types(c, &ws, "Sales")?;
+                let marks = (0..types.len()).map(|i| format!("?{}", i + 4)).collect::<Vec<_>>().join(",");
+                let sql = format!(
+                    "SELECT v.guid, v.number, v.vdate, v.voucher_type, ABS(v.amount_paise) FROM tally_voucher v
+                     WHERE v.workspace_id = ?1 AND v.party = ?2 AND v.voucher_type IN ({marks})
+                       AND v.is_cancelled = 0 AND v.is_optional = 0 AND v.deleted_in_tally = 0
+                       AND (?3 IS NULL OR v.number LIKE '%' || ?3 || '%' ESCAPE '\\'
+                            OR EXISTS (SELECT 1 FROM tally_voucher_item vi WHERE vi.workspace_id = v.workspace_id AND vi.voucher_guid = v.guid
+                                       AND vi.item LIKE '%' || ?3 || '%' ESCAPE '\\'))
+                     ORDER BY v.vdate DESC, v.number DESC LIMIT 100"
+                );
+                let like = search.map(|s| s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+                let mut args: Vec<Option<String>> = vec![Some(ws.clone()), Some(ledger), like];
+                args.extend(types.into_iter().map(Some));
+                let rows: Vec<(String, Option<String>, String, String, i64)> = if args.len() > 3 {
+                    c.prepare(&sql)?
+                        .query_map(rusqlite::params_from_iter(args.iter()), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+                        .collect::<rusqlite::Result<_>>()?
+                } else {
+                    Vec::new()
+                };
+                let mut invoices = Vec::new();
+                for (guid, number, date, vtype, amount) in rows {
+                    let mut items = voucher_items(c, &ws, &guid)?;
+                    if !sees {
+                        for i in &mut items {
+                            i["rate_paise"] = Value::Null;
+                            i["amount_paise"] = Value::Null;
+                        }
+                    }
+                    invoices.push(json!({
+                        "guid": guid, "number": number, "date": date, "voucher_type": vtype,
+                        "amount_paise": if sees { json!(amount) } else { Value::Null }, "items": items,
+                    }));
+                }
+                Ok(json!({
+                    "company": { "id": ws, "name": co.name }, "party_id": q.party_id, "sees_prices": sees, "invoices": invoices,
+                    "freshness": serde_json::to_value(freshness(load_link(c, &ws)?.as_ref(), now_ms()))?,
+                }))
+            })
+        })
+        .await
+        .map(Json)
+}

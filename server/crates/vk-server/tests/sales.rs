@@ -966,3 +966,56 @@ async fn one_order_reaches_two_companies() {
     nothing_pushed(b, &b.ws, &b.tally).await;
     nothing_pushed(b, &vam, &t2).await;
 }
+
+#[tokio::test]
+async fn the_return_form_lists_the_partys_own_sales_invoices() {
+    let s = shop().await;
+    let b = &s.b;
+    let (spid, sp) = b.member("sunil", "Sunil Sales", "salesperson").await;
+    b.patch(&format!("/parties/{}", s.lakshmi), &b.owner, json!({ "salesperson_id": spid })).await;
+    let deleted = b.tally.with(|m| {
+        let _old = m.add_voucher(&days_ago(20), "Sales", "S-41", Some("Lakshmi Stores"),
+            vec![line("Lakshmi Stores", "-2400.00", Some(("S-41", "New Ref"))), line("Sales", "2400.00", None)],
+            vec![item("Ceiling Fan", "1 Nos", "2400.00/Nos", "2400.00")]);
+        let _new = m.add_voucher(&days_ago(2), "Sales", "S-42", Some("Lakshmi Stores"),
+            vec![line("Lakshmi Stores", "-600.00", Some(("S-42", "New Ref"))), line("Sales", "600.00", None)],
+            vec![item("LED Bulb", "10 Nos", "60.00/Nos", "600.00")]);
+        let gone = m.add_voucher(&days_ago(1), "Sales", "S-43", Some("Lakshmi Stores"),
+            vec![line("Lakshmi Stores", "-60.00", Some(("S-43", "New Ref"))), line("Sales", "60.00", None)], vec![]);
+        m.add_voucher(&days_ago(3), "Sales", "S-44", Some("Ganesh Agencies"),
+            vec![line("Ganesh Agencies", "-600.00", Some(("S-44", "New Ref"))), line("Sales", "600.00", None)], vec![]);
+        m.add_voucher(&days_ago(1), "Credit Note", "CN-9", Some("Lakshmi Stores"),
+            vec![line("Lakshmi Stores", "60.00", None), line("Sales", "-60.00", None)], vec![]);
+        gone
+    });
+    assert_eq!(b.sync().await["status"], "ok");
+    b.tally.with(|m| m.delete_voucher(&deleted));
+    full_sync(b).await;
+
+    let url = |party: &str, q: &str| format!("/sales/invoices-for-party?workspace_id={}&party_id={party}&q={q}", b.ws);
+    let (st, v) = b.get(&url(&s.lakshmi, ""), &sp).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let inv = v["invoices"].as_array().unwrap();
+    let guids: Vec<&str> = inv.iter().map(|i| i["number"].as_str().unwrap()).collect();
+    assert_eq!(guids, vec!["S-42", "S-3", "S-41"], "newest first; not deleted, not Ganesh's, not credit notes: {v}");
+    assert_eq!((inv[0]["number"].as_str(), inv[0]["voucher_type"].as_str(), inv[0]["amount_paise"].as_i64()), (Some("S-42"), Some("Sales"), Some(60_000)));
+    assert_eq!(inv[0]["items"][0], json!({ "item": "LED Bulb", "qty": 10_000, "unit": "Nos", "rate_paise": 6_000, "amount_paise": 60_000 }));
+    // Search by number or item.
+    let (_, v) = b.get(&url(&s.lakshmi, "Fan"), &sp).await;
+    assert_eq!(v["invoices"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(v["invoices"][0]["number"], "S-41");
+    // Not their party.
+    let (st, _) = b.get(&url(&s.ganesh, ""), &sp).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    // Without prices.view: what was sold, not for how much.
+    salesperson_without_prices(b).await;
+    let (_, v) = b.get(&url(&s.lakshmi, ""), &sp).await;
+    assert_eq!(v["invoices"][0]["amount_paise"], Value::Null);
+    assert_eq!(v["invoices"][0]["items"][0]["rate_paise"], Value::Null);
+    assert_eq!(v["invoices"][0]["items"][0]["qty"], 10_000);
+    // No sales.create: refused.
+    let (_, store) = b.member("gopal", "Gopal Stores", "warehouse_staff").await;
+    let (st, _) = b.get(&url(&s.lakshmi, ""), &store).await;
+    assert!(st == StatusCode::FORBIDDEN || st == StatusCode::NOT_FOUND, "{st}");
+    nothing_pushed(b, &b.ws, &b.tally).await;
+}

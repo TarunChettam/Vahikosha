@@ -190,6 +190,7 @@ pub fn router(state: AppState) -> Router {
         .route("/sales/docs/{id}/invoices", get(sales::doc_invoices).post(sales::decide_invoice))
         .route("/sales/docs/{id}/{action}", post(sales::doc_action))
         .route("/sales/quote", get(sales::quote))
+        .route("/sales/invoices-for-party", get(sales::invoices_for_party))
         .route("/sales/pending", get(sales::pending))
         .route("/sales/schemes", get(sales::list_schemes).post(sales::create_scheme))
         .route("/sales/schemes/{id}/archive", post(sales::archive_scheme));
