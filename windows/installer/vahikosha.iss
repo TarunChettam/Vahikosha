@@ -97,7 +97,7 @@ Root: HKLM; Subkey: "Software\Vahikosha"; Flags: uninsdeletekeyifempty
 Root: HKLM; Subkey: "Software\Vahikosha"; ValueType: string; ValueName: "Address"; ValueData: "{code:GetAddress}"
 
 [Run]
-Filename: "{app}\vahikosha-sync.exe"; Description: "Open Vahikosha Sync now"; Flags: postinstall nowait skipifsilent runasoriginaluser
+Filename: "{app}\vahikosha-sync.exe"; Description: "Open Vahikosha now"; Flags: postinstall nowait skipifsilent runasoriginaluser
 
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM vahikosha-sync.exe"; Flags: runhidden; RunOnceId: "KillTray"
@@ -388,7 +388,7 @@ begin
   if CurPageID = wpFinished then
   begin
     T := 'Vahikosha Sync is installed. It runs in the background and starts with Windows, even when its window and icon are closed.' + #13#10#13#10 +
-      'To link this PC: open Vahikosha Sync, then type the link code from Vahikosha (Tally, then "Link the Tally PC").';
+      'To link this PC: right-click the Vahikosha icon by the clock, choose Tally Sync settings, then type the link code from Vahikosha (Tally, then "Link the Tally PC").';
     if Notes <> '' then
       T := T + #13#10#13#10 + Notes;
     WizardForm.FinishedLabel.Caption := T;
