@@ -10,6 +10,8 @@ import { FreshnessBadge, type Freshness } from "./Tally";
 import { EntryDialog, EntryView } from "./money/Entries";
 import { ShareBalanceDialog } from "./money/ShareBalance";
 import { CombinedParty, TogetherParties, TogetherSwitch } from "./AllCompanies";
+import { PartyOrders } from "./sales/Sales";
+import { PartySchemes } from "./sales/Schemes";
 import {
   Ageing, AgeingBars, BillRow, CloseFollowUpDialog, FollowUp, FollowUpDialog, FollowUpRow, inr, Lists, toPaise,
 } from "./money/shared";
@@ -187,7 +189,7 @@ function PartyList({ switcher }: { switcher?: ReactNode }) {
 
 // ---------- one party ----------
 
-type Tab = "summary" | "bills" | "ledger" | "follow" | "activity" | "products" | "prices";
+type Tab = "summary" | "bills" | "ledger" | "follow" | "activity" | "products" | "prices" | "orders" | "schemes";
 
 function PartyPage({ id, onBack }: { id: string; onBack: () => void }) {
   const s = useSession();
@@ -217,7 +219,8 @@ function PartyPage({ id, onBack }: { id: string; onBack: () => void }) {
     { id: "summary", label: "Summary" },
     ...(money && d.tally.linked ? [{ id: "bills" as Tab, label: "Outstanding" }, { id: "ledger" as Tab, label: "Ledger" }] : []),
     ...(s.can("inventory") && d.tally.linked ? [{ id: "products" as Tab, label: "Products" }] : []),
-    ...(s.can("prices") ? [{ id: "prices" as Tab, label: "Prices" }] : []),
+    ...(s.can("sales") ? [{ id: "orders" as Tab, label: "Orders" }] : []),
+    ...(s.can("prices") ? [{ id: "prices" as Tab, label: "Prices" }, { id: "schemes" as Tab, label: "Schemes" }] : []),
     { id: "follow", label: "Follow-ups" },
     { id: "activity", label: "Activity" },
   ];
@@ -263,6 +266,8 @@ function PartyPage({ id, onBack }: { id: string; onBack: () => void }) {
       {tab === "ledger" ? <LedgerTab id={id} /> : null}
       {tab === "products" ? <PartyProductsTab partyId={id} /> : null}
       {tab === "prices" ? <PartyPricingCard partyId={id} /> : null}
+      {tab === "orders" ? <PartyOrders partyId={id} /> : null}
+      {tab === "schemes" ? <PartySchemes partyId={id} partyName={d.name} group={d.group} /> : null}
       {tab === "follow" ? <PartyFollowUps id={id} onAdd={canFollow ? (k) => setFollow(k) : undefined} /> : null}
       {tab === "activity" ? <Activity id={id} /> : null}
       <EntryDialog open={receiving} kind="receipt" party={{ id: d.id, name: d.name }} onClose={() => setReceiving(false)} onSaved={(e) => { void p.reload(); void bills.reload(); setViewing(e.id); }} />

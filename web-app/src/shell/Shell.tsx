@@ -14,6 +14,7 @@ import { Parties } from "./pages/Parties";
 import { Receivables } from "./pages/Receivables";
 import { Inventory } from "./pages/Inventory";
 import { AllCompanies } from "./pages/AllCompanies";
+import { Sales } from "./pages/sales/Sales";
 import { GlobalSearch } from "./GlobalSearch";
 import { PageBoundary } from "./PageBoundary";
 import * as offline from "../offline/store";
@@ -297,7 +298,7 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
                     <button key={s.id} type="button" className="nav-item" aria-current={s.id === current ? "page" : undefined} onClick={() => (setSection(s.id), setPartyId(null), setProductId(null), setTab((x) => ({ t: null, n: x.n + 1 })), setNavOpen(false))}>
                       <Icon name={s.icon} />
                       <span title={s.label}>{s.short}</span>
-                      {s.phase > 4 ? <span className="nav-soon" aria-label={`coming in phase ${s.phase}`}>Soon</span> : null}
+                      {s.phase > 4 && !s.ready ? <span className="nav-soon" aria-label={`coming in phase ${s.phase}`}>Soon</span> : null}
                     </button>
                   ))}
                 </div>
@@ -390,6 +391,8 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
             <Receivables />
           ) : current === "inventory" ? (
             <Inventory />
+          ) : current === "sales" ? (
+            <Sales />
           ) : (
             <ComingSoon section={sec} />
           )}

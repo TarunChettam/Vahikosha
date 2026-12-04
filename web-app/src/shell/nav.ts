@@ -10,7 +10,7 @@ export type SectionId =
   | "service"
   | "administration" | "business" | "account" | "data" | "licence";
 
-export type Section = { id: SectionId; label: string; short: string; icon: IconName; module: string | null; phase: number; summary: string; items: string[] };
+export type Section = { id: SectionId; label: string; short: string; icon: IconName; module: string | null; phase: number; summary: string; items: string[]; ready?: boolean };
 
 export const GROUPS: { label: string; sections: Section[] }[] = [
   {
@@ -19,7 +19,7 @@ export const GROUPS: { label: string; sections: Section[] }[] = [
       { id: "dashboard", short: "Dashboard", label: "Dashboard", icon: "dashboard", module: "dashboard", phase: 1, summary: "", items: [] },
       { id: "companies", short: "All companies", label: "All companies", icon: "all-companies", module: null, phase: 1, summary: "", items: [] },
       { id: "parties", short: "Parties", label: "Parties & Relationships", icon: "parties", module: "parties", phase: 3, summary: "One profile for every customer, dealer, supplier, transporter and service partner.", items: ["All parties, customers, dealers, suppliers", "Contacts and party groups", "Territories", "Party activity timeline"] },
-      { id: "sales", short: "Sales & Orders", label: "Sales & Orders", icon: "sales-order", module: "sales", phase: 5, summary: "Quotations and sales orders, with the previous billed price shown as you type.", items: ["Quotations", "Sales orders and approvals", "Order status and history"] },
+      { id: "sales", short: "Sales & Orders", label: "Sales & Orders", icon: "sales-order", module: "sales", phase: 5, summary: "Quotations and sales orders, with the previous billed price shown as you type.", items: ["Quotations", "Sales orders and approvals", "Order status and history"], ready: true },
       { id: "communication", short: "Communication", label: "Communication Centre", icon: "communication", module: "communication", phase: 7, summary: "Ready-to-send WhatsApp messages and reminders from templates. You press Send.", items: ["Message templates", "Payment reminders", "Order and dispatch updates"] },
       { id: "reports", short: "Reports", label: "Reports & Analytics", icon: "reports", module: "reports", phase: 9, summary: "Outstanding, collections, sales and stock reports with export and print.", items: ["Receivables ageing", "Collections", "Sales and stock reports"] },
     ],

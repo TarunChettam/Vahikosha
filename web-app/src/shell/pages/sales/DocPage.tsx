@@ -1,0 +1,308 @@
+// One sales document: each company's part with its lines, totals, why it waits for approval,
+// its history, the buttons this person may press, and the Tally invoices linked to it.
+// Nothing here writes to Tally.
+
+import { useState } from "react";
+import { bridge } from "../../../bridge";
+import { Badge, Banner, Button, Card, Dialog, EmptyState, Field, Icon, Loading, PageHeader, TextInput, formatDateTime } from "../../../ui/kit";
+import { dmy, percent, qty, rupees } from "../../../ui/money";
+import { useSession } from "../../session";
+import { useLoad } from "../../useLoad";
+import { inr } from "../money/shared";
+import { KIND, historyText, reasonText } from "./logic";
+import { FreeStock, Money, ProgressBadge, StatusBadge } from "./shared";
+import type { Doc, DocPart, Invoices } from "./types";
+
+type Act = "submit" | "approve" | "convert_quotation" | "convert_order" | "revise" | "lose" | "cancel" | "receive" | "close";
+
+const ASK: Partial<Record<Act, { title: string; label: string; field?: string; required?: boolean; text: string; danger?: boolean }>> = {
+  approve: { title: "Approve this order", label: "Approve order", field: "Note (optional)", text: "The order is confirmed with the reasons above noted in its history." },
+  lose: { title: "Mark this enquiry lost", label: "Mark lost", field: "Why it was lost", required: true, text: "It stays in the list as lost, with your reason." },
+  cancel: { title: "Cancel this document", label: "Cancel it", field: "Why", required: true, danger: true, text: "It stays in the list as cancelled, with your reason. It is never deleted." },
+  convert_quotation: { title: "Make a quotation from this enquiry", label: "Make quotation", text: "A new draft quotation is made with the same parties and products. The enquiry is marked as quoted." },
+  convert_order: { title: "Make an order from this quotation", label: "Make order", text: "A new draft order is made with the same lines and prices. The quotation is marked as accepted." },
+  revise: { title: "Revise this quotation", label: "Make revision", text: "A new revision is made as a draft to change; this one stays as it was, marked as replaced." },
+  close: { title: "Close it", label: "Close", text: "Nothing more is expected on it. Linked Tally invoices stay linked." },
+};
+
+export function DocPage({ id, onBack, onOpen, onEdit }: { id: string; onBack: () => void; onOpen: (id: string) => void; onEdit: (d: Doc) => void }) {
+  const s = useSession();
+  const doc = useLoad<Doc>(s.ws(`/sales/docs/${id}`));
+  const [asking, setAsking] = useState<Act | null>(null);
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState<Act | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  if (doc.error && !doc.data) {
+    return (
+      <div className="page">
+        <div><Button icon="back" variant="ghost" onClick={onBack}>Sales & Orders</Button></div>
+        <Banner tone="danger" title="Could not open this document" action={<Button size="sm" icon="refresh" onClick={() => void doc.reload()}>Try again</Button>}>{doc.error}</Banner>
+      </div>
+    );
+  }
+  if (!doc.data) return <Loading label="Opening" />;
+  const d = doc.data;
+  const c = d.can;
+
+  async function act(a: Act, body: Record<string, unknown> = {}) {
+    setBusy(a);
+    setError(null);
+    const path = a.startsWith("convert") ? "convert" : a;
+    const extra = a === "convert_quotation" ? { to: "quotation" } : a === "convert_order" ? { to: "order" } : {};
+    try {
+      const out = await bridge.api<Doc>("POST", s.ws(`/sales/docs/${d.id}/${path}`), { version: d.version, ...extra, ...body });
+      setAsking(null);
+      setText("");
+      if (out.id !== d.id) onOpen(out.id);
+      else doc.setData(out);
+    } catch (e) {
+      setError((e as Error).message);
+      // Someone else changed it: show the latest.
+      if (/changed this document/i.test((e as Error).message)) void doc.reload();
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  const ask = asking ? ASK[asking] : null;
+  const totals = d.totals;
+  const subtitle = [
+    dmy(d.doc_date),
+    d.valid_until ? `valid to ${dmy(d.valid_until)}` : null,
+    d.salesperson?.name ? `Salesperson ${d.salesperson.name}` : null,
+    `made by ${d.created_by.name}`,
+  ].filter(Boolean).join(" · ");
+  return (
+    <div className="page">
+      <div><Button icon="back" variant="ghost" onClick={onBack}>Sales & Orders</Button></div>
+      <PageHeader
+        title={`${KIND[d.kind].one} ${d.label}`}
+        subtitle={subtitle}
+        actions={
+          <>
+            {c.edit ? <Button icon="edit" onClick={() => onEdit(d)}>Edit</Button> : null}
+            {c.revise ? <Button icon="history" onClick={() => setAsking("revise")}>Revise</Button> : null}
+            {c.convert_to_quotation ? <Button icon="quotation" onClick={() => setAsking("convert_quotation")}>Make quotation</Button> : null}
+            {c.convert_to_order ? <Button icon="sales-order" onClick={() => setAsking("convert_order")}>Make order</Button> : null}
+            {c.lose ? <Button onClick={() => setAsking("lose")}>Mark lost</Button> : null}
+            {c.receive ? <Button icon="inventory" busy={busy === "receive"} onClick={() => void act("receive")}>Goods received</Button> : null}
+            {c.close ? <Button icon="approve" onClick={() => setAsking("close")}>Close</Button> : null}
+            {c.cancel ? <Button variant="ghost" onClick={() => setAsking("cancel")}>Cancel</Button> : null}
+            {c.submit ? <Button variant="primary" icon="forward" busy={busy === "submit"} onClick={() => void act("submit")}>{d.kind === "order" ? "Submit order" : d.kind === "quotation" ? "Mark sent" : "Submit return"}</Button> : null}
+            {c.approve ? <Button variant="primary" icon="approve" onClick={() => setAsking("approve")}>Approve</Button> : null}
+          </>
+        }
+      />
+      <div className="badge-stack">
+        <StatusBadge status={d.status} expired={d.expired} />
+        <ProgressBadge p={d.progress} status={d.status} />
+        {d.offline ? <Badge tone="info">Made on a phone offline</Badge> : null}
+        {d.parts.length > 1 ? <Badge>{d.parts.length} companies</Badge> : null}
+      </div>
+      {error ? <Banner tone="danger">{error}</Banner> : null}
+      {doc.error ? <Banner tone="warning" title="Could not refresh">{doc.error}</Banner> : null}
+      {d.status === "waiting_approval" ? (
+        <Banner tone="warning" title="Waiting for approval" action={c.approve ? <Button size="sm" variant="primary" icon="approve" onClick={() => setAsking("approve")}>Approve</Button> : undefined}>
+          <ul className="reason-list">{d.approval_reasons.map((r, i) => <li key={i}>{reasonText(r)}</li>)}</ul>
+          {!c.approve ? <p className="cell-sub">The Owner or an Accountant approves it. Nothing is needed from you.</p> : null}
+        </Banner>
+      ) : null}
+      {d.approved_by ? <Banner tone="success">Approved by {d.approved_by.name} on {formatDateTime(d.approved_at)}{d.approval_note ? `: ${d.approval_note}` : ""}.</Banner> : null}
+      {d.expired ? <Banner tone="warning">This quotation's validity ended on {dmy(d.valid_until)}. Revise it to send new prices.</Banner> : null}
+      {d.replaced_by ? (
+        <Banner tone="info" action={d.replaced_by.visible !== false ? <Button size="sm" onClick={() => onOpen(d.replaced_by!.id)}>Open {d.replaced_by.label}</Button> : undefined}>
+          {d.replaced_by.visible === false ? "Continued as another document your role does not show." : d.kind === "quotation" && d.replaced_by.kind === "quotation" ? "Replaced by a newer revision." : `Continued as ${d.replaced_by.label}.`}
+        </Banner>
+      ) : null}
+      {d.source ? (
+        d.source.visible === false || !d.source.kind ? <p className="cell-sub">Made from a document your role does not show.</p>
+          : <p className="cell-sub">Made from <button type="button" className="link-btn" onClick={() => onOpen(d.source!.id)}>{KIND[d.source.kind].one} {d.source.label}</button></p>
+      ) : null}
+      {d.cancel_reason ? <Banner tone="info" title={d.status === "lost" ? "Lost" : "Cancelled"}>{d.cancel_reason}{d.cancelled_by ? ` · ${d.cancelled_by.name}, ${formatDateTime(d.cancelled_at)}` : ""}</Banner> : null}
+      {d.received_by ? <p className="cell-sub">Goods received by {d.received_by.name} on {formatDateTime(d.received_at)}.</p> : null}
+      {d.hidden_parts ? <Banner tone="info">{d.hidden_parts} more compan{d.hidden_parts === 1 ? "y's part is" : "ies' parts are"} on this document that your role does not show.</Banner> : null}
+      {d.kind === "return" && d.return_reason ? <Card title="Why it is returned"><p>{d.return_reason}</p></Card> : null}
+
+      {d.parts.length === 0 ? <EmptyState icon={KIND[d.kind].icon} title="No company part you can see" /> : d.parts.map((p) => <PartCard key={p.id} p={p} d={d} />)}
+
+      {totals && d.parts.length > 1 ? (
+        <Card title="Totals, all companies">
+          <dl className="kv totals-kv">
+            <dt>Before GST</dt><dd className="num">{inr(totals.before_gst)}</dd>
+            <dt>GST</dt><dd className="num">{inr(totals.gst)}</dd>
+            <dt>With GST</dt><dd className="num cell-main">{inr(totals.with_gst)}</dd>
+          </dl>
+        </Card>
+      ) : !totals && d.parts.length ? <p className="cell-sub">Prices are not shown for your role.</p> : null}
+
+      {d.notes ? <Card title="Notes"><p className="pre-wrap">{d.notes}</p></Card> : null}
+
+      {(d.kind === "order" || d.kind === "return") && !["draft", "cancelled"].includes(d.status) ? <InvoicesPanel doc={d} onChanged={() => void doc.reload()} /> : null}
+
+      <Card title="History">
+        {d.history.length ? (
+          <ol className="timeline">
+            {d.history.map((h, i) => (
+              <li key={i}>
+                <span className="timeline-icon"><Icon name="history" size={16} /></span>
+                <div>
+                  <div className="cell-main">{historyText(h.action, h.detail)}</div>
+                  <div className="cell-sub">{h.by ?? "Vahikosha"} · {formatDateTime(h.at)}</div>
+                </div>
+              </li>
+            ))}
+          </ol>
+        ) : <p className="muted">No history yet.</p>}
+      </Card>
+
+      {asking && ask ? (
+        <Dialog open title={ask.title} onClose={() => (setAsking(null), setText(""), setError(null))}
+          footer={<>
+            <Button variant="ghost" onClick={() => (setAsking(null), setText(""))}>Back</Button>
+            <Button variant={ask.danger ? "danger" : "primary"} busy={busy === asking} disabled={ask.required && !text.trim()}
+              onClick={() => void act(asking, ask.field ? (asking === "approve" ? { note: text.trim() || null } : { reason: text.trim() }) : {})}>{ask.label}</Button>
+          </>}>
+          <div className="form">
+            {error ? <Banner tone="danger">{error}</Banner> : null}
+            {asking === "approve" && d.approval_reasons.length ? <ul className="reason-list">{d.approval_reasons.map((r, i) => <li key={i}>{reasonText(r)}</li>)}</ul> : null}
+            <p>{ask.text}</p>
+            {ask.field ? <Field label={ask.field} required={ask.required}>{(fp) => <TextInput {...fp} value={text} maxLength={300} autoFocus onChange={(e) => setText(e.target.value)} />}</Field> : null}
+          </div>
+        </Dialog>
+      ) : null}
+    </div>
+  );
+}
+
+function PartCard({ p, d }: { p: DocPart; d: Doc }) {
+  const s = useSession();
+  const order = d.kind === "order";
+  const showStock = order && ["draft", "waiting_approval", "confirmed"].includes(d.status);
+  const showInvoiced = order && ["confirmed", "closed"].includes(d.status);
+  return (
+    <Card
+      title={p.company.name ?? "Company"}
+      actions={<span className="cell-sub">Party: <button type="button" className="link-btn" onClick={() => p.company.id === s.workspaceId ? s.openParty(p.party.id) : s.openCompany(p.company.id, "parties", { party: p.party.id })}>{p.party.name}</button></span>}
+      className="part-card"
+    >
+      <div className="table-wrap">
+        <table className="table table-compact">
+          <thead>
+            <tr>
+              <th>Product</th>
+              <th className="num-col">Quantity</th>
+              {p.sees_prices ? <><th className="num-col">Rate</th><th className="num-col hide-sm">GST</th><th className="num-col">Amount</th></> : null}
+              {showInvoiced ? <th className="num-col">Invoiced</th> : null}
+              {showStock ? <th className="hide-sm">Free stock</th> : null}
+            </tr>
+          </thead>
+          <tbody>
+            {p.lines.length === 0 ? <tr><td colSpan={6} className="muted">No products on this part.</td></tr> : p.lines.map((l) => (
+              <tr key={l.id}>
+                <td>
+                  <div className="cell-main">{l.product.name}</div>
+                  {l.scheme_text ? <div className="cell-sub">{l.scheme_text}</div> : null}
+                  {l.price_changed ? (
+                    <div className="cell-sub"><Badge tone={l.phone_price ? "warning" : "info"}>{l.phone_price ? "Price from the phone's copy" : "Price changed"}</Badge> {l.price_reason ?? "No reason given"}{l.price_changed_by?.name ? ` · ${l.price_changed_by.name}` : ""}</div>
+                  ) : null}
+                  {l.note ? <div className="cell-sub">{l.note}</div> : null}
+                </td>
+                <td className="num num-col">{qty(l.qty, l.unit)}{l.free_qty ? <div className="cell-sub">+{qty(l.free_qty)} free</div> : null}</td>
+                {p.sees_prices ? (
+                  <>
+                    <td className="num num-col">
+                      <Money paise={l.rate_paise} />
+                      <div className="cell-sub">{l.gst_mode === "with" ? "with GST" : "before GST"}{l.discount_bp ? ` · ${percent(l.discount_bp)} off` : ""}</div>
+                      {l.price_changed && l.list_rate_paise != null && l.list_rate_paise !== l.rate_paise ? <div className="cell-sub">List {rupees(l.list_rate_paise)}</div> : null}
+                    </td>
+                    <td className="num num-col hide-sm">{percent(l.gst_rate_bp)}</td>
+                    <td className="num num-col"><Money paise={l.amount_paise} /></td>
+                  </>
+                ) : null}
+                {showInvoiced ? <td className="num num-col">{qty(l.invoiced_qty)}{l.remaining_qty ? <div className="cell-sub">{qty(l.remaining_qty)} left</div> : null}</td> : null}
+                {showStock ? <td className="hide-sm"><FreeStock f={l.free_stock} unit={l.unit} want={d.status === "confirmed" ? l.remaining_qty : l.qty + l.free_qty} /></td> : null}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {p.totals ? (
+        <p className="part-totals num">
+          <span>Before GST {inr(p.totals.before_gst)}</span><span>GST {inr(p.totals.gst)}</span><span className="cell-main">With GST {inr(p.totals.with_gst)}</span>
+        </p>
+      ) : null}
+    </Card>
+  );
+}
+
+function InvoicesPanel({ doc, onChanged }: { doc: Doc; onChanged: () => void }) {
+  const s = useSession();
+  const inv = useLoad<Invoices>(s.ws(`/sales/docs/${doc.id}/invoices`));
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const word = doc.kind === "return" ? "credit note" : "invoice";
+  async function decide(part_id: string, voucher_guid: string, decision: "confirm" | "reject") {
+    setBusy(`${voucher_guid}|${decision}`);
+    setError(null);
+    try {
+      inv.setData(await bridge.api<Invoices>("POST", s.ws(`/sales/docs/${doc.id}/invoices`), { part_id, voucher_guid, decision }));
+      onChanged();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(null);
+    }
+  }
+  return (
+    <Card title={`Tally ${word}s`}>
+      <div className="form">
+        <p className="cell-sub">{doc.kind === "return" ? "Credit notes" : "Invoices"} are made in Tally by the accountant. Vahikosha suggests the matching ones; a person confirms each link.</p>
+        {error ? <Banner tone="danger">{error}</Banner> : null}
+        {inv.error ? <Banner tone="danger" action={<Button size="sm" icon="refresh" onClick={() => void inv.reload()}>Try again</Button>}>{inv.error}</Banner> : !inv.data ? <Loading label={`Loading Tally ${word}s`} /> : inv.data.parts.map((p) => (
+          <section key={p.part_id} className="stack-sm">
+            <h3 className="section-title">{p.company.name} · {p.party.name}</h3>
+            {p.links.length ? (
+              <ul className="plain-list">
+                {p.links.map((l) => (
+                  <li key={l.voucher_guid} className="link-row">
+                    <Icon name="link" size={16} />
+                    <span className="cell-main">{l.voucher_type} {l.number ?? ""}</span>
+                    <span className="num">{dmy(l.date)}</span>
+                    {l.amount_paise != null ? <span className="num">{inr(Math.abs(l.amount_paise))}</span> : null}
+                    {l.removed_in_tally ?? l.deleted_in_tally ? <Badge tone="warning">{l.cancelled_in_tally ? "Cancelled in Tally" : "Not in the Tally copy any more"}</Badge> : null}
+                    <span className="cell-sub">linked by {l.confirmed_by ?? "someone"}, {formatDateTime(l.confirmed_at)}</span>
+                    {p.can_decide ? <Button size="sm" variant="ghost" busy={busy === `${l.voucher_guid}|reject`} onClick={() => void decide(p.part_id, l.voucher_guid, "reject")}>Unlink</Button> : null}
+                  </li>
+                ))}
+              </ul>
+            ) : <p className="muted">Tally {word} not made yet.</p>}
+            {!p.ledger ? <p className="cell-sub">This party is not linked to a Tally ledger, so no {word} can be suggested.</p> : null}
+            {p.can_decide && p.suggestions.length ? (
+              <div className="suggest">
+                <h4 className="field-label">Link Tally {word}s</h4>
+                <ul className="plain-list">
+                  {p.suggestions.map((g) => (
+                    <li key={g.voucher_guid} className="suggest-row">
+                      <div>
+                        <div className="cell-main">{g.voucher_type} {g.number ?? ""} · <span className="num">{dmy(g.date)}</span> · <span className="num">{inr(Math.abs(g.amount_paise))}</span></div>
+                        <div className="cell-sub">
+                          {g.matching_products ? `${g.matching_products} product${g.matching_products === 1 ? "" : "s"} match` : "No product matches"} · {g.items.slice(0, 3).map((i) => `${i.item} ${qty(i.qty, i.unit)}`).join(", ")}{g.items.length > 3 ? ` and ${g.items.length - 3} more` : ""}
+                        </div>
+                      </div>
+                      <div className="filters">
+                        <Button size="sm" variant="primary" icon="link" busy={busy === `${g.voucher_guid}|confirm`} onClick={() => void decide(p.part_id, g.voucher_guid, "confirm")}>Confirm</Button>
+                        <Button size="sm" variant="ghost" busy={busy === `${g.voucher_guid}|reject`} onClick={() => void decide(p.part_id, g.voucher_guid, "reject")}>Not this one</Button>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : p.can_decide && p.ledger ? <p className="cell-sub">No matching Tally {word} found yet.</p> : null}
+          </section>
+        ))}
+        {inv.data ? <p className="cell-sub">{inv.data.freshness_note}</p> : null}
+      </div>
+    </Card>
+  );
+}
