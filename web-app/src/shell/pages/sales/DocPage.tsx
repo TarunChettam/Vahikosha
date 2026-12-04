@@ -276,7 +276,8 @@ function InvoicesPanel({ doc, onChanged }: { doc: Doc; onChanged: () => void }) 
                   </li>
                 ))}
               </ul>
-            ) : <p className="muted">Tally {word} not made yet.</p>}
+            ) : null}
+            {!p.links.some((l) => !(l.removed_in_tally ?? l.deleted_in_tally)) ? <p className="muted">Tally {word} not made yet.{p.links.length ? " The linked one is no longer in Tally, so it is not counted." : ""}</p> : null}
             {!p.ledger ? <p className="cell-sub">This party is not linked to a Tally ledger, so no {word} can be suggested.</p> : null}
             {p.can_decide && p.suggestions.length ? (
               <div className="suggest">

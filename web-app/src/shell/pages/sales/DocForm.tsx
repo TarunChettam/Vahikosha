@@ -15,7 +15,7 @@ import { FROM_LABEL, PreviousPricePanel, PriceText, gstLabel } from "../products
 import { FreshnessBadge } from "../Tally";
 import {
   Draft, DraftLine, DraftParty, KIND, LineQuote, docToDraft, draftProblems, draftToInput, draftTotals, emptyDraft, groupByCompany,
-  lineKey, lineMoney, parseQty, priceChanged, shortBy,
+  isDateError, lineKey, lineMoney, parseQty, priceChanged, shortBy,
 } from "./logic";
 import { CompanyProductPicker, FreeStock, SellCo, useCompanies } from "./shared";
 import type { Doc, Kind, Quote } from "./types";
@@ -39,6 +39,8 @@ export function DocForm({ kind, editId, partyId, onCancel, onSaved }: { kind: Ki
   const [adding, setAdding] = useState<string | null>(null);
   const [busy, setBusy] = useState<"draft" | "submit" | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [dateError, setDateError] = useState<string | null>(null);
+  const dateRef = useRef<HTMLInputElement>(null);
   const [showProblems, setShowProblems] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [noLink, setNoLink] = useState<Record<string, boolean>>({});
@@ -114,14 +116,19 @@ export function DocForm({ kind, editId, partyId, onCancel, onSaved }: { kind: Ki
     }
     setBusy(submit ? "submit" : "draft");
     setError(null);
+    setDateError(null);
     try {
       const body = draftToInput(draft, anchor, lineQuotes, toPaise, submit);
       const out = editId ? await bridge.api<Doc>("PATCH", s.ws(`/sales/docs/${editId}`), body) : await bridge.api<Doc>("POST", s.ws("/sales/docs"), body);
       setDirty(false);
       onSaved(out.id);
     } catch (e) {
-      const offline = typeof navigator !== "undefined" && navigator.onLine === false;
-      setError(offline ? "Vahikosha is not reachable. Nothing was lost: the form stays as it is; save again when you are back online." : (e as Error).message);
+      const err = e as Error & { code?: string };
+      const offline = err.code === "network" || (typeof navigator !== "undefined" && navigator.onLine === false);
+      if (!offline && isDateError(err.code, err.message)) {
+        setDateError(err.message);
+        dateRef.current?.focus();
+      } else setError(offline ? "Vahikosha is not reachable. Nothing was lost: the form stays as it is; save again when you are back online." : err.message);
     } finally {
       setBusy(null);
     }
@@ -179,6 +186,7 @@ export function DocForm({ kind, editId, partyId, onCancel, onSaved }: { kind: Ki
         </Banner>
       ) : null}
       {error ? <Banner tone="danger" title="Not saved">{error}</Banner> : null}
+      {dateError ? <Banner tone="danger" title="Not saved">Check the date: {dateError}</Banner> : null}
 
       <Card>
         <div className="form-grid-3">
@@ -188,7 +196,7 @@ export function DocForm({ kind, editId, partyId, onCancel, onSaved }: { kind: Ki
                 onChange={(p) => setParty(parts[0]?.company_id ?? anchor, p ? { id: p.id, name: p.name } : null)} />
             )}
           </Field>
-          <Field label="Date">{(p) => <TextInput {...p} type="date" value={draft.doc_date} onChange={(e) => update((d) => ({ ...d, doc_date: e.target.value }))} />}</Field>
+          <Field label="Date" error={dateError} hint="More than 7 days back needs an Owner or Accountant.">{(p) => <TextInput {...p} ref={dateRef} type="date" value={draft.doc_date} onChange={(e) => (setDateError(null), update((d) => ({ ...d, doc_date: e.target.value })))} />}</Field>
           {k === "quotation" ? <Field label="Valid until">{(p) => <TextInput {...p} type="date" value={draft.valid_until} min={draft.doc_date} onChange={(e) => update((d) => ({ ...d, valid_until: e.target.value }))} />}</Field> : null}
           {k === "enquiry" || k === "quotation" ? <Field label="Follow up on">{(p) => <TextInput {...p} type="date" value={draft.follow_up_on} onChange={(e) => update((d) => ({ ...d, follow_up_on: e.target.value }))} />}</Field> : null}
         </div>
@@ -219,7 +227,7 @@ export function DocForm({ kind, editId, partyId, onCancel, onSaved }: { kind: Ki
                   </div>
                 ) : null}
               </header>
-              {k === "return" && p.party && co(p.company_id)?.tally ? (
+              {k === "return" && p.party ? (
                 <ReturnInvoice ws={p.company_id} partyId={p.party.id} value={draft.invoices[p.company_id] ?? ""} onChange={(v) => update((d) => ({ ...d, invoices: { ...d.invoices, [p.company_id]: v } }))} />
               ) : null}
               {p.lines.length === 0 ? <p className="muted">No products for {coName(p.company_id)} yet.</p> : (
@@ -448,30 +456,33 @@ function QuoteDetails({ line, st, kind }: { line: DraftLine; st: QuoteState; kin
 
 // ---------- returns: which Tally invoice ----------
 
-type Voucher = { guid: string; date: string; voucher_type: string; number: string | null; amount_paise: number };
+type PartyInvoice = { guid: string; number: string | null; date: string; voucher_type: string; amount_paise: number | null; items: { item: string; qty: number; unit: string | null }[] };
 
 function ReturnInvoice({ ws, partyId, value, onChange }: { ws: string; partyId: string; value: string; onChange: (v: string) => void }) {
-  const [rows, setRows] = useState<Voucher[] | null>(null);
+  const [rows, setRows] = useState<PartyInvoice[] | null>(null);
   const [err, setErr] = useState<string | null>(null);
   useEffect(() => {
     let live = true;
     setRows(null);
-    (async () => {
-      const p = await bridge.api<{ tally: { ledger: string | null } }>("GET", `/w/${ws}/parties/${partyId}`);
-      if (!p.tally.ledger) return [];
-      const v = await bridge.api<{ vouchers: (Voucher & { is_cancelled: boolean; is_optional: boolean })[] }>("GET", `/w/${ws}/tally/vouchers?party=${encodeURIComponent(p.tally.ledger)}&vtype=Sales&limit=30`);
-      return v.vouchers.filter((x) => !x.is_cancelled && !x.is_optional);
-    })().then((r) => live && setRows(r), (e) => live && (setErr((e as Error).message), setRows([])));
+    setErr(null);
+    bridge.api<{ invoices: PartyInvoice[] }>("GET", `/w/${ws}/sales/invoices-for-party?workspace_id=${ws}&party_id=${encodeURIComponent(partyId)}`).then(
+      (r) => live && setRows(r.invoices),
+      (e) => live && (setErr((e as Error).message), setRows([])),
+    );
     return () => {
       live = false;
     };
   }, [ws, partyId]);
   return (
-    <Field label="Tally invoice the goods came on (optional)" hint={err ?? (rows && !rows.length ? "No sales invoice for this party in the Tally copy." : "The last 30 sales invoices to this party.")}>
+    <Field label="Tally invoice the goods came on (optional)" hint={err ?? (rows && !rows.length ? "No sales invoice for this party in the Tally copy." : "Sales invoices to this party in the Tally copy, newest first.")}>
       {(p) => (
         <Select {...p} value={value} disabled={!rows} onChange={(e) => onChange(e.target.value)}>
           <option value="">{rows ? "Not chosen" : "Loading…"}</option>
-          {(rows ?? []).map((v) => <option key={v.guid} value={v.guid}>{v.number ?? v.voucher_type} · {dmy(v.date)} · {inr(Math.abs(v.amount_paise))}</option>)}
+          {(rows ?? []).map((v) => (
+            <option key={v.guid} value={v.guid}>
+              {[v.number ?? v.voucher_type, dmy(v.date), v.amount_paise != null ? inr(v.amount_paise) : null, v.items[0] ? `${v.items[0].item}${v.items.length > 1 ? ` +${v.items.length - 1}` : ""}` : null].filter(Boolean).join(" · ")}
+            </option>
+          ))}
         </Select>
       )}
     </Field>

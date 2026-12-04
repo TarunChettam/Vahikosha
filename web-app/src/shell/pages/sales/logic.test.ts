@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { toPaise } from "../money/shared";
 import {
-  Draft, LineQuote, docToDraft, draftProblems, draftToInput, draftTotals, emptyDraft, groupByCompany, historyText, lineMoney,
+  Draft, LineQuote, docToDraft, isDateError, draftProblems, draftToInput, draftTotals, emptyDraft, groupByCompany, historyText, lineMoney,
   parsePercent, parseQty, priceChanged, qtyText, rateText, shortBy,
 } from "./logic";
 import type { Doc } from "./types";
@@ -120,6 +120,11 @@ describe("other helpers", () => {
     expect(shortBy(5000, -2000)).toBe(5000);
     expect(shortBy(5000, null)).toBe(0);
   });
+  it("spots date errors from the server", () => {
+    expect(isDateError("sales_backdate", "Only an Owner or Accountant can date a document more than 7 days back")).toBe(true);
+    expect(isDateError("bad_request", "the date cannot be more than 30 days ahead")).toBe(true);
+    expect(isDateError("bad_request", "add at least one product")).toBe(false);
+  });
   it("words the history", () => {
     expect(historyText("sales.doc_submitted", { status: "waiting_approval", approval_reasons: [] })).toBe("Sent on: Waiting for approval");
     expect(historyText("sales.doc_cancelled", { reason: "Party asked", note: null })).toBe("Cancelled: Party asked");
@@ -130,8 +135,8 @@ describe("other helpers", () => {
       parts: [{
         company: { id: "A", name: "A" }, party: { id: "pa", name: "Ganesh" }, invoice_guid: null,
         lines: [
-          { product: { id: "p1", name: "Fan", tally_item: null }, unit: "Nos", qty: 2500, price_changed: true, rate_paise: 235_000, price_reason: "deal", note: null },
-          { product: { id: "p2", name: "Bulb", tally_item: null }, unit: "Nos", qty: 1000, price_changed: false, rate_paise: 6000, price_reason: null, note: "x" },
+          { id: "l1", product: { id: "p1", name: "Fan", tally_item: null }, unit: "Nos", qty: 2500, price_changed: true, rate_paise: 235_000, price_reason: "deal", note: null },
+          { id: "l2", product: { id: "p2", name: "Bulb", tally_item: null }, unit: "Nos", qty: 1000, price_changed: false, rate_paise: 6000, price_reason: null, note: "x" },
         ],
       }],
     } as unknown as Doc;
@@ -139,5 +144,9 @@ describe("other helpers", () => {
     expect(d.version).toBe(4);
     expect(d.parties.A).toEqual({ id: "pa", name: "Ganesh" });
     expect(d.lines.map((l) => [l.qty, l.rate, l.reason])).toEqual([["2.5", "2350.00", "deal"], ["1", "", ""]]);
+    expect(d.lines.map((l) => l.line_id)).toEqual(["l1", "l2"]);
+    // Editing sends each saved line's ID back, so its price history is kept.
+    const body = draftToInput(d, "A", {}, toPaise, false);
+    expect(body.parts[0]!.lines.map((l) => (l as { line_id?: string }).line_id)).toEqual(["l1", "l2"]);
   });
 });

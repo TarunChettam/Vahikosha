@@ -157,6 +157,8 @@ export type DraftProduct = { id: string; name: string; unit: string | null };
 /** One line as the form holds it. `rate` is empty while the list price applies. */
 export type DraftLine = {
   key: string;
+  /** The saved line's ID when editing, so the server keeps its price history. */
+  line_id?: string;
   company_id: string;
   product: DraftProduct | null;
   qty: string;
@@ -257,6 +259,7 @@ export function draftToInput(d: Draft, anchor: string, quotes: Record<string, Li
           const q = quotes[l.key];
           const changed = !!q?.sees_prices && priceChanged(l, q, toPaise);
           return {
+            ...(l.line_id ? { line_id: l.line_id } : {}),
             product_id: l.product!.id,
             qty: parseQty(l.qty) ?? 0,
             ...(changed ? { rate_paise: toPaise(l.rate), gst_mode: q!.gst_mode, price_reason: l.reason.trim() || null } : {}),
@@ -307,6 +310,7 @@ export function docToDraft(doc: Doc): Draft {
     for (const l of p.lines) {
       lines.push({
         key: lineKey(),
+        line_id: l.id,
         company_id: cid,
         product: { id: l.product.id, name: l.product.name, unit: l.unit },
         qty: qtyText(l.qty),
@@ -320,6 +324,11 @@ export function docToDraft(doc: Doc): Draft {
     id: doc.id, kind: doc.kind, doc_date: doc.doc_date, valid_until: doc.valid_until ?? "", follow_up_on: doc.follow_up_on ?? "",
     notes: doc.notes ?? "", return_reason: doc.return_reason ?? "", parties, invoices, lines, version: doc.version,
   };
+}
+
+/** Is a save error about the document's date (too far back or ahead)? It is then shown at the date. */
+export function isDateError(code: string | undefined, message: string): boolean {
+  return code === "sales_backdate" || /\bdate\b.*\b(back|ahead)\b/i.test(message);
 }
 
 /** Short stock never blocks: a line asks for more than the free stock -> it stays pending. */

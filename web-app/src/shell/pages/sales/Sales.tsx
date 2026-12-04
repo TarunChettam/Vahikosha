@@ -2,8 +2,9 @@
 // here writes to Tally; the accountant makes each company's invoice in Tally as usual and links
 // it to the order afterwards.
 
-import { useState } from "react";
-import { Banner, Button, EmptyState, Loading, PageHeader, Select, Tabs } from "../../../ui/kit";
+import { useEffect, useState } from "react";
+import { bridge } from "../../../bridge";
+import { Banner, Button, Dialog, EmptyState, Field, Loading, PageHeader, Select, Tabs, TextInput } from "../../../ui/kit";
 import { SearchBox, useDebounced } from "../../../ui/list";
 import { dmy, qty } from "../../../ui/money";
 import { useSession } from "../../session";
@@ -70,7 +71,12 @@ function SalesList({ tab, setTab, onOpen, onNew }: { tab: Tab; setTab: (t: Tab) 
       <PageHeader
         title="Sales & Orders"
         subtitle="Enquiries, quotations, orders and returns. Orders are never pushed to Tally: invoices are made in Tally and linked here."
-        actions={canCreate ? <Button variant="primary" icon={KIND[kind].icon} onClick={() => onNew(kind)}>New {KIND[kind].one.toLowerCase()}</Button> : undefined}
+        actions={
+          <>
+            <ApprovalRules />
+            {canCreate ? <Button variant="primary" icon={KIND[kind].icon} onClick={() => onNew(kind)}>New {KIND[kind].one.toLowerCase()}</Button> : null}
+          </>
+        }
       />
       <Tabs tabs={tabs} value={tab} onChange={setTab} label="Sales" />
       {tab === "pending" ? <PendingLines onOpen={onOpen} /> : tab === "approval" ? (
@@ -251,5 +257,51 @@ function PendingLines({ onOpen }: { onOpen: (id: string) => void }) {
         </>
       )}
     </div>
+  );
+}
+
+type Settings = { overdue_days: number; can_change: boolean };
+
+/** When an order waits for approval because of an overdue bill: shown to everyone, changed only
+ *  by those the server says may (can_change). */
+function ApprovalRules() {
+  const s = useSession();
+  const cfg = useLoad<Settings>(s.ws("/sales/settings"));
+  const [open, setOpen] = useState(false);
+  const [days, setDays] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    if (open && cfg.data) (setDays(String(cfg.data.overdue_days)), setError(null));
+  }, [open, cfg.data]);
+  if (!cfg.data?.can_change) return null;
+  async function save() {
+    const n = Number(days);
+    if (!Number.isInteger(n) || n < 1 || n > 3650) return setError("Enter a number of days from 1 to 3650.");
+    setBusy(true);
+    setError(null);
+    try {
+      cfg.setData(await bridge.api<Settings>("PUT", s.ws("/sales/settings"), { overdue_days: n }));
+      setOpen(false);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <>
+      <Button icon="approve" onClick={() => setOpen(true)}>Approval rules</Button>
+      <Dialog open={open} title="When an order waits for approval" onClose={() => setOpen(false)} size="sm"
+        footer={<><Button variant="ghost" onClick={() => setOpen(false)}>Cancel</Button><Button variant="primary" busy={busy} onClick={() => void save()}>Save</Button></>}>
+        <div className="form">
+          {error ? <Banner tone="danger">{error}</Banner> : null}
+          <p>An order waits for the Owner or an Accountant when the party is over its credit limit, or has a bill overdue by more than:</p>
+          <Field label="Days overdue" hint="For every company of the organisation.">
+            {(p) => <TextInput {...p} inputMode="numeric" value={days} onChange={(e) => setDays(e.target.value)} onKeyDown={(e) => e.key === "Enter" && void save()} />}
+          </Field>
+        </div>
+      </Dialog>
+    </>
   );
 }
