@@ -59,7 +59,7 @@ pub fn tally_sync(status: Option<&Value>, now_ms: i64) -> Light {
     if links.is_empty() {
         return Light::new(
             Level::Warn,
-            "Tally sync: not linked yet. Open Vahikosha Sync to link.",
+            "Tally sync: not linked yet. Open Tally Sync settings to link.",
         );
     }
     if let Some(bad) = links.iter().find(|l| {
