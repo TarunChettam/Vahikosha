@@ -15,8 +15,9 @@ You are the primary engineering coordinator. Inspect first, plan, delegate bound
 - VahiKosha complements TallyPrime; TallyPrime remains accounting system of record.
 - Direction: flexible core platform; distributor workflows are the first complete solution.
 - SQLite is the current database decision. PostgreSQL migration work is historical/audit-only unless owner changes this.
-- Windows office operation is local-first. Android has its own local database and durable sync outbox.
-- Clients must not open a shared central SQLite database over a network share; use a Local API/service boundary.
+- One Vahikosha server owns the encrypted SQLite database and the API. The web app (PCs and phones), the Tally connector and Vahikosha Sync are clients of that server.
+- Phones keep an encrypted offline outbox for work done without signal; it sends when back online.
+- Only the Vahikosha server opens the database file; never over a network share, never directly from a client.
 - Offline work must never silently lose queued changes.
 - Licence model: workspace + device. Device attachment requires owner approval.
 - Users may switch only between authorised workspaces.
