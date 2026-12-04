@@ -306,6 +306,13 @@ begin
     begin
       AddNote('Moving the existing server did not work, so it was left running exactly as before. Nothing was lost. Details: ' + LogFile);
       Exit;
+    end
+    else if Code = 10 then
+    begin
+      { Never start an empty new server beside the old one: it would make a fresh database and
+        then fail, because the old server still holds the port. }
+      AddNote('Setup could not find the data of the server already running on this PC, so it was left running and the new server was not started. Nothing was lost. Details: ' + LogFile);
+      Exit;
     end;
   end;
 
