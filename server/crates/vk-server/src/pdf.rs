@@ -112,6 +112,8 @@ pub struct Pdf {
     fonts: [FontUse; 2],
     images: Vec<Image>,
     pages: Vec<Page>,
+    /// Write to this page instead of the last one (for "Page 1 of 3" footers).
+    on: Option<usize>,
 }
 
 impl Default for Pdf {
@@ -122,11 +124,17 @@ impl Default for Pdf {
 
 impl Pdf {
     pub fn new() -> Self {
-        Self { fonts: [FontUse::new(REGULAR, "VkSans"), FontUse::new(BOLD, "VkSans-Bold")], images: Vec::new(), pages: Vec::new() }
+        Self { fonts: [FontUse::new(REGULAR, "VkSans"), FontUse::new(BOLD, "VkSans-Bold")], images: Vec::new(), pages: Vec::new(), on: None }
     }
 
     pub fn new_page(&mut self) {
+        self.on = None;
         self.pages.push(Page::default());
+    }
+
+    /// Draw on page `i` (from 0) from now on; None goes back to the last page.
+    pub fn goto_page(&mut self, i: Option<usize>) {
+        self.on = i.filter(|i| *i < self.pages.len());
     }
 
     pub fn page_count(&self) -> usize {
@@ -137,7 +145,10 @@ impl Pdf {
         if self.pages.is_empty() {
             self.new_page();
         }
-        self.pages.last_mut().expect("a page")
+        match self.on {
+            Some(i) => &mut self.pages[i],
+            None => self.pages.last_mut().expect("a page"),
+        }
     }
 
     /// Adds a JPEG once; returns its number for `image`. None when it is not a JPEG.

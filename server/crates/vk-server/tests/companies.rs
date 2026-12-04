@@ -480,6 +480,17 @@ async fn demo_three_companies_for_screenshots() {
         m.add_master("LEDGER", "Nandi Electricals", "Sundry Debtors");
         sale(m, 70, "Kaveri Paints", "S-41", "36200.00");
         sale(m, 12, "Nandi Electricals", "S-42", "22750.00");
+        let a = m.bump();
+        let g = m.masters.iter_mut().find(|x| x.name == "Ganesh Agencies").unwrap();
+        g.opening = "-27358.00".into();
+        g.opening_bill = Some(("2025-26/HR/114".into(), days_ago(288), "-27358.00".into()));
+        g.alter_id = a;
+        m.add_master("LEDGER", "Cash", "Cash-in-Hand");
+        m.add_master("VOUCHERTYPE", "Receipt", "Receipt");
+        m.add_voucher(&days_ago(40), "Receipt", "RCPT/77", Some("Ganesh Agencies"),
+            vec![line("Ganesh Agencies", "10000.00", Some(("S-1", "Agst Ref"))), line("Cash", "-10000.00", None)], vec![]);
+        m.add_voucher(&days_ago(9), "Receipt", "RCPT/79", Some("Ganesh Agencies"),
+            vec![line("Ganesh Agencies", "10000.00", Some(("S-2", "Agst Ref"))), line("Cash", "-10000.00", None)], vec![]);
         let nut = m.add_master("STOCKITEM", "Nut M8", "Fasteners");
         nut.closing = "300.00".into();
         nut.qty = Some(" 50 Nos".into());
@@ -612,4 +623,37 @@ async fn together_or_separately_and_every_party_in_one_list() {
     assert_eq!(v["view"], "separate");
     let (st, _) = b.put("/companies/view", &b.owner, json!({ "view": "mixed" })).await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+/// Tarun, 4 Dec 2026: "Statement should like tally format". The ledger account behind the PDF:
+/// opening balance, every voucher on the party's ledger (To/By), totals and the closing balance.
+#[tokio::test]
+async fn the_statement_is_a_tally_ledger_account() {
+    let t = three().await;
+    let b = &t.b;
+    b.tally.with(|m| {
+        let a = m.bump();
+        let g = m.masters.iter_mut().find(|x| x.name == "Ganesh Agencies").unwrap();
+        g.opening = "-5000.00".into();
+        g.alter_id = a;
+        m.add_master("LEDGER", "Cash", "Cash-in-Hand");
+        m.add_voucher(&days_ago(1), "Receipt", "R-9", Some("Ganesh Agencies"),
+            vec![line("Ganesh Agencies", "10000.00", Some(("S-1", "Agst Ref"))), line("Cash", "-10000.00", None)], vec![]);
+    });
+    assert_eq!(b.sync().await["status"], "ok");
+    let ganesh = b.party("Ganesh Agencies").await;
+    let gid = ganesh["id"].as_str().unwrap();
+    let (st, v) = b.get(&format!("/companies/parties/{gid}/share"), &b.owner).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let mine = v["companies"].as_array().unwrap().iter().find(|c| c["id"] == b.ws.as_str()).unwrap();
+    let l = &mine["ledger"];
+    assert_eq!(l["opening_paise"], -500_000, "{l}");
+    // Sales of 59,000 plus the opening 5,000 on the debit side; the receipt of 10,000 on credit.
+    assert_eq!(l["debit_paise"], 6_400_000, "{l}");
+    assert_eq!(l["credit_paise"], 1_000_000, "{l}");
+    assert_eq!(l["closing_paise"], -5_400_000, "{l}");
+    assert!(l["from"].as_str().unwrap().ends_with("-04-01"), "{l}");
+    let (st, pdf) = b.h.get_bytes(&format!("/w/{}/companies/parties/{gid}/statement.pdf?content=statement", b.ws), &b.owner).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(pdf.starts_with(b"%PDF"));
 }
