@@ -111,6 +111,7 @@ const
 var
   AddressPage: TInputQueryWizardPage;
   HostPage: TWizardPage;
+  HostPreselected: Boolean;
   TokenEdit: TNewEdit;
   MoveCheck: TNewCheckBox;
   HadTunnel, HadOldServer, HadServerService: Boolean;
@@ -211,9 +212,6 @@ begin
   MoveCheck.Checked := True;
   MoveCheck.Visible := HadOldServer;
 
-  { A PC that already runs the server or the tunnel gets the host option ticked. }
-  if HadOldServer or HadServerService or HadTunnel then
-    WizardSelectComponents('host');
 end;
 
 function ShouldSkipPage(PageID: Integer): Boolean;
@@ -375,6 +373,18 @@ procedure CurPageChanged(CurPageID: Integer);
 var
   T: String;
 begin
+  { A PC that already runs the server, the tunnel or the old log-on task gets "hosts Vahikosha"
+    picked. Done when the page shows (the list is not ready yet in InitializeWizard). }
+  if (CurPageID = wpSelectComponents) and not HostPreselected then
+  begin
+    HostPreselected := True;
+    if HadOldServer or HadServerService or HadTunnel then
+    begin
+      WizardForm.TypesCombo.ItemIndex := 1;
+      WizardForm.TypesCombo.OnChange(WizardForm.TypesCombo);
+      WizardSelectComponents('host');
+    end;
+  end;
   if CurPageID = wpFinished then
   begin
     T := 'Vahikosha Sync is installed. It runs in the background and starts with Windows, even when its window and icon are closed.' + #13#10#13#10 +
