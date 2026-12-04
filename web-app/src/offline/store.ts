@@ -1,11 +1,15 @@
-// Offline work on a phone: the collector's parties and bills, and receipts and follow-up notes
-// written with no signal, kept until they reach the server.
+// Offline work on a phone: the collector's parties and bills, the salesperson's parties, products,
+// prices and invoices, and receipts, follow-up notes, orders and return requests written with no
+// signal, kept until they reach the server (the sending rules are in outbox.ts).
 //
 // Everything is kept in this browser's IndexedDB, encrypted (AES-GCM) with a key made from the
 // person's password (PBKDF2, 310,000 rounds). The key is never stored on its own: while signed in,
 // a copy that cannot be exported is kept until sign-out; with no signal and no sign-in, the
 // password unlocks it again. Each entry carries an ID made on the phone, so sending it twice
 // still makes one entry.
+
+import { flushOutbox, FlushResult, OutboxItem, SentItem, withItem, withoutItem } from "./outbox";
+import type { SalesPack } from "./salesPack";
 
 const DB = "vk-offline";
 const STORE = "kv";
@@ -21,16 +25,7 @@ export type Pack = {
   made_at: number; today: string; workspace_id: string; workspace_name: string;
   parties: PackParty[]; cash_bank_ledgers: string[]; expense_ledgers: string[]; default_cash_ledger: string | null;
 };
-export type OutboxItem = {
-  id: string;
-  type: "receipt" | "follow_up";
-  workspace_id: string;
-  party: { id: string; name: string };
-  body: Record<string, unknown>;
-  created_at: number;
-  /** Why the server refused it (it stays until someone fixes or removes it). */
-  error?: string;
-};
+export type { OutboxItem, SentItem } from "./outbox";
 /** The product catalogue on the phone: products, stock state, and the prices this person may see
  *  (never cost). Photos are kept separately, also encrypted. */
 export type CatProduct = {
@@ -44,7 +39,13 @@ export type CataloguePack = {
   lists?: { id: string; name: string; gst_mode: "with" | "before"; is_default: boolean; prices: Record<string, CatPrice> }[];
   parties?: { id: string; name: string; lists: string[]; own_prices: Record<string, CatPrice> }[];
 };
-export type OfflineData = { pack: Pack | null; outbox: OutboxItem[]; catalogue?: CataloguePack | null };
+export type OfflineData = {
+  pack: Pack | null; outbox: OutboxItem[]; catalogue?: CataloguePack | null;
+  /** Orders and return requests: the salesperson's parties, products, prices and invoices. */
+  sales?: SalesPack | null;
+  /** Sales documents the server accepted lately, with the number it gave. */
+  sent?: SentItem[];
+};
 
 type Meta = { salt: number[]; iv: number[]; check: number[] };
 type Blob_ = { iv: number[]; data: number[] };
@@ -128,8 +129,12 @@ export async function prepare(login: string, password: string): Promise<void> {
           return;
         }
       } catch {
-        // The password changed since: the old offline copy cannot be read any more.
+        // The password changed since: the old copy cannot be read with the new password.
       }
+      // Work still waiting to be sent is never thrown away: it is kept, locked with the old
+      // password, until the person opens it with that password (see unlockOld).
+      const old = await get<Blob_>(`data:${l}`);
+      if (old) await put(`locked:${l}:${Date.now()}`, { meta, data: old });
       await del(`data:${l}`);
       await delPrefix(`thumb:${l}:`);
     }
@@ -166,6 +171,11 @@ async function current(): Promise<{ login: string; key: CryptoKey } | null> {
   return live;
 }
 
+/** Who the open offline copy belongs to (null when locked). */
+export async function currentLogin(): Promise<string | null> {
+  return (await current())?.login ?? null;
+}
+
 export async function isUnlocked() {
   return (await current()) !== null;
 }
@@ -182,15 +192,61 @@ export async function hasData(login: string | null | undefined): Promise<boolean
 }
 
 export async function load(): Promise<OfflineData> {
+  try {
+    return await loadStrict();
+  } catch {
+    return { pack: null, outbox: [] };
+  }
+}
+
+/** Like load, but a copy that cannot be read is an error, so a save never writes over it. */
+async function loadStrict(): Promise<OfflineData> {
   const c = await current();
   if (!c) return { pack: null, outbox: [] };
   const b = await get<Blob_>(`data:${c.login}`);
   if (!b) return { pack: null, outbox: [] };
-  try {
-    return JSON.parse(await open_(c.key, b)) as OfflineData;
-  } catch {
-    return { pack: null, outbox: [] };
+  const d = JSON.parse(await open_(c.key, b)) as OfflineData;
+  return { ...d, outbox: d.outbox ?? [] };
+}
+
+type Locked = { meta: Meta; data: Blob_ };
+async function lockedKeys(login: string): Promise<string[]> {
+  const d = await db();
+  const prefix = `locked:${norm(login)}:`;
+  return new Promise((ok, fail) => {
+    const r = d.transaction(STORE).objectStore(STORE).getAllKeys(IDBKeyRange.bound(prefix, `${prefix}\uffff`));
+    r.onsuccess = () => ok(r.result.map(String));
+    r.onerror = () => fail(r.error);
+  });
+}
+
+/** Offline work kept from before a password change (still locked with the old password). */
+export async function lockedCount(login: string | null | undefined): Promise<number> {
+  if (!login) return 0;
+  return (await lockedKeys(login).catch(() => [])).length;
+}
+
+/** Open work kept from before a password change with the old password, and put its unsent items
+ *  back in the outbox. Returns how many items came back, or null when the password does not open it. */
+export async function unlockOld(login: string, oldPassword: string): Promise<number | null> {
+  let back = 0;
+  let opened = false;
+  for (const k of await lockedKeys(login)) {
+    const v = await get<Locked>(k);
+    if (!v) continue;
+    try {
+      const key = await derive(oldPassword, new Uint8Array(v.meta.salt));
+      const old = JSON.parse(await open_(key, v.data)) as OfflineData;
+      opened = true;
+      const items = old.outbox ?? [];
+      await update((d) => items.reduce((acc, it) => (acc.outbox.some((x) => x.id === it.id) ? acc : withItem(acc, it) as OfflineData), d));
+      back += items.length;
+      await del(k);
+    } catch {
+      // Not this password, or not this copy: it stays.
+    }
   }
+  return opened ? back : null;
 }
 
 async function save(d: OfflineData) {
@@ -203,7 +259,7 @@ async function save(d: OfflineData) {
 let chain: Promise<unknown> = Promise.resolve();
 export function update(f: (d: OfflineData) => OfflineData): Promise<OfflineData> {
   const next = chain.then(async () => {
-    const d = f(await load());
+    const d = f(await loadStrict());
     await save(d);
     return d;
   });
@@ -213,6 +269,7 @@ export function update(f: (d: OfflineData) => OfflineData): Promise<OfflineData>
 
 export const setPack = (pack: Pack) => update((d) => ({ ...d, pack }));
 export const setCatalogue = (catalogue: CataloguePack) => update((d) => ({ ...d, catalogue }));
+export const setSalesPack = (sales: SalesPack) => update((d) => ({ ...d, sales }));
 
 // Product photos (small ones), each sealed on its own so the catalogue stays quick to open.
 type SealedBytes = { iv: number[]; data: ArrayBuffer };
@@ -257,27 +314,11 @@ export function offlinePrice(cat: CataloguePack, productId: string, partyId: str
   }
   return null;
 }
-export const addToOutbox = (item: OutboxItem) => update((d) => ({ ...d, outbox: [...d.outbox.filter((x) => x.id !== item.id), item] }));
-export const removeFromOutbox = (id: string) => update((d) => ({ ...d, outbox: d.outbox.filter((x) => x.id !== id) }));
+export const addToOutbox = (item: OutboxItem) => update((d) => withItem(d, item) as OfflineData);
+export const removeFromOutbox = (id: string) => update((d) => withoutItem(d, id) as OfflineData);
 
-/** Send what was written offline. Stops at the first network failure; a refusal is kept with
- *  the server's reason. Returns how many went. */
-export async function flush(api: <T>(method: "POST", path: string, body: unknown) => Promise<T>, workspaceId: string): Promise<{ sent: number; refused: number }> {
-  const { outbox } = await load();
-  let sent = 0;
-  let refused = 0;
-  for (const it of outbox.filter((x) => x.workspace_id === workspaceId && !x.error)) {
-    const path = it.type === "receipt" ? `/w/${it.workspace_id}/money/entries` : `/w/${it.workspace_id}/follow-ups`;
-    try {
-      await api("POST", path, { ...it.body, id: it.id, offline: true });
-      await removeFromOutbox(it.id);
-      sent++;
-    } catch (e) {
-      const err = e as { code?: string; message?: string; status?: number };
-      if (err.code === "network" || !err.status || err.status >= 500) break;
-      refused++;
-      await update((d) => ({ ...d, outbox: d.outbox.map((x) => (x.id === it.id ? { ...x, error: err.message ?? "Refused" } : x)) }));
-    }
-  }
-  return { sent, refused };
+/** Send what was written offline, oldest first, for the businesses this person can open (see
+ *  outbox.ts for the rules). `force` skips the wait after a failed try ("Send now"). */
+export function flush(api: (method: "POST", path: string, body: unknown) => Promise<unknown>, workspaces: string[] | null, force = false): Promise<FlushResult> {
+  return flushOutbox({ read: loadStrict, update: (f) => update((d) => f(d) as OfflineData) }, api, { workspaces, force });
 }

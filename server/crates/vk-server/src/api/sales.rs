@@ -2697,3 +2697,217 @@ pub async fn invoices_for_party(State(state): State<AppState>, ctx: WsCtx, Query
         .await
         .map(Json)
 }
+
+// ---------- the phone's offline copy for orders and return requests ----------
+
+/// Sales invoices of the last this many days are kept on the phone for return requests.
+pub const PACK_INVOICE_DAYS: i64 = 90;
+/// Most invoices kept per party, and per company.
+pub const PACK_INVOICES_PER_PARTY: usize = 10;
+pub const PACK_INVOICES_PER_COMPANY: usize = 3000;
+/// Most parties and products kept per company.
+pub const PACK_PARTIES: usize = 2000;
+pub const PACK_PRODUCTS: usize = 5000;
+
+/// The phone's copy for writing orders and return requests with no signal, for every company of
+/// the organisation this person may write sales in (sales.create there):
+/// - their parties (sales.create scope, not archived), each with the same party in the other
+///   companies of the pack when the two are linked;
+/// - products (only with inventory.view there, as the product picker), with free stock: Tally's
+///   closing quantity less what confirmed orders still have to deliver, and the Tally copy's age;
+/// - with prices.view only: the price lists, each party's own prices and the lists it buys on,
+///   and the schemes of their parties and their parties' groups. Never cost;
+/// - each party's live Sales-family invoices of the last 90 days (amounts only with prices.view).
+///
+/// Everything the phone works out from this is checked again when the document reaches the
+/// server: prices, schemes and free quantities are recomputed there, and an offline line that
+/// kept a rate the server would not give waits for approval.
+pub async fn offline_pack(State(state): State<AppState>, ctx: WsCtx) -> ApiResult<Json<Value>> {
+    state
+        .db(move |s| {
+            s.store.read(|c| {
+                let acc = Access::load(c, &ctx)?;
+                let now = now_ms();
+                let today = books::india_today(now);
+                let since = books::add_days(&today, -PACK_INVOICE_DAYS).unwrap_or_else(|| today.clone());
+                let mut stock = Stock::new(&acc.org);
+                let mut out_cos: Vec<Value> = Vec::new();
+                let mut party_rows: Vec<Vec<Value>> = Vec::new();
+                // Pack parties per company, by company ID.
+                let mut in_pack: HashMap<String, HashSet<String>> = HashMap::new();
+                for co in &acc.cos {
+                    let ws = co.ctx.workspace_id.clone();
+                    let Some(scope) = co.ctx.perms.scope("sales", "create") else { continue };
+                    let ps = PartyScope::new(&co.ctx, scope);
+                    let sees = co.ctx.perms.allows("prices", "view");
+                    let sees_products = co.ctx.perms.allows("inventory", "view");
+
+                    let rows: Vec<(String, String, Option<String>, Option<String>)> = c
+                        .prepare(&format!(
+                            "SELECT p.id, p.name, COALESCE(NULLIF(l.mobile, ''), NULLIF(l.phone, ''), p.phone), p.group_id FROM party p
+                             LEFT JOIN tally_ledger l ON l.workspace_id = p.workspace_id AND l.guid = p.tally_ledger_guid
+                             WHERE p.workspace_id = ?1 AND p.archived_at IS NULL AND {} ORDER BY p.name COLLATE NOCASE LIMIT {PACK_PARTIES}",
+                            ps.sql()
+                        ))?
+                        .query_map([&ws], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                        .collect::<rusqlite::Result<_>>()?;
+                    let types = voucher_types(c, &ws, "Sales")?;
+                    let marks = (0..types.len()).map(|i| format!("?{}", i + 4)).collect::<Vec<_>>().join(",");
+                    let inv_sql = format!(
+                        "SELECT v.guid, v.number, v.vdate, v.voucher_type, ABS(v.amount_paise) FROM tally_voucher v
+                         WHERE v.workspace_id = ?1 AND v.party = ?2 AND v.vdate >= ?3 AND v.voucher_type IN ({marks})
+                           AND v.is_cancelled = 0 AND v.is_optional = 0 AND v.deleted_in_tally = 0
+                         ORDER BY v.vdate DESC, v.number DESC LIMIT {PACK_INVOICES_PER_PARTY}"
+                    );
+                    let mut inv_left = PACK_INVOICES_PER_COMPANY;
+                    let mut groups: HashSet<String> = HashSet::new();
+                    let mut ids: HashSet<String> = HashSet::new();
+                    let mut parties = Vec::new();
+                    for (id, name, phone, group) in rows {
+                        let mut invoices = Vec::new();
+                        if inv_left > 0
+                            && let Some(ledger) = party_ledger_name(c, &ws, &id)?
+                        {
+                            let mut args: Vec<String> = vec![ws.clone(), ledger, since.clone()];
+                            args.extend(types.iter().cloned());
+                            let found: Vec<(String, Option<String>, String, String, i64)> = c
+                                .prepare(&inv_sql)?
+                                .query_map(rusqlite::params_from_iter(args.iter()), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+                                .collect::<rusqlite::Result<_>>()?;
+                            for (guid, number, date, vtype, amount) in found.into_iter().take(inv_left) {
+                                let mut items = voucher_items(c, &ws, &guid)?;
+                                if !sees {
+                                    for i in &mut items {
+                                        i["rate_paise"] = Value::Null;
+                                        i["amount_paise"] = Value::Null;
+                                    }
+                                }
+                                invoices.push(json!({
+                                    "guid": guid, "number": number, "date": date, "voucher_type": vtype,
+                                    "amount_paise": if sees { json!(amount) } else { Value::Null }, "items": items,
+                                }));
+                                inv_left -= 1;
+                            }
+                        }
+                        let mut p = json!({ "id": id, "name": name, "phone": phone, "invoices": invoices, "linked": [] });
+                        if sees {
+                            p["group_id"] = json!(group);
+                            p["lists"] = json!(prices::lists_for_party(c, &ws, Some(&id))?.into_iter().map(|(_, l, _)| l).collect::<Vec<_>>());
+                            p["own_prices"] = super::catalogue::prices_in_force(c, "party_id", &id, &today)?;
+                        }
+                        if let Some(g) = group {
+                            groups.insert(g);
+                        }
+                        ids.insert(id);
+                        parties.push(p);
+                    }
+
+                    let mut products = Vec::new();
+                    if sees_products {
+                        let reserved = stock.reserved_in(c, &ws)?.clone();
+                        let mut st = c.prepare(&format!(
+                            "SELECT p.id, p.name, COALESCE(i.unit, p.unit), COALESCE(i.gst_rate_bp, p.gst_rate_bp), p.mrp_paise, p.brand, p.pack_size,
+                                    p.barcode, p.other_names, i.name, CASE WHEN i.deleted_in_tally = 0 THEN i.closing_qty END
+                             FROM product p LEFT JOIN tally_stock_item i ON i.workspace_id = p.workspace_id AND i.guid = p.tally_item_guid
+                             WHERE p.workspace_id = ?1 AND p.hidden_at IS NULL ORDER BY p.name COLLATE NOCASE LIMIT {PACK_PRODUCTS}"
+                        ))?;
+                        let rows = st.query_map([&ws], |r| {
+                            let id: String = r.get(0)?;
+                            let closing: Option<i64> = r.get(10)?;
+                            let on_orders = reserved.get(&id).copied().unwrap_or(0);
+                            let others: Option<String> = r.get(8)?;
+                            Ok(json!({
+                                "id": id, "name": r.get::<_, String>(1)?, "unit": r.get::<_, Option<String>>(2)?, "gst_rate_bp": r.get::<_, Option<i64>>(3)?,
+                                "mrp_paise": r.get::<_, Option<i64>>(4)?, "brand": r.get::<_, Option<String>>(5)?, "pack_size": r.get::<_, Option<String>>(6)?,
+                                "barcode": r.get::<_, Option<String>>(7)?, "tally_item": r.get::<_, Option<String>>(9)?,
+                                "other_names": others.as_deref().map(|s| s.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>()).unwrap_or_default(),
+                                "free_stock": { "tally_qty": closing, "on_orders_qty": on_orders, "free_qty": closing.map(|q| q - on_orders) },
+                            }))
+                        })?;
+                        for row in rows {
+                            products.push(row?);
+                        }
+                    }
+
+                    let mut co_json = json!({
+                        "id": ws, "name": co.name, "sees_prices": sees, "sees_products": sees_products,
+                        "freshness": stock.freshness(c, &ws)?, "products": products,
+                    });
+                    if sees {
+                        let mut lists = Vec::new();
+                        let rows: Vec<(String, String, String, bool)> = c
+                            .prepare("SELECT id, name, gst_mode, is_default FROM price_list WHERE workspace_id = ?1 AND archived_at IS NULL ORDER BY is_default DESC, name COLLATE NOCASE")?
+                            .query_map([&ws], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                            .collect::<rusqlite::Result<_>>()?;
+                        for (id, name, mode, def) in rows {
+                            lists.push(json!({ "id": id, "name": name, "gst_mode": mode, "is_default": def, "prices": super::catalogue::prices_in_force(c, "list_id", &id, &today)? }));
+                        }
+                        co_json["lists"] = json!(lists);
+                        // Schemes of these parties and of their groups only; not other parties' deals.
+                        let schemes: Vec<Value> = c
+                            .prepare(&format!(
+                                "SELECT {SCHEME_COLS} FROM party_scheme s WHERE s.workspace_id = ?1 AND s.archived_at IS NULL
+                                   AND (s.valid_to IS NULL OR s.valid_to >= ?2) ORDER BY s.created_at, s.rowid"
+                            ))?
+                            .query_map(params![ws, today], scheme_row)?
+                            .collect::<rusqlite::Result<Vec<_>>>()?
+                            .into_iter()
+                            .filter(|s| s.party_id.as_ref().is_some_and(|p| ids.contains(p)) || s.group_id.as_ref().is_some_and(|g| groups.contains(g)))
+                            .map(|s| s.json())
+                            .collect();
+                        co_json["schemes"] = json!(schemes);
+                    }
+                    in_pack.insert(ws.clone(), ids);
+                    out_cos.push(co_json);
+                    party_rows.push(parties);
+                }
+                if out_cos.is_empty() {
+                    return Err(ApiError::Forbidden);
+                }
+                // The same party in the other companies of the pack, through the All companies links.
+                if out_cos.len() > 1 {
+                    let links = super::companies::party_links(c, &acc.org, &acc.cos)?;
+                    let members = links.members();
+                    let index: HashMap<&str, usize> = out_cos.iter().enumerate().filter_map(|(i, v)| v["id"].as_str().map(|s| (s, i))).collect();
+                    let mut linked: HashMap<(usize, String), Vec<Value>> = HashMap::new();
+                    for (k, r) in links.recs.iter().enumerate() {
+                        let ws = acc.cos[r.company].ctx.workspace_id.as_str();
+                        let Some(&ci) = index.get(ws) else { continue };
+                        if !in_pack[ws].contains(&r.id) {
+                            continue;
+                        }
+                        let list: Vec<Value> = members[&links.group[k]]
+                            .iter()
+                            .map(|&j| &links.recs[j])
+                            .filter(|o| o.company != r.company)
+                            .filter(|o| in_pack.get(acc.cos[o.company].ctx.workspace_id.as_str()).is_some_and(|set| set.contains(&o.id)))
+                            .map(|o| json!({ "company_id": acc.cos[o.company].ctx.workspace_id, "party_id": o.id, "name": o.name }))
+                            .collect();
+                        if !list.is_empty() {
+                            linked.insert((ci, r.id.clone()), list);
+                        }
+                    }
+                    for (ci, parties) in party_rows.iter_mut().enumerate() {
+                        for p in parties.iter_mut() {
+                            let id = p["id"].as_str().unwrap_or_default().to_string();
+                            if let Some(l) = linked.remove(&(ci, id)) {
+                                p["linked"] = json!(l);
+                            }
+                        }
+                    }
+                }
+                for (co, parties) in out_cos.iter_mut().zip(party_rows) {
+                    co["parties"] = json!(parties);
+                }
+                Ok(Json(json!({
+                    "made_at": now,
+                    "today": today,
+                    "organisation_id": acc.org,
+                    "user_id": acc.me,
+                    "invoice_days": PACK_INVOICE_DAYS,
+                    "companies": out_cos,
+                })))
+            })
+        })
+        .await
+}

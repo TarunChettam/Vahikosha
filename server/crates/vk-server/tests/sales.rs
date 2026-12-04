@@ -6,6 +6,8 @@
 
 mod common;
 
+use std::collections::{HashMap, HashSet};
+
 use axum::http::StatusCode;
 use common::books_env::{Books, Pc, connect_company, days_ago, today};
 use common::fake_tally::{FakeTally, Flavor, Item, line};
@@ -1017,5 +1019,237 @@ async fn the_return_form_lists_the_partys_own_sales_invoices() {
     let (_, store) = b.member("gopal", "Gopal Stores", "warehouse_staff").await;
     let (st, _) = b.get(&url(&s.lakshmi, ""), &store).await;
     assert!(st == StatusCode::FORBIDDEN || st == StatusCode::NOT_FOUND, "{st}");
+    nothing_pushed(b, &b.ws, &b.tally).await;
+}
+
+// ---------- the phone's offline copy for orders and returns ----------
+
+fn names(v: &Value) -> Vec<String> {
+    v.as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap().to_string()).collect()
+}
+
+#[tokio::test]
+async fn the_phone_pack_holds_only_what_the_salesperson_may_see() {
+    let s = shop().await;
+    let b = &s.b;
+    let (spid, sp) = b.member("sunil", "Sunil Sales", "salesperson").await;
+    b.patch(&format!("/parties/{}", s.lakshmi), &b.owner, json!({ "salesperson_id": spid })).await;
+    // Lakshmi's and Ganesh's own schemes; a scheme of Lakshmi's group and of another group.
+    let (_, g) = b.post("/party-groups", &b.owner, json!({ "name": "Big Dealers" })).await;
+    let (_, g2) = b.post("/party-groups", &b.owner, json!({ "name": "Other Dealers" })).await;
+    b.patch(&format!("/parties/{}", s.lakshmi), &b.owner, json!({ "group_id": g["id"] })).await;
+    let scheme = |body: Value| async move {
+        let (st, v) = b.post("/sales/schemes", &b.owner, body).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        id(&v)
+    };
+    let mine = scheme(json!({ "party_id": s.lakshmi, "product_id": s.fan, "kind": "discount", "min_qty": 5_000, "discount_bp": 500 })).await;
+    let theirs = scheme(json!({ "party_id": s.ganesh, "product_id": s.fan, "kind": "slab", "rate_paise": 200_000, "gst_mode": "before" })).await;
+    let group = scheme(json!({ "group_id": g["id"], "kind": "free", "buy_qty": 10_000, "free_qty": 1_000 })).await;
+    let other_group = scheme(json!({ "group_id": g2["id"], "kind": "discount", "discount_bp": 900 })).await;
+    let ended = scheme(json!({ "party_id": s.lakshmi, "kind": "discount", "discount_bp": 100, "valid_to": days_ago(1) })).await;
+    // Lakshmi's own price for bulbs, and Sales invoices: one in the window, one too old.
+    let (st, v) = b.post(&format!("/parties/{}/prices", s.lakshmi), &b.owner, json!({ "product_id": s.bulb, "price_paise": 5_500, "gst_mode": "before" })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    b.tally.with(|m| {
+        m.add_voucher(&days_ago(20), "Sales", "S-41", Some("Lakshmi Stores"),
+            vec![line("Lakshmi Stores", "-2400.00", Some(("S-41", "New Ref"))), line("Sales", "2400.00", None)],
+            vec![item("Ceiling Fan", "1 Nos", "2400.00/Nos", "2400.00")]);
+        m.add_voucher(&days_ago(120), "Sales", "S-0", Some("Lakshmi Stores"),
+            vec![line("Lakshmi Stores", "-60.00", Some(("S-0", "New Ref"))), line("Sales", "60.00", None)], vec![]);
+        m.add_voucher(&days_ago(3), "Sales", "S-44", Some("Ganesh Agencies"),
+            vec![line("Ganesh Agencies", "-600.00", Some(("S-44", "New Ref"))), line("Sales", "600.00", None)], vec![]);
+    });
+    assert_eq!(b.sync().await["status"], "ok");
+    // A confirmed order holds 2 fans.
+    ok_doc(b, &b.owner, "order", &s.ganesh, vec![ln(&s.fan, 2_000)], false).await;
+    let held = ok_doc(b, &b.owner, "order", &s.lakshmi, vec![ln(&s.fan, 2_000)], true).await;
+    let (st, held) = act_v(b, &b.owner, &id(&held), "approve").await;
+    assert_eq!((st, held["status"].as_str()), (StatusCode::OK, Some("confirmed")), "{held}");
+
+    let (st, p) = b.get("/sales/offline-pack", &sp).await;
+    assert_eq!(st, StatusCode::OK, "{p}");
+    assert!(p["made_at"].as_i64().unwrap() > 0 && p["today"] == today());
+    assert_eq!(p["invoice_days"], 90);
+    let cos = p["companies"].as_array().unwrap();
+    assert_eq!(cos.len(), 1);
+    let co = &cos[0];
+    assert_eq!((co["id"].as_str(), co["sees_prices"].as_bool()), (Some(b.ws.as_str()), Some(true)));
+    assert!(co["freshness"]["state"].is_string(), "{co}");
+    // Only Sunil's party.
+    assert_eq!(names(&co["parties"]), vec!["Lakshmi Stores"]);
+    let lk = &co["parties"][0];
+    assert_eq!(lk["group_id"], g["id"]);
+    assert_eq!(lk["own_prices"][&s.bulb], json!({ "price_paise": 5_500, "gst_mode": "before" }));
+    assert_eq!(lk["lists"].as_array().unwrap().len(), 1, "the default list: {lk}");
+    let inv: Vec<&str> = lk["invoices"].as_array().unwrap().iter().map(|i| i["number"].as_str().unwrap()).collect();
+    assert_eq!(inv, vec!["S-3", "S-41"], "last 90 days, newest first, only this party's");
+    assert_eq!(lk["invoices"][1]["items"][0]["item"], "Ceiling Fan");
+    assert_eq!(lk["invoices"][1]["amount_paise"], 240_000);
+    // Products with free stock and the Dealer list; no cost anywhere.
+    let fan = co["products"].as_array().unwrap().iter().find(|x| x["id"] == s.fan.as_str()).unwrap();
+    assert_eq!(fan["free_stock"], json!({ "tally_qty": 12_000, "on_orders_qty": 2_000, "free_qty": 10_000 }));
+    assert_eq!((fan["gst_rate_bp"].as_i64(), fan["tally_item"].as_str()), (Some(1800), Some("Ceiling Fan")));
+    let dealer = &co["lists"][0];
+    assert_eq!((dealer["name"].as_str(), dealer["prices"][&s.fan]["price_paise"].as_i64()), (Some("Dealer"), Some(240_000)));
+    let text = p.to_string();
+    assert!(!text.contains("cost") && !text.contains("closing_value"), "never cost: {text}");
+    // Schemes of Lakshmi and of her group, still running; never Ganesh's or another group's.
+    let ids: HashSet<&str> = co["schemes"].as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, HashSet::from([mine.as_str(), group.as_str()]), "{}", co["schemes"]);
+    assert!(!ids.contains(theirs.as_str()) && !ids.contains(other_group.as_str()) && !ids.contains(ended.as_str()));
+
+    // The Owner gets every party and every running scheme of a party or a group with parties
+    // (Other Dealers has none, so its scheme helps nobody on the phone).
+    let (_, op) = b.get("/sales/offline-pack", &b.owner).await;
+    let oco = &op["companies"][0];
+    let on = names(&oco["parties"]);
+    assert!(on.contains(&"Ganesh Agencies".to_string()) && on.contains(&"Lakshmi Stores".to_string()), "{on:?}");
+    let ids: HashSet<&str> = oco["schemes"].as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, HashSet::from([mine.as_str(), theirs.as_str(), group.as_str()]), "{}", oco["schemes"]);
+
+    // Without prices.view: no lists, own prices, schemes or invoice amounts.
+    salesperson_without_prices(b).await;
+    let (_, p) = b.get("/sales/offline-pack", &sp).await;
+    let co = &p["companies"][0];
+    assert_eq!(co["sees_prices"], false);
+    assert!(co.get("lists").is_none() && co.get("schemes").is_none(), "{co}");
+    let lk = &co["parties"][0];
+    assert!(lk.get("own_prices").is_none() && lk.get("lists").is_none() && lk.get("group_id").is_none(), "{lk}");
+    assert_eq!(lk["invoices"][1]["amount_paise"], Value::Null);
+    assert_eq!(lk["invoices"][1]["items"][0]["rate_paise"], Value::Null);
+    assert_eq!(lk["invoices"][1]["items"][0]["qty"], 1_000);
+    assert!(!co["products"].as_array().unwrap().is_empty(), "products and stock still");
+
+    // No sales.create anywhere: no pack.
+    let (_, store) = b.member("gopal", "Gopal Stores", "warehouse_staff").await;
+    let (st, _) = b.get("/sales/offline-pack", &store).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (_, coll) = b.member("ravi", "Ravi Collector", "collection_executive").await;
+    let (st, _) = b.get("/sales/offline-pack", &coll).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    nothing_pushed(b, &b.ws, &b.tally).await;
+}
+
+#[tokio::test]
+async fn the_phone_pack_covers_each_company_and_links_the_same_party() {
+    let s = shop().await;
+    let b = &s.b;
+    let (vam, bolt, shree, t2, _pc2) = two_companies(&s).await;
+    let (st, v) = b.post("/companies/links", &b.owner, json!({ "kind": "party", "a": s.lakshmi, "b": shree, "decision": "same" })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (st, p) = b.get("/sales/offline-pack", &b.owner).await;
+    assert_eq!(st, StatusCode::OK, "{p}");
+    let cos = p["companies"].as_array().unwrap();
+    assert_eq!(names(&p["companies"]), vec!["Demo Traders", "Vamana Enterprises"]);
+    let lk = cos[0]["parties"].as_array().unwrap().iter().find(|x| x["id"] == s.lakshmi.as_str()).unwrap();
+    assert_eq!(lk["linked"], json!([{ "company_id": vam, "party_id": shree, "name": "Shree Metals" }]));
+    let sh = cos[1]["parties"].as_array().unwrap().iter().find(|x| x["id"] == shree.as_str()).unwrap();
+    assert_eq!(sh["linked"][0]["party_id"], s.lakshmi.as_str());
+    assert_eq!(sh["invoices"][0]["number"], "V-2");
+    let b8 = cos[1]["products"].as_array().unwrap().iter().find(|x| x["id"] == bolt.as_str()).unwrap();
+    assert_eq!(b8["free_stock"]["tally_qty"], 4_000);
+    assert_eq!(cos[1]["lists"][0]["prices"][&bolt]["price_paise"], 10_000);
+    // Ganesh is linked to nothing.
+    let gn = cos[0]["parties"].as_array().unwrap().iter().find(|x| x["id"] == s.ganesh.as_str()).unwrap();
+    assert_eq!(gn["linked"], json!([]));
+    // A salesperson of Demo Traders only: one company, and no link into a company they cannot open.
+    let (spid, sp) = b.member("sunil", "Sunil Sales", "salesperson").await;
+    b.patch(&format!("/parties/{}", s.lakshmi), &b.owner, json!({ "salesperson_id": spid })).await;
+    let (_, p) = b.get("/sales/offline-pack", &sp).await;
+    assert_eq!(names(&p["companies"]), vec!["Demo Traders"]);
+    assert_eq!(p["companies"][0]["parties"][0]["linked"], json!([]));
+    // An order made from the pack reaches both companies, sent the way the phone sends it.
+    let body = json!({ "id": "phone-owner-two-cos-1", "kind": "order", "offline": true, "submit": true, "parts": [
+        { "workspace_id": b.ws, "party_id": s.lakshmi, "lines": [{ "product_id": s.fan, "qty": 1000, "rate_paise": 240_000, "gst_mode": "before" }] },
+        { "workspace_id": vam, "party_id": shree, "lines": [{ "product_id": bolt, "qty": 2000, "rate_paise": 10_000, "gst_mode": "before" }] },
+    ] });
+    let (st, o) = b.post("/sales/docs", &b.owner, body.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{o}");
+    assert_eq!((o["status"].as_str(), o["offline"].as_bool()), (Some("confirmed"), Some(true)), "{o}");
+    let (st, again) = b.post("/sales/docs", &b.owner, body).await;
+    assert_eq!((st, again["id"].clone()), (StatusCode::OK, o["id"].clone()));
+    nothing_pushed(b, &b.ws, &b.tally).await;
+    nothing_pushed(b, &vam, &t2).await;
+}
+
+/// A tiny deterministic random source, so the run is the same every time.
+struct Lcg(u64);
+impl Lcg {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 >> 33
+    }
+    fn pct(&mut self) -> u64 {
+        self.next() % 100
+    }
+}
+
+/// 300 orders queued on a phone with no signal, sent the way the phone sends them (oldest
+/// first, stopping at a network failure and trying again later), with requests lost before the
+/// server, answers lost after it, and the same order sent twice. Exactly 300 orders arrive.
+#[tokio::test]
+async fn three_hundred_queued_orders_arrive_once_through_failures_and_duplicates() {
+    let s = shop().await;
+    let b = &s.b;
+    let (spid, sp) = b.member("sunil", "Sunil Sales", "salesperson").await;
+    b.patch(&format!("/parties/{}", s.lakshmi), &b.owner, json!({ "salesperson_id": spid })).await;
+    const N: usize = 300;
+    let mut queue: Vec<(String, Value)> = (0..N)
+        .map(|i| {
+            let id = format!("phone-sunil-sim-{i:05}");
+            let lines = vec![json!({ "product_id": if i % 2 == 0 { &s.fan } else { &s.bulb }, "qty": 1000 + (i as i64 % 5) * 1000,
+                "rate_paise": if i % 2 == 0 { 240_000 } else { 6_000 }, "gst_mode": "before" })];
+            (id.clone(), json!({ "id": id, "kind": "order", "offline": true, "submit": true, "notes": format!("sim {i}"),
+                "parts": [{ "party_id": s.lakshmi, "lines": lines }] }))
+        })
+        .collect();
+    let mut rng = Lcg(20261204);
+    let mut labels: HashMap<String, String> = HashMap::new();
+    let (mut lost_requests, mut lost_answers, mut duplicates, mut rounds) = (0, 0, 0, 0);
+    while !queue.is_empty() {
+        rounds += 1;
+        assert!(rounds < 5_000, "the queue never emptied: {} left", queue.len());
+        // One run of the phone's sender: oldest first, until a network failure.
+        while let Some((id, body)) = queue.first().cloned() {
+            let roll = rng.pct();
+            if roll < 15 {
+                lost_requests += 1; // never reached the server
+                break;
+            }
+            let (st, v) = b.post("/sales/docs", &sp, body.clone()).await;
+            assert_eq!(st, StatusCode::OK, "{v}");
+            let label = v["label"].as_str().unwrap().to_string();
+            if let Some(first) = labels.insert(id.clone(), label.clone()) {
+                assert_eq!(first, label, "a resend must answer with the same document");
+            }
+            if roll < 30 {
+                lost_answers += 1; // the server kept it; the phone did not hear back
+                break;
+            }
+            if roll < 45 {
+                duplicates += 1; // sent twice (two quick taps, two tabs)
+                let (st, v2) = b.post("/sales/docs", &sp, body).await;
+                assert_eq!(st, StatusCode::OK, "{v2}");
+                assert_eq!(v2["id"], v["id"]);
+            }
+            queue.remove(0);
+        }
+    }
+    assert!(lost_requests > 10 && lost_answers > 10 && duplicates > 10, "{lost_requests} {lost_answers} {duplicates}");
+    let (st, list) = b.get("/sales/docs?kind=order", &sp).await;
+    assert_eq!(st, StatusCode::OK);
+    let docs = list["docs"].as_array().unwrap();
+    assert_eq!(docs.len(), N, "exactly {N} orders, none lost or doubled");
+    let ids: HashSet<&str> = docs.iter().map(|d| d["id"].as_str().unwrap()).collect();
+    assert_eq!(ids.len(), N);
+    assert!((0..N).all(|i| ids.contains(format!("phone-sunil-sim-{i:05}").as_str())));
+    let numbers: HashSet<i64> = docs.iter().map(|d| d["number"].as_i64().unwrap()).collect();
+    assert_eq!(numbers, (1..=N as i64).collect::<HashSet<_>>(), "numbers 1..{N}, no gaps or repeats");
+    assert!(docs.iter().all(|d| d["offline"] == true && d["status"] == "confirmed"), "{list}");
+    // Numbers follow the order the phone wrote them in (oldest first).
+    let mut by_id: Vec<(String, i64)> = docs.iter().map(|d| (d["id"].as_str().unwrap().to_string(), d["number"].as_i64().unwrap())).collect();
+    by_id.sort();
+    assert!(by_id.windows(2).all(|w| w[0].1 < w[1].1), "sent oldest first");
     nothing_pushed(b, &b.ws, &b.tally).await;
 }

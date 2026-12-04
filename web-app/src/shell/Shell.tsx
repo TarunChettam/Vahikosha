@@ -19,6 +19,7 @@ import { GlobalSearch } from "./GlobalSearch";
 import { PageBoundary } from "./PageBoundary";
 import * as offline from "../offline/store";
 import { OfflineDesk } from "../offline/OfflineDesk";
+import type { SalesPack } from "../offline/salesPack";
 
 const WS_KEY = "vk-last-workspace";
 const ALL = "__all_companies";
@@ -195,26 +196,50 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
     };
   }, [me, wsId, perms, refreshMe, signOut, partyId, productId, tab, group]);
 
-  // Field staff: keep their parties and bills on the phone for offline work, and send what was
-  // written offline as soon as the server answers.
+  // Field staff and salespeople: keep their parties, bills, products and prices on the phone for
+  // offline work, and send what was written offline as soon as the server answers: oldest first,
+  // trying again with a growing wait after a failure (see offline/outbox.ts). Nothing is dropped.
   const fieldWork = !!session?.can("receivables", "create");
+  const salesWork = !!session?.can("sales", "create");
+  const myWorkspaces = useMemo(() => me?.workspaces.map((w) => w.id) ?? null, [me]);
   useEffect(() => {
-    if (!session || !fieldWork || !online) return;
+    if (!session || !online) return;
     let live = true;
-    (async () => {
+    const send = async () => {
       if (!(await offline.isUnlocked())) return;
-      const r = await offline.flush((m, p, b) => bridge.api(m, p, b), session.workspaceId);
-      if (live && (r.sent || r.refused)) setSentNote(r.refused ? `${r.sent} sent from offline work; ${r.refused} not accepted, see Work offline.` : `${r.sent} entr${r.sent === 1 ? "y" : "ies"} written offline sent to Vahikosha.`);
+      const r = await offline.flush((m, p, b) => bridge.api(m, p, b), myWorkspaces);
+      if (live && (r.sent || r.refused)) {
+        const numbers = r.sentItems.map((x) => x.label).filter(Boolean);
+        setSentNote(
+          r.refused
+            ? `${r.sent} sent from offline work; ${r.refused} not accepted, see Work offline.`
+            : `${r.sent} entr${r.sent === 1 ? "y" : "ies"} written offline sent to Vahikosha${numbers.length ? ` (${numbers.slice(0, 5).join(", ")}${numbers.length > 5 ? "…" : ""})` : ""}.`,
+        );
+      }
+    };
+    const refresh = async () => {
+      if (!(await offline.isUnlocked())) return;
       const cur = await offline.load();
-      if (!cur.pack || cur.pack.workspace_id !== session.workspaceId || Date.now() - cur.pack.made_at > 15 * 60_000) {
+      if (fieldWork && (!cur.pack || cur.pack.workspace_id !== session.workspaceId || Date.now() - cur.pack.made_at > 15 * 60_000)) {
         const pack = await bridge.api<Omit<offline.Pack, "workspace_id" | "workspace_name">>("GET", session.ws("/money/offline-pack"));
         await offline.setPack({ ...pack, workspace_id: session.workspaceId, workspace_name: session.workspace.name });
       }
-    })().catch(() => undefined);
+      if (salesWork && (!cur.sales || cur.sales.workspace_id !== session.workspaceId || Date.now() - cur.sales.made_at > 30 * 60_000)) {
+        const pack = await bridge.api<Omit<SalesPack, "workspace_id">>("GET", session.ws("/sales/offline-pack"));
+        await offline.setSalesPack({ ...pack, workspace_id: session.workspaceId });
+      }
+    };
+    const tick = () => void send().catch(() => undefined).then(() => (fieldWork || salesWork ? refresh() : undefined)).catch(() => undefined);
+    tick();
+    // The outbox keeps its own wait after a failure; this only wakes it up.
+    const t = setInterval(() => void send().catch(() => undefined), 20_000);
+    const t2 = setInterval(() => void refresh().catch(() => undefined), 10 * 60_000);
     return () => {
       live = false;
+      clearInterval(t);
+      clearInterval(t2);
     };
-  }, [session, fieldWork, online]);
+  }, [session, fieldWork, salesWork, online, myWorkspaces]);
 
   // Anyone who sees products: keep the catalogue, small photos and the prices they may see on the
   // phone, so it opens with no signal. Refreshed every half hour while online.
@@ -362,8 +387,8 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
         <main id="main" className="content" onClick={() => menu && setMenu(false)}>
           {!online ? (
             <div className="content-banner">
-              <Banner tone="warning" title="Vahikosha not reachable" action={(fieldWork || catalogueWork) && !offlineDesk ? <Button size="sm" icon="offline" onClick={() => setOfflineDesk(true)}>Work offline</Button> : undefined}>
-                Check your internet connection. {fieldWork ? "You can still write receipts and notes offline; they are sent when you are back." : "Changes cannot be saved until it is back."}
+              <Banner tone="warning" title="Vahikosha not reachable" action={(fieldWork || salesWork || catalogueWork) && !offlineDesk ? <Button size="sm" icon="offline" onClick={() => setOfflineDesk(true)}>Work offline</Button> : undefined}>
+                Check your internet connection. {fieldWork || salesWork ? `You can still write ${[fieldWork ? "receipts and notes" : null, salesWork ? "orders and return requests" : null].filter(Boolean).join(", ")} offline; they are sent when you are back.` : "Changes cannot be saved until it is back."}
               </Banner>
             </div>
           ) : null}
