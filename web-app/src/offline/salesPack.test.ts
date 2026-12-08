@@ -179,7 +179,10 @@ describe("the offline form becomes the request the server takes", () => {
     expect(it.draft).toEqual(d);
     expect(requestBody(it)).toMatchObject({ id: "phone-order-1", offline: true, submit: true });
     // Fixed later: same ID, same place in the queue.
-    expect(outboxItemFor(pack(), d, toPaise, 9_000, 5_000).created_at).toBe(5_000);
+    const fixed = outboxItemFor(pack(), d, toPaise, Date.UTC(2026, 11, 4, 6), Date.UTC(2026, 10, 20, 20));
+    expect(fixed.created_at).toBe(Date.UTC(2026, 10, 20, 20));
+    expect(fixed.body.written_at).toBe("2026-11-21"); // 20:00 UTC is past midnight in India
+    expect(it.body.written_at).toBe("1970-01-01");
   });
 });
 

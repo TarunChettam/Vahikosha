@@ -78,6 +78,8 @@ export function PartyPicker({ value, onChange, autoFocus, ws }: { value: PartyRe
         aria-label="Party"
         aria-expanded={hits.length > 0}
         aria-controls={`${id}-list`}
+        aria-autocomplete="list"
+        aria-activedescendant={hits[active] ? `${id}-opt-${active}` : undefined}
         autoFocus={autoFocus}
         autoComplete="off"
         placeholder="Type the party's name or phone"
@@ -92,7 +94,7 @@ export function PartyPicker({ value, onChange, autoFocus, ws }: { value: PartyRe
       {hits.length ? (
         <ul id={`${id}-list`} role="listbox" className="search-results">
           {hits.map((h, i) => (
-            <li key={h.id} role="option" aria-selected={i === active} className="search-hit" onMouseDown={(e) => (e.preventDefault(), onChange(h))}>
+            <li key={h.id} id={`${id}-opt-${i}`} role="option" aria-selected={i === active} className="search-hit" onMouseDown={(e) => (e.preventDefault(), onChange(h))}>
               <span className="cell-main">{h.name}</span>
               {h.phone ? <span className="cell-sub">{h.phone}</span> : null}
             </li>

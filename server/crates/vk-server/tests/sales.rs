@@ -1452,3 +1452,55 @@ async fn a_return_shows_the_invoice_its_goods_came_on() {
     let o = ok_doc(b, &b.owner, "order", &s.lakshmi, vec![ln(&s.fan, 1000)], false).await;
     assert_eq!(o["parts"][0]["invoice"], Value::Null);
 }
+
+#[tokio::test]
+async fn the_day_written_on_the_phone_decides_lateness_and_prices() {
+    let s = shop().await;
+    let b = &s.b;
+    let (spid, sp) = b.member("sunil", "Sunil Sales", "salesperson").await;
+    b.patch(&format!("/parties/{}", s.lakshmi), &b.owner, json!({ "salesperson_id": spid })).await;
+    // The price list starts today; the phone priced the fan at today's 2,400.
+    let body = |id: &str, date: String, written: String| json!({ "id": id, "kind": "order", "offline": true, "submit": true,
+        "doc_date": date, "written_at": written,
+        "parts": [{ "party_id": s.lakshmi, "lines": [{ "product_id": s.fan, "qty": 1000, "rate_paise": 240_000, "phone_list_rate_paise": 240_000 }] }] });
+    let backdated = |o: &Value| -> Vec<Value> { o["approval_reasons"].as_array().unwrap().iter().filter(|r| r["kind"] == "backdated").cloned().collect() };
+
+    // Dated 10 days back by hand, written and sent today: one "Dated…" reason, no phone price.
+    let (st, o) = b.post("/sales/docs", &sp, body("phone-sunil-writ0001", days_ago(10), today())).await;
+    assert_eq!(st, StatusCode::OK, "{o}");
+    assert_eq!(o["status"], "waiting_approval", "{o}");
+    let r = backdated(&o);
+    assert_eq!(r.len(), 1, "{o}");
+    assert_eq!(r[0]["text"], "Dated 10 days before the day it was written on the phone");
+    assert!(!kinds(&o).contains(&"phone_price".to_string()), "{o}");
+    let l = &o["parts"][0]["lines"][0];
+    assert_eq!((l["phone_price"].as_bool(), l["price_changed"].as_bool(), l["list_rate_paise"].as_i64()), (Some(false), Some(false), Some(240_000)), "{l}");
+    let created = o["history"].as_array().unwrap().iter().find(|h| h["action"] == "sales.doc_created").unwrap();
+    assert_eq!((created["detail"]["written_at"].as_str(), created["detail"]["delay_days"].as_i64(), created["detail"]["backdated_days"].as_i64()),
+        (Some(today().as_str()), Some(0), Some(10)), "{created}");
+
+    // Written 9 days ago (dated that day) and only now sent: one "Written…" reason. The server had
+    // no price that day and the phone sent its list rate: not a phone price.
+    let (st, o) = b.post("/sales/docs", &sp, body("phone-sunil-writ0002", days_ago(9), days_ago(9))).await;
+    assert_eq!(st, StatusCode::OK, "{o}");
+    let r = backdated(&o);
+    assert_eq!(r.len(), 1, "{o}");
+    assert_eq!(r[0]["text"], "Written on the phone 9 days before it reached the server");
+    assert_eq!(o["status"], "waiting_approval");
+    assert!(!kinds(&o).contains(&"phone_price".to_string()), "{o}");
+
+    // Both at once: two reasons.
+    let (_, o) = b.post("/sales/docs", &sp, body("phone-sunil-writ0003", days_ago(20), days_ago(9))).await;
+    assert_eq!(backdated(&o).len(), 2, "{o}");
+
+    // Written today, dated today: straight through.
+    let (_, o) = b.post("/sales/docs", &sp, body("phone-sunil-writ0004", today(), today())).await;
+    assert_eq!(o["status"], "confirmed", "{o}");
+
+    // A phone saying it was written after tomorrow is refused.
+    let ahead = vk_server::api::books::add_days(&today(), 2).unwrap();
+    let (st, v) = b.post("/sales/docs", &sp, body("phone-sunil-writ0005", today(), ahead)).await;
+    assert_eq!((st, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some("bad_written_at")), "{v}");
+    let (st, _) = b.post("/sales/docs", &sp, body("phone-sunil-writ0006", today(), "not-a-date".into())).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}

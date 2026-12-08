@@ -99,9 +99,19 @@ export function withoutItem(d: OutboxData, id: string): OutboxData {
   return { ...d, outbox: d.outbox.filter((x) => x.id !== id) };
 }
 
-/** The request body: what was written, with its phone-made ID and the offline mark. */
+/** The day in India (YYYY-MM-DD) at this moment: India keeps UTC+5:30 all year. */
+export function indiaDate(ms: number): string {
+  return new Date(ms + 330 * 60_000).toISOString().slice(0, 10);
+}
+
+/** The request body: what was written, with its phone-made ID and the offline mark. A sales
+ *  document also says the day it was written on the phone (`written_at`), so the server can tell
+ *  a late arrival from a date picked by hand; items saved before this existed get it from their
+ *  saved time. */
 export function requestBody(it: OutboxItem): Record<string, unknown> {
-  return { ...it.body, id: it.id, offline: true };
+  const out: Record<string, unknown> = { ...it.body, id: it.id, offline: true };
+  if (it.type === "sales_doc" && typeof out.written_at !== "string") out.written_at = indiaDate(it.created_at);
+  return out;
 }
 
 /** Items that may be sent now, oldest first: not refused, for a business this person can open.

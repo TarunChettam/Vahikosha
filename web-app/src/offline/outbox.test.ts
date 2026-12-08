@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { backoffMs, BACKOFF_MAX_MS, classify, cleared, refusalText, due, flushOutbox, OutboxData, OutboxItem, pathFor, requestBody } from "./outbox";
+import { backoffMs, BACKOFF_MAX_MS, classify, cleared, indiaDate, refusalText, due, flushOutbox, OutboxData, OutboxItem, pathFor, requestBody } from "./outbox";
 
 const item = (id: string, created_at: number, over: Partial<OutboxItem> = {}): OutboxItem => ({
   id, type: "sales_doc", kind: "order", workspace_id: "ws1", party: { id: "p1", name: "Lakshmi Stores" }, body: { kind: "order", submit: true, parts: [] }, created_at, ...over,
@@ -54,6 +54,15 @@ describe("which items go, and in what order", () => {
     expect(pathFor({ type: "follow_up", workspace_id: "w" })).toBe("/w/w/follow-ups");
     expect(pathFor({ type: "sales_doc", workspace_id: "w" })).toBe("/w/w/sales/docs");
     expect(requestBody(item("x1", 1))).toMatchObject({ id: "x1", offline: true, kind: "order", submit: true });
+  });
+
+  it("says which day in India a sales document was written on the phone", () => {
+    expect(indiaDate(Date.UTC(2026, 11, 3, 18, 29))).toBe("2026-12-03");
+    expect(indiaDate(Date.UTC(2026, 11, 3, 18, 30))).toBe("2026-12-04");
+    const old = item("o1", Date.UTC(2026, 10, 20, 6, 0));
+    expect(requestBody(old).written_at).toBe("2026-11-20");
+    expect(requestBody({ ...old, body: { ...old.body, written_at: "2026-11-19" } }).written_at).toBe("2026-11-19");
+    expect(requestBody(item("r1", 1, { type: "receipt" }))).not.toHaveProperty("written_at");
   });
 
   it("leaves items of a business this person cannot open waiting", async () => {

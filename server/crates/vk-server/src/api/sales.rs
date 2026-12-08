@@ -57,7 +57,7 @@ const MAX_RATE: i64 = 100_000_000_000;
 const BACKDATE_DAYS: i64 = 7;
 const AHEAD_DAYS: i64 = 30;
 /// Audit detail keys that are safe to show anyone who can see the document.
-const SAFE_KEYS: &[&str] = &["kind", "label", "status", "reason", "note", "to", "from", "revises", "offline", "lines_replaced", "doc_date", "backdated_days"];
+const SAFE_KEYS: &[&str] = &["kind", "label", "status", "reason", "note", "to", "from", "revises", "offline", "lines_replaced", "doc_date", "backdated_days", "written_at", "delay_days"];
 
 fn prefix(kind: &str) -> &'static str {
     match kind {
@@ -677,6 +677,7 @@ fn reasons_json(c: &Connection, acc: &Access, d: &Doc) -> ApiResult<Vec<Value>> 
             ),
             "mrp" => (format!("{who}: {} is priced above its MRP", f["product"].as_str().unwrap_or("")), false),
             "quotation_expired" => (format!("Quotation expired on {}", f["date"].as_str().unwrap_or("")), true),
+            "backdated" if f["how"] == "hand" => (format!("Dated {} days before the day it was written on the phone", f["days"]), false),
             "backdated" => (format!("Written on the phone {} days before it reached the server", f["days"]), false),
             _ => (f["text"].as_str().unwrap_or("Needs approval").to_string(), false),
         };
@@ -1470,6 +1471,9 @@ impl axum::response::IntoResponse for SalesError {
             ApiError::Denied(code @ ("party_archived" | "product_unavailable"), message) => {
                 (axum::http::StatusCode::CONFLICT, Json(json!({ "error": code, "message": message }))).into_response()
             }
+            ApiError::Denied(code @ "bad_written_at", message) => {
+                (axum::http::StatusCode::BAD_REQUEST, Json(json!({ "error": code, "message": message }))).into_response()
+            }
             e => e.into_response(),
         }
     }
@@ -1543,7 +1547,7 @@ fn price_line(c: &Connection, ws: &str, party: &str, day: &str, kind: &str, l: &
             _ if differs => {
                 (changed_by, changed_at) = (Some(w.me.to_string()), Some(w.now));
                 if w.offline {
-                    if l.phone_list_rate_paise.is_some() && l.phone_list_rate_paise == list {
+                    if l.phone_list_rate_paise.is_some() && (list.is_none() || l.phone_list_rate_paise == list) {
                         // The phone showed today's rate and the person changed it on purpose.
                         reason = reason.or(Some(PHONE_CHANGED.into()));
                     } else {
@@ -1699,6 +1703,8 @@ pub struct DocInput {
     submit: bool,
     #[serde(default)]
     offline: bool,
+    /// Offline only: the India date the phone saved the document in its outbox.
+    written_at: Option<String>,
     parts: Option<Vec<PartIn>>,
     version: Option<i64>,
 }
@@ -1824,13 +1830,44 @@ fn check_date(c: &Connection, acc: &Access, doc_date: &str, parts: &[(String, St
     Ok(None)
 }
 
-/// Days between an offline document's date and the day it reached the server, when that is
-/// more than the backdating limit.
-fn offline_delay(d: &Doc) -> Option<i64> {
-    if !d.offline {
-        return None;
+/// How late an offline document is. `delay`: days from the day the phone saved it (or, from an
+/// older phone that does not say, its date) to the day it reached the server. `hand`: days the
+/// person dated it back before the day it was saved on the phone.
+struct Lateness {
+    written_at: Option<String>,
+    delay: Option<i64>,
+    hand: Option<i64>,
+}
+
+fn lateness(offline: bool, written_at: &Option<String>, doc_date: &str, arrival: &str) -> ApiResult<Lateness> {
+    let none = Lateness { written_at: None, delay: None, hand: None };
+    if !offline {
+        return Ok(none);
     }
-    books::days_between(&d.doc_date, &books::india_today(d.created_at)).filter(|n| *n > BACKDATE_DAYS)
+    let Some(w) = written_at.as_deref().map(str::trim).filter(|w| !w.is_empty()) else {
+        return Ok(Lateness { delay: books::days_between(doc_date, arrival), ..none });
+    };
+    let bad = || ApiError::Denied("bad_written_at", "the day this was saved on the phone is not valid".into());
+    if !books::valid_date(w) {
+        return Err(bad());
+    }
+    let delay = books::days_between(w, arrival).ok_or_else(bad)?;
+    if delay < -1 {
+        return Err(bad());
+    }
+    Ok(Lateness { written_at: Some(w.to_string()), delay: Some(delay), hand: books::days_between(doc_date, w) })
+}
+
+/// The "backdated" approval reasons an offline order carries from the moment it arrives.
+fn late_reasons(l: &Lateness) -> Vec<Value> {
+    let mut out = Vec::new();
+    if let Some(n) = l.delay.filter(|n| *n > BACKDATE_DAYS) {
+        out.push(reason(None, "backdated", json!({ "days": n, "how": "delay" })));
+    }
+    if let Some(n) = l.hand.filter(|n| *n > BACKDATE_DAYS) {
+        out.push(reason(None, "backdated", json!({ "days": n, "how": "hand" })));
+    }
+    out
 }
 
 fn insert_line(tx: &Transaction<'_>, doc: &str, part: &str, no: i64, l: &NewLine) -> rusqlite::Result<()> {
@@ -1952,9 +1989,13 @@ async fn create_doc_inner(State(state): State<AppState>, ctx: WsCtx, Json(b): Js
                 let follow_up_on = date_opt(&b.follow_up_on)?;
                 let notes = text(&b.notes, 2000)?;
                 let return_reason = if kind == "return" { text(&b.return_reason, 500)? } else { None };
-                let parts = clean_parts(tx, &acc, &anchor, &kind, b.parts.as_deref().unwrap_or(&[]), &doc_date, &HashMap::new(), &w)?;
+                let late = lateness(b.offline, &b.written_at, &doc_date, &books::india_today(now))?;
+                // An offline line is priced for the day the phone priced it, not the document's date.
+                let price_day = late.written_at.clone().unwrap_or_else(|| doc_date.clone());
+                let parts = clean_parts(tx, &acc, &anchor, &kind, b.parts.as_deref().unwrap_or(&[]), &price_day, &HashMap::new(), &w)?;
                 let keys: Vec<(String, String)> = parts.iter().map(|p| (p.ws.clone(), p.party_id.clone())).collect();
                 let backdated = check_date(tx, &acc, &doc_date, &keys, b.offline)?;
+                let carried = if kind == "order" { late_reasons(&late) } else { vec![] };
                 let salesperson = pick_salesperson(tx, &b.salesperson_id, &keys, &me)?;
                 let source = match b.source_id.as_deref().filter(|s| !s.is_empty()) {
                     Some(src) => Some(visible_doc(tx, &acc, src)?.id),
@@ -1964,16 +2005,17 @@ async fn create_doc_inner(State(state): State<AppState>, ctx: WsCtx, Json(b): Js
                 let status = if kind == "enquiry" { "open" } else { "draft" };
                 tx.execute(
                     "INSERT INTO sales_doc (id, organisation_id, kind, fy, number, doc_date, valid_until, follow_up_on, status, source_id,
-                        salesperson_id, notes, return_reason, offline, created_at, created_by, updated_at, updated_by)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?15, ?16)",
-                    params![id, acc.org, kind, fy, number, doc_date, valid_until, follow_up_on, status, source, salesperson, notes, return_reason, b.offline, now, me],
+                        salesperson_id, notes, return_reason, offline, created_at, created_by, updated_at, updated_by, approval_reasons)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?15, ?16, ?17)",
+                    params![id, acc.org, kind, fy, number, doc_date, valid_until, follow_up_on, status, source, salesperson, notes, return_reason, b.offline, now, me,
+                        (!carried.is_empty()).then(|| json!(carried).to_string())],
                 )?;
                 write_parts(tx, &id, &parts)?;
                 let changed = parts.iter().flat_map(|p| &p.lines).filter(|l| l.changed_by.is_some()).count();
                 ctx.audit(tx, "sales.doc_created", "sales_doc", Some(&id), json!({
                     "kind": kind, "label": label(&kind, &fy, number, 0), "offline": b.offline,
                     "companies": keys.iter().map(|k| k.0.clone()).collect::<Vec<_>>(), "prices_changed": changed,
-                    "doc_date": doc_date, "backdated_days": backdated,
+                    "doc_date": doc_date, "backdated_days": backdated, "written_at": late.written_at, "delay_days": late.delay,
                 }))?;
                 if b.submit && kind != "enquiry" {
                     submit(tx, &ctx, &acc, &id)?;
@@ -2011,8 +2053,9 @@ fn open_orders_value(c: &Connection, org: &str, ws: &str, party: &str, except: &
     Ok(total)
 }
 
-/// Reasons an order waits for approval: credit limit, overdue bills, phone prices, MRP, and an
-/// offline order that reached the server long after its date.
+/// Reasons an order waits for approval: credit limit, overdue bills, phone prices, MRP. (Reasons
+/// fixed when the order was made, such as an expired quotation or a late offline order, are
+/// carried separately.)
 fn approval_reasons(c: &Connection, d: &Doc) -> ApiResult<Vec<Value>> {
     let mut out = Vec::new();
     let limit_days = overdue_limit(c, &d.org)?;
@@ -2051,9 +2094,6 @@ fn approval_reasons(c: &Connection, d: &Doc) -> ApiResult<Vec<Value>> {
             }
         }
     }
-    if let Some(days) = offline_delay(d) {
-        out.push(reason(None, "backdated", json!({ "days": days, "doc_date": d.doc_date })));
-    }
     Ok(out)
 }
 
@@ -2077,7 +2117,7 @@ fn submit(tx: &Transaction<'_>, ctx: &WsCtx, _acc: &Access, id: &str) -> ApiResu
         "return" => ("submitted", vec![]),
         "order" => {
             // Reasons carried from conversion (an expired quotation) stay; the rest are fresh.
-            let mut r: Vec<Value> = d.approval_reasons.iter().filter(|r| r["kind"] == "quotation_expired").cloned().collect();
+            let mut r: Vec<Value> = d.approval_reasons.iter().filter(|r| matches!(r["kind"].as_str(), Some("quotation_expired" | "backdated"))).cloned().collect();
             r.extend(approval_reasons(tx, &d)?);
             (if r.is_empty() { "confirmed" } else { "waiting_approval" }, r)
         }

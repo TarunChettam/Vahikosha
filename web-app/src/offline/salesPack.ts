@@ -7,7 +7,7 @@
 import type { GstMode } from "../shell/pages/products/prices";
 import type { Freshness } from "../shell/pages/Tally";
 import { Draft, DraftLine, groupByCompany, lineMoney, parseQty, sumTotals, TotalsT } from "../shell/pages/sales/logic";
-import type { OutboxItem } from "./outbox";
+import { indiaDate, OutboxItem } from "./outbox";
 
 export type PackPrice = { price_paise: number; gst_mode: GstMode };
 export type PackInvoice = {
@@ -303,7 +303,8 @@ export function outboxItemFor(pack: SalesPack, d: Draft, toPaise: (s: string) =>
     type: "sales_doc",
     workspace_id: pack.workspace_id,
     party: { id: first.party!.id, name: first.party!.name },
-    body: offlineInput(pack, d, toPaise),
+    // The day it was written on the phone; a fixed item keeps the day it was first written.
+    body: { ...offlineInput(pack, d, toPaise), written_at: indiaDate(keepCreatedAt ?? now) },
     created_at: keepCreatedAt ?? now,
     kind,
     summary: `${n} line${n === 1 ? "" : "s"}${companies.size > 1 ? ` in ${companies.size} companies` : ""}`,
