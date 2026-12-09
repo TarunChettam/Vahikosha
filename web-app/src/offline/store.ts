@@ -8,8 +8,9 @@
 // password unlocks it again. Each entry carries an ID made on the phone, so sending it twice
 // still makes one entry.
 
-import { flushOutbox, FlushResult, OutboxItem, SentItem, withItem, withoutItem } from "./outbox";
+import { Api, flushOutbox, FlushResult, OutboxItem, SentItem, withItem, withoutItem } from "./outbox";
 import type { SalesPack } from "./salesPack";
+import { CheckIn, LocalVisit, OutcomeChange, prunedVisits, VisitsPack, withCheckIn, withOutcomeChange, withoutVisitItems } from "./visitsPack";
 import { createSignal } from "./sync";
 
 /** Fired when the offline copy has just been opened (after sign-in, or with the password). */
@@ -49,6 +50,12 @@ export type OfflineData = {
   sales?: SalesPack | null;
   /** Sales documents the server accepted lately, with the number it gave. */
   sent?: SentItem[];
+  /** Field visits: today's and tomorrow's plan, and my parties for unplanned visits. */
+  visits?: VisitsPack | null;
+  /** Visits made on this phone, as last left (until the server's pack has them). */
+  my_visits?: LocalVisit[];
+  /** The latest version the server gave for each visit made or changed on this phone. */
+  visit_versions?: Record<string, number>;
 };
 
 type Meta = { salt: number[]; iv: number[]; check: number[] };
@@ -298,6 +305,15 @@ export function update(f: (d: OfflineData) => OfflineData): Promise<OfflineData>
 export const setPack = (pack: Pack) => update((d) => ({ ...d, pack }));
 export const setCatalogue = (catalogue: CataloguePack) => update((d) => ({ ...d, catalogue }));
 export const setSalesPack = (sales: SalesPack) => update((d) => ({ ...d, sales }));
+/** A fresh visits pack; the phone's own visits the server now has (older days) are forgotten. */
+export const setVisitsPack = (visits: VisitsPack) => update((d) => ({ ...d, visits, ...prunedVisits(d, visits) }));
+/** Save a check-in (with its one location reading) on the phone and in the outbox. */
+export const saveCheckIn = (c: CheckIn, now = Date.now()) => update((d) => withCheckIn(d, c, now) as OfflineData);
+/** Save an outcome change; it is sent after the visit's check-in, with the version the server gives. */
+export const saveOutcome = (v: LocalVisit, change: OutcomeChange, knownVersion: number | null, now = Date.now()) =>
+  update((d) => withOutcomeChange(d, v, change, { id: crypto.randomUUID(), now, knownVersion }) as OfflineData);
+/** Remove a refused visit item and the changes that follow it (the person confirmed). */
+export const removeVisitItems = (id: string) => update((d) => withoutVisitItems(d, id) as OfflineData);
 
 // Product photos (small ones), each sealed on its own so the catalogue stays quick to open.
 type SealedBytes = { iv: number[]; data: ArrayBuffer };
@@ -347,6 +363,6 @@ export const removeFromOutbox = (id: string) => update((d) => withoutItem(d, id)
 
 /** Send what was written offline, oldest first, for the businesses this person can open (see
  *  outbox.ts for the rules). `force` skips the wait after a failed try ("Send now"). */
-export function flush(api: (method: "POST", path: string, body: unknown) => Promise<unknown>, workspaces: string[] | null, force = false): Promise<FlushResult> {
+export function flush(api: Api, workspaces: string[] | null, force = false): Promise<FlushResult> {
   return flushOutbox({ read: loadStrict, update: (f) => update((d) => f(d) as OfflineData) }, api, { workspaces, force });
 }

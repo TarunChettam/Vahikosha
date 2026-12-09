@@ -16,11 +16,13 @@ import { Inventory } from "./pages/Inventory";
 import { AllCompanies } from "./pages/AllCompanies";
 import { Sales } from "./pages/sales/Sales";
 import { Dispatch } from "./pages/dispatch/Dispatch";
+import { Visits } from "./pages/visits/Visits";
 import { GlobalSearch } from "./GlobalSearch";
 import { PageBoundary } from "./PageBoundary";
 import * as offline from "../offline/store";
 import { OfflineDesk, PasswordUnlock } from "../offline/OfflineDesk";
 import type { SalesPack } from "../offline/salesPack";
+import { visitsPackDue, VisitsPack } from "../offline/visitsPack";
 import { packDue, startOfflineSync } from "../offline/sync";
 
 const WS_KEY = "vk-last-workspace";
@@ -238,6 +240,8 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
   // trying again with a growing wait after a failure (see offline/outbox.ts). Nothing is dropped.
   const fieldWork = !!session?.can("receivables", "create");
   const salesWork = !!session?.can("sales", "create");
+  // Field visits (Phase 5c): today's plan and parties on the phone, check-ins written offline.
+  const visitWork = !!session?.can("routes", "view");
   const myWorkspaces = useMemo(() => me?.workspaces.map((w) => w.id) ?? null, [me]);
   const loginId = session?.me.user.login_id ?? null;
   // What waits on this phone: shown even while the offline copy is locked (counts only).
@@ -275,7 +279,7 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
       }
     };
     const refresh = async () => {
-      if (!fieldWork && !salesWork) return;
+      if (!fieldWork && !salesWork && !visitWork) return;
       const cur = await offline.load();
       if (fieldWork && packDue(cur.pack, session.workspaceId, Date.now(), 15 * 60_000)) {
         const pack = await bridge.api<Omit<offline.Pack, "workspace_id" | "workspace_name">>("GET", session.ws("/money/offline-pack"));
@@ -285,6 +289,10 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
         const pack = await bridge.api<Omit<SalesPack, "workspace_id">>("GET", session.ws("/sales/offline-pack"));
         await offline.setSalesPack({ ...pack, workspace_id: session.workspaceId });
       }
+      if (visitWork && visitsPackDue(cur.visits, session.workspaceId, Date.now(), 15 * 60_000)) {
+        const pack = await bridge.api<Omit<VisitsPack, "workspace_id" | "made_at">>("GET", session.ws("/visits/offline-pack"));
+        await offline.setVisitsPack({ ...pack, made_at: Date.now(), workspace_id: session.workspaceId });
+      }
     };
     // Runs now, again the moment the copy is unlocked (sign-in makes the key a moment after the
     // screen opens), then on timers.
@@ -293,7 +301,7 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
       live = false;
       stop();
     };
-  }, [session, loginId, fieldWork, salesWork, online, myWorkspaces, checkPending]);
+  }, [session, loginId, fieldWork, salesWork, visitWork, online, myWorkspaces, checkPending]);
 
   // Anyone who sees products: keep the catalogue, small photos and the prices they may see on the
   // phone, so it opens with no signal. Refreshed every half hour while online.
@@ -441,8 +449,8 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
         <main id="main" className="content" onClick={() => menu && setMenu(false)}>
           {!online ? (
             <div className="content-banner">
-              <Banner tone="warning" title="Vahikosha not reachable" action={(fieldWork || salesWork || catalogueWork || pending.waiting + pending.refused > 0) && !offlineDesk ? <Button size="sm" icon="offline" onClick={() => setOfflineDesk(true)}>Work offline</Button> : undefined}>
-                Check your internet connection. {fieldWork || salesWork ? `You can still write ${[fieldWork ? "receipts and notes" : null, salesWork ? "orders and return requests" : null].filter(Boolean).join(", ")} offline; they are sent when you are back.` : "Changes cannot be saved until it is back."}
+              <Banner tone="warning" title="Vahikosha not reachable" action={(fieldWork || salesWork || visitWork || catalogueWork || pending.waiting + pending.refused > 0) && !offlineDesk ? <Button size="sm" icon="offline" onClick={() => setOfflineDesk(true)}>Work offline</Button> : undefined}>
+                Check your internet connection. {fieldWork || salesWork || visitWork ? `You can still write ${[visitWork ? "visits" : null, fieldWork ? "receipts and notes" : null, salesWork ? "orders and return requests" : null].filter(Boolean).join(", ")} offline; they are sent when you are back.` : "Changes cannot be saved until it is back."}
               </Banner>
             </div>
           ) : null}
@@ -503,6 +511,8 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
             <Sales />
           ) : current === "dispatch" ? (
             <Dispatch />
+          ) : current === "routes" ? (
+            <Visits />
           ) : (
             <ComingSoon section={sec} />
           )}
