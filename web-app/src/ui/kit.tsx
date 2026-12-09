@@ -181,7 +181,13 @@ export function Dialog({ open, title, onClose, children, footer, size = "md" }: 
   useEffect(() => {
     const d = ref.current;
     if (!d) return;
-    if (open && !d.open) d.showModal();
+    if (open && !d.open) {
+      d.showModal();
+      // The browser focuses the first focusable element (the Close button). Move focus to the
+      // field the dialog is for: one marked autoFocus / data-autofocus, else the first input.
+      const want = d.querySelector<HTMLElement>("[data-autofocus], [autofocus]") ?? d.querySelector<HTMLElement>(".dialog-body input:not([type=hidden]):not([disabled]), .dialog-body select:not([disabled]), .dialog-body textarea:not([disabled])");
+      want?.focus();
+    }
     if (!open && d.open) d.close();
   }, [open]);
   return (
@@ -230,8 +236,14 @@ export function Tabs<T extends string>({ tabs, value, onChange, label }: { tabs:
           onClick={() => onChange(t.id)}
           onKeyDown={(e) => {
             const i = tabs.findIndex((x) => x.id === value);
-            if (e.key === "ArrowRight") onChange(tabs[(i + 1) % tabs.length]!.id);
-            if (e.key === "ArrowLeft") onChange(tabs[(i - 1 + tabs.length) % tabs.length]!.id);
+            const to = e.key === "ArrowRight" ? (i + 1) % tabs.length : e.key === "ArrowLeft" ? (i - 1 + tabs.length) % tabs.length
+              : e.key === "Home" ? 0 : e.key === "End" ? tabs.length - 1 : -1;
+            if (to < 0) return;
+            e.preventDefault();
+            onChange(tabs[to]!.id);
+            // Roving focus: the newly selected tab takes focus (it is the only one with tabIndex 0).
+            const list = e.currentTarget.parentElement;
+            requestAnimationFrame(() => (list?.querySelectorAll<HTMLElement>('[role="tab"]')[to])?.focus());
           }}
         >
           {t.icon ? <Icon name={t.icon} size={16} /> : null}

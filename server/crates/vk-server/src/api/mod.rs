@@ -16,6 +16,7 @@ pub mod prices;
 pub mod money;
 pub mod push;
 pub mod receivables;
+pub mod sales;
 pub mod setup;
 pub mod tally;
 pub mod tally_companies;
@@ -182,7 +183,18 @@ pub fn router(state: AppState) -> Router {
         .route("/companies/parties/{id}/statement.pdf", get(share::statement_pdf))
         .route("/companies/stock", get(companies::stock))
         .route("/companies/products/{id}", get(companies::product))
-        .route("/companies/links", get(companies::links).post(companies::decide));
+        .route("/companies/links", get(companies::links).post(companies::decide))
+        .route("/sales/settings", get(sales::get_settings).put(sales::put_settings))
+        .route("/sales/docs", get(sales::list_docs).post(sales::create_doc))
+        .route("/sales/docs/{id}", get(sales::get_doc).patch(sales::update_doc))
+        .route("/sales/docs/{id}/invoices", get(sales::doc_invoices).post(sales::decide_invoice))
+        .route("/sales/docs/{id}/{action}", post(sales::doc_action))
+        .route("/sales/quote", get(sales::quote))
+        .route("/sales/invoices-for-party", get(sales::invoices_for_party))
+        .route("/sales/offline-pack", get(sales::offline_pack))
+        .route("/sales/pending", get(sales::pending))
+        .route("/sales/schemes", get(sales::list_schemes).post(sales::create_scheme))
+        .route("/sales/schemes/{id}/archive", post(sales::archive_scheme));
 
     // The Tally connector's own calls. Uploads of a month of vouchers can be several megabytes.
     let connector = Router::new()

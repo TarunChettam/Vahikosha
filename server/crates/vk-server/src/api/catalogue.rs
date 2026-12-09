@@ -145,7 +145,7 @@ pub async fn offline_pack(State(state): State<AppState>, ctx: WsCtx) -> ApiResul
 }
 
 /// product id -> { price_paise, gst_mode } in force today, for a list or a party.
-fn prices_in_force(c: &Connection, on: &str, owner: &str, today: &str) -> rusqlite::Result<Value> {
+pub(crate) fn prices_in_force(c: &Connection, on: &str, owner: &str, today: &str) -> rusqlite::Result<Value> {
     let mut map = serde_json::Map::new();
     let mut st = c.prepare(&format!(
         "SELECT e.product_id, e.price_paise, e.gst_mode FROM price_entry e

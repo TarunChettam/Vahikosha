@@ -8,43 +8,79 @@ import { SearchBox, useDebounced } from "../ui/list";
 import { dmy, qty, rupees } from "../ui/money";
 import { autoAllocate } from "../shell/pages/money/Entries";
 import { inr, toPaise, todayIso } from "../shell/pages/money/shared";
-import { addToOutbox, CataloguePack, CatProduct, getThumb, load, OfflineData, offlinePrice, PackParty, removeFromOutbox } from "./store";
+import { addToOutbox, CataloguePack, CatProduct, currentLogin, getThumb, hasData, isUnlocked, load, lockedCount, unlock, unlockedFor, OfflineData, offlinePrice, OutboxItem, PackParty, removeFromOutbox, unlockOld } from "./store";
+import { cleared } from "./outbox";
+import { OfflineSales } from "./OfflineSales";
 
-export function OfflineDesk({ onBack, backLabel }: { onBack?: () => void; backLabel?: string }) {
+export function OfflineDesk({ onBack, backLabel, login, initialView }: { onBack?: () => void; backLabel?: string; login?: string | null; initialView?: "parties" | "sales" | "catalogue" }) {
   const [data, setData] = useState<OfflineData | null>(null);
+  // Saved work that is locked (the key goes at sign-out): never shown as "nothing saved".
+  const [locked, setLocked] = useState<boolean | null>(null);
   const [q, setQ] = useState("");
   const [party, setParty] = useState<PackParty | null>(null);
   const [mode, setMode] = useState<"receipt" | "note">("receipt");
-  const [view, setView] = useState<"parties" | "catalogue">("parties");
-  const reload = () => load().then(setData);
+  const [view, setView] = useState<"parties" | "sales" | "catalogue">(initialView ?? "parties");
+  const [fixing, setFixing] = useState<OutboxItem | null>(null);
+  const reload = async () => {
+    const open = login ? await unlockedFor(login) : await isUnlocked();
+    const saved = !open && (await hasData(login ?? (await currentLogin())));
+    setLocked(saved);
+    setData(open ? await load() : { pack: null, outbox: [] });
+  };
   useEffect(() => void reload(), []);
+  // Refresh now and then: the outbox empties itself in the background when the phone is online.
+  useEffect(() => {
+    const t = setInterval(() => void reload(), 15_000);
+    return () => clearInterval(t);
+  }, []);
 
   const list = useMemo(() => {
     const t = q.trim().toLowerCase();
     return (data?.pack?.parties ?? []).filter((p) => !t || p.name.toLowerCase().includes(t) || (p.phone ?? "").includes(t)).slice(0, 60);
   }, [data, q]);
 
-  if (!data) return <Loading label="Opening offline work" />;
+  if (!data || locked === null) return <Loading label="Opening offline work" />;
+  if (locked && login) {
+    return (
+      <div className="page">
+        <PageHeader title="Working offline" actions={onBack ? <Button icon="back" onClick={onBack}>{backLabel ?? "Back"}</Button> : undefined} />
+        <Banner tone="warning" title="Locked: enter your password to see saved work">
+          Work saved on this phone is kept, locked with your password. Nothing has been lost.
+        </Banner>
+        <PasswordUnlock login={login} label="Open saved work" onOpened={() => void reload()} />
+      </div>
+    );
+  }
   const pack = data.pack;
   const cat = data.catalogue ?? null;
-  const showCatalogue = !!cat && (view === "catalogue" || !pack);
+  const sales = data.sales ?? null;
+  const tabs = [
+    pack ? { id: "parties" as const, label: "My parties", icon: "parties" as const } : null,
+    sales ? { id: "sales" as const, label: "Orders and returns", icon: "sales-order" as const } : null,
+    cat ? { id: "catalogue" as const, label: "Products and prices", icon: "inventory" as const } : null,
+  ].filter((t) => t !== null);
+  const shownView = fixing ? "sales" : tabs.some((t) => t.id === view) ? view : tabs[0]?.id ?? "parties";
+  const showCatalogue = !!cat && shownView === "catalogue";
   return (
     <div className="page">
       <PageHeader
         title="Working offline"
-        subtitle={pack ? `${pack.workspace_name} · parties and bills as of ${when(pack.made_at)}` : cat ? `Products and prices as of ${when(cat.made_at)}` : undefined}
+        subtitle={pack ? `${pack.workspace_name} · parties and bills as of ${when(pack.made_at)}` : sales ? `Orders and returns: prices and stock as of ${when(sales.made_at)}` : cat ? `Products and prices as of ${when(cat.made_at)}` : undefined}
         actions={onBack ? <Button icon="back" onClick={onBack}>{backLabel ?? "Back"}</Button> : undefined}
       />
       <Banner tone="info" title="No signal needed">
         What you write here is kept on this phone, locked with your password, and sent to Vahikosha as soon as the phone is back online and you are signed in. Nothing goes to Tally from here.
       </Banner>
-      {data.outbox.length ? <Outbox data={data} onChange={reload} /> : null}
-      {pack && cat ? <Tabs tabs={[{ id: "parties", label: "My parties", icon: "parties" }, { id: "catalogue", label: "Products and prices", icon: "inventory" }]} value={view} onChange={setView} label="Offline" /> : null}
-      {showCatalogue ? (
+      <LockedWork onChange={reload} />
+      {data.outbox.length || data.sent?.length ? <Outbox data={data} onChange={reload} onFix={sales ? (x) => (setFixing(x), setView("sales")) : undefined} /> : null}
+      {tabs.length > 1 && !fixing ? <Tabs tabs={tabs} value={shownView} onChange={setView} label="Offline" /> : null}
+      {shownView === "sales" && sales ? (
+        <OfflineSales key={fixing?.id ?? "new"} pack={sales} editing={fixing} onDone={() => (setFixing(null), void reload())} />
+      ) : showCatalogue ? (
         <OfflineCatalogue cat={cat} />
       ) : !pack ? (
         <EmptyState icon="offline" title="Nothing saved for offline work yet">
-          <p>Open Vahikosha once while online and signed in. Your parties and their bills are then kept on this phone.</p>
+          <p>Open Vahikosha once while online and signed in. Your parties, their bills, and for orders your products and prices are then kept on this phone.</p>
         </EmptyState>
       ) : party ? (
         <Card title={party.name} actions={<Button size="sm" variant="ghost" onClick={() => setParty(null)}>Other party</Button>}>
@@ -168,27 +204,120 @@ function Thumb({ id }: { id: string | null }) {
   return <span className="cat-thumb">{url ? <img src={url} alt="" /> : <Icon name="inventory" size={20} />}</span>;
 }
 
-function Outbox({ data, onChange }: { data: OfflineData; onChange: () => void }) {
-  const waiting = data.outbox.filter((x) => !x.error);
-  const refused = data.outbox.filter((x) => x.error);
+const TYPE_WORD: Record<OutboxItem["type"], string> = { receipt: "Receipt", follow_up: "Note", sales_doc: "Order" };
+const itemWord = (x: OutboxItem) => (x.type === "sales_doc" ? (x.kind === "return" ? "Return request" : "Order") : TYPE_WORD[x.type]);
+
+/** What is waiting to be sent, oldest first; refused items stay, with the server's reason, until
+ *  the person fixes, retries or removes them. Then what was sent lately, with its number. */
+function Outbox({ data, onChange, onFix }: { data: OfflineData; onChange: () => void; onFix?: (x: OutboxItem) => void }) {
+  const items = [...data.outbox].sort((a, b) => a.created_at - b.created_at);
+  const refused = items.filter((x) => x.error);
+  const waiting = items.filter((x) => !x.error);
+  const fmt = (ms: number) => new Intl.DateTimeFormat("en-IN", { dateStyle: "medium", timeStyle: "short" }).format(ms);
   return (
     <Card title={`Waiting to be sent (${data.outbox.length})`}>
-      <ul className="plain-list rank-list">
-        {[...refused, ...waiting].map((x) => (
-          <li key={x.id}>
-            <div>
-              <div className="cell-main">{x.type === "receipt" ? "Receipt" : "Note"} · {x.party.name}</div>
-              <div className="cell-sub">{new Intl.DateTimeFormat("en-IN", { dateStyle: "medium", timeStyle: "short" }).format(x.created_at)}{x.error ? "" : " · will be sent when online"}</div>
-              {x.error ? <div className="cell-sub" style={{ color: "var(--vk-color-danger)" }}>Vahikosha did not accept it: {x.error}</div> : null}
-            </div>
-            <div className="fu-actions">
-              {x.type === "receipt" ? <span className="num cell-main">{inr(Number(x.body.amount_paise ?? 0))}</span> : null}
-              {x.error ? <Button size="sm" variant="ghost" onClick={async () => { await removeFromOutbox(x.id); onChange(); }}>Remove</Button> : <Badge tone="info">Saved</Badge>}
-            </div>
-          </li>
-        ))}
-      </ul>
+      {data.outbox.length ? (
+        <ul className="plain-list rank-list">
+          {[...refused, ...waiting].map((x) => (
+            <li key={x.id}>
+              <div>
+                <div className="cell-main">{itemWord(x)} · {x.party.name}{x.summary ? ` · ${x.summary}` : ""}</div>
+                <div className="cell-sub">
+                  Written {fmt(x.created_at)}
+                  {x.type === "sales_doc" ? " · number given when sent" : ""}
+                  {!x.error ? " · will be sent when online" : ""}
+                </div>
+                {!x.error && x.last_problem ? <div className="cell-sub">Not sent yet ({x.attempts ?? 1} tr{(x.attempts ?? 1) === 1 ? "y" : "ies"}): {x.last_problem}{x.next_at ? ` Next try after ${fmt(x.next_at)}.` : ""}</div> : null}
+                {x.error ? <div className="cell-sub" style={{ color: "var(--vk-color-danger)" }}>Vahikosha did not accept it: {x.error}</div> : null}
+              </div>
+              <div className="fu-actions">
+                {x.type === "receipt" ? <span className="num cell-main">{inr(Number(x.body.amount_paise ?? 0))}</span> : null}
+                {x.error ? (
+                  <>
+                    {x.type === "sales_doc" && onFix && x.draft ? <Button size="sm" onClick={() => onFix(x)}>Fix</Button> : null}
+                    <Button size="sm" variant="ghost" onClick={async () => { await addToOutbox(cleared(x)); onChange(); }}>Try again</Button>
+                    <Button size="sm" variant="ghost" onClick={async () => {
+                      if (!window.confirm(`Remove this ${itemWord(x).toLowerCase()} for ${x.party.name} from the phone? It has not reached Vahikosha and cannot be brought back.`)) return;
+                      await removeFromOutbox(x.id);
+                      onChange();
+                    }}>Remove</Button>
+                  </>
+                ) : <Badge tone="info">Saved on phone</Badge>}
+              </div>
+            </li>
+          ))}
+        </ul>
+      ) : <p className="muted">Nothing waiting.</p>}
+      {data.sent?.length ? (
+        <>
+          <h3 className="card-title" style={{ marginTop: 12 }}>Sent lately</h3>
+          <ul className="plain-list rank-list">
+            {data.sent.slice(0, 10).map((x) => (
+              <li key={x.id}>
+                <div>
+                  <div className="cell-main">{x.kind === "return" ? "Return request" : "Order"} {x.label ?? ""} · {x.party}</div>
+                  <div className="cell-sub">Reached Vahikosha {fmt(x.at)}{x.status === "waiting_approval" ? " · waiting for approval" : ""}</div>
+                </div>
+                <Badge tone="success">Sent</Badge>
+              </li>
+            ))}
+          </ul>
+        </>
+      ) : null}
     </Card>
+  );
+}
+
+/** Open the locked offline copy with the password, while signed in or not. A wrong password
+ *  changes nothing. */
+export function PasswordUnlock({ login, label, onOpened }: { login: string; label: string; onOpened: () => void }) {
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  return (
+    <form className="filters" onSubmit={async (e) => {
+      e.preventDefault();
+      setBusy(true);
+      setError(null);
+      const ok = await unlock(login, password, true).catch(() => false);
+      setBusy(false);
+      if (!ok) return setError("That password does not open the offline work on this phone.");
+      setPassword("");
+      onOpened();
+    }}>
+      <TextInput type="password" autoComplete="current-password" aria-label="Your password" placeholder="Your password" value={password} onChange={(e) => setPassword(e.target.value)} />
+      <Button type="submit" variant="primary" size="sm" busy={busy}>{label}</Button>
+      {error ? <span className="field-error" role="alert">{error}</span> : null}
+    </form>
+  );
+}
+
+/** Work written before a password change stays on the phone, locked with the old password. */
+function LockedWork({ onChange }: { onChange: () => void }) {
+  const [count, setCount] = useState(0);
+  const [password, setPassword] = useState("");
+  const [msg, setMsg] = useState<string | null>(null);
+  useEffect(() => {
+    void currentLogin().then((l) => lockedCount(l)).then(setCount).catch(() => setCount(0));
+  }, []);
+  if (!count) return null;
+  return (
+    <Banner tone="warning" title="Offline work from before your password changed">
+      <form className="filters" onSubmit={async (e) => {
+        e.preventDefault();
+        const login = await currentLogin();
+        const n = login ? await unlockOld(login, password).catch(() => null) : null;
+        if (n == null) return setMsg("That password does not open it. Use the password you had when it was written.");
+        setMsg(`${n} item${n === 1 ? "" : "s"} back in the outbox.`);
+        setCount(await lockedCount(login));
+        onChange();
+      }}>
+        <span>It is kept on this phone. Enter your old password to send it.</span>
+        <TextInput type="password" aria-label="Old password" value={password} onChange={(e) => setPassword(e.target.value)} />
+        <Button type="submit" size="sm">Open it</Button>
+        {msg ? <span className="cell-sub">{msg}</span> : null}
+      </form>
+    </Banner>
   );
 }
 

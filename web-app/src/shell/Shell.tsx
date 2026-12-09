@@ -14,10 +14,13 @@ import { Parties } from "./pages/Parties";
 import { Receivables } from "./pages/Receivables";
 import { Inventory } from "./pages/Inventory";
 import { AllCompanies } from "./pages/AllCompanies";
+import { Sales } from "./pages/sales/Sales";
 import { GlobalSearch } from "./GlobalSearch";
 import { PageBoundary } from "./PageBoundary";
 import * as offline from "../offline/store";
-import { OfflineDesk } from "../offline/OfflineDesk";
+import { OfflineDesk, PasswordUnlock } from "../offline/OfflineDesk";
+import type { SalesPack } from "../offline/salesPack";
+import { packDue, startOfflineSync } from "../offline/sync";
 
 const WS_KEY = "vk-last-workspace";
 const ALL = "__all_companies";
@@ -194,26 +197,67 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
     };
   }, [me, wsId, perms, refreshMe, signOut, partyId, productId, tab, group]);
 
-  // Field staff: keep their parties and bills on the phone for offline work, and send what was
-  // written offline as soon as the server answers.
+  // Field staff and salespeople: keep their parties, bills, products and prices on the phone for
+  // offline work, and send what was written offline as soon as the server answers: oldest first,
+  // trying again with a growing wait after a failure (see offline/outbox.ts). Nothing is dropped.
   const fieldWork = !!session?.can("receivables", "create");
+  const salesWork = !!session?.can("sales", "create");
+  const myWorkspaces = useMemo(() => me?.workspaces.map((w) => w.id) ?? null, [me]);
+  const loginId = session?.me.user.login_id ?? null;
+  // What waits on this phone: shown even while the offline copy is locked (counts only).
+  const [pending, setPending] = useState<{ locked: boolean; waiting: number; refused: number }>({ locked: false, waiting: 0, refused: 0 });
+  const [deskView, setDeskView] = useState<"sales" | undefined>(undefined);
+  const checkPending = useCallback(async () => {
+    if (!loginId) return;
+    if (await offline.unlockedFor(loginId)) {
+      const d = await offline.load();
+      const refused = d.outbox.filter((x) => x.error).length;
+      setPending({ locked: false, waiting: d.outbox.length - refused, refused });
+    } else {
+      const c = await offline.pendingCount(loginId);
+      setPending({ locked: true, ...c });
+    }
+  }, [loginId]);
   useEffect(() => {
-    if (!session || !fieldWork || !online) return;
+    if (!session || !loginId) return;
+    // Work saved by someone else who used this phone is never sent with this person's sign-in.
+    const mine = () => offline.unlockedFor(loginId);
+    if (!online) {
+      void checkPending().catch(() => undefined);
+      return offline.unlocked.on(() => void checkPending().catch(() => undefined));
+    }
     let live = true;
-    (async () => {
-      if (!(await offline.isUnlocked())) return;
-      const r = await offline.flush((m, p, b) => bridge.api(m, p, b), session.workspaceId);
-      if (live && (r.sent || r.refused)) setSentNote(r.refused ? `${r.sent} sent from offline work; ${r.refused} not accepted, see Work offline.` : `${r.sent} entr${r.sent === 1 ? "y" : "ies"} written offline sent to Vahikosha.`);
+    const send = async () => {
+      const r = await offline.flush((m, p, b) => bridge.api(m, p, b), myWorkspaces);
+      if (live && (r.sent || r.refused)) {
+        const numbers = r.sentItems.map((x) => x.label).filter(Boolean);
+        setSentNote(
+          r.refused
+            ? `${r.sent} sent from offline work; ${r.refused} not accepted. Review them below.`
+            : `${r.sent} entr${r.sent === 1 ? "y" : "ies"} written offline sent to Vahikosha${numbers.length ? ` (${numbers.slice(0, 5).join(", ")}${numbers.length > 5 ? "…" : ""})` : ""}.`,
+        );
+      }
+    };
+    const refresh = async () => {
+      if (!fieldWork && !salesWork) return;
       const cur = await offline.load();
-      if (!cur.pack || cur.pack.workspace_id !== session.workspaceId || Date.now() - cur.pack.made_at > 15 * 60_000) {
+      if (fieldWork && packDue(cur.pack, session.workspaceId, Date.now(), 15 * 60_000)) {
         const pack = await bridge.api<Omit<offline.Pack, "workspace_id" | "workspace_name">>("GET", session.ws("/money/offline-pack"));
         await offline.setPack({ ...pack, workspace_id: session.workspaceId, workspace_name: session.workspace.name });
       }
-    })().catch(() => undefined);
+      if (salesWork && packDue(cur.sales, session.workspaceId, Date.now(), 30 * 60_000)) {
+        const pack = await bridge.api<Omit<SalesPack, "workspace_id">>("GET", session.ws("/sales/offline-pack"));
+        await offline.setSalesPack({ ...pack, workspace_id: session.workspaceId });
+      }
+    };
+    // Runs now, again the moment the copy is unlocked (sign-in makes the key a moment after the
+    // screen opens), then on timers.
+    const stop = startOfflineSync({ unlocked: mine, onUnlock: (f) => offline.unlocked.on(f), send, refresh, check: checkPending });
     return () => {
       live = false;
+      stop();
     };
-  }, [session, fieldWork, online]);
+  }, [session, loginId, fieldWork, salesWork, online, myWorkspaces, checkPending]);
 
   // Anyone who sees products: keep the catalogue, small photos and the prices they may see on the
   // phone, so it opens with no signal. Refreshed every half hour while online.
@@ -297,7 +341,7 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
                     <button key={s.id} type="button" className="nav-item" aria-current={s.id === current ? "page" : undefined} onClick={() => (setSection(s.id), setPartyId(null), setProductId(null), setTab((x) => ({ t: null, n: x.n + 1 })), setNavOpen(false))}>
                       <Icon name={s.icon} />
                       <span title={s.label}>{s.short}</span>
-                      {s.phase > 4 ? <span className="nav-soon" aria-label={`coming in phase ${s.phase}`}>Soon</span> : null}
+                      {s.phase > 4 && !s.ready ? <span className="nav-soon" aria-label={`coming in phase ${s.phase}`}>Soon</span> : null}
                     </button>
                   ))}
                 </div>
@@ -361,13 +405,29 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
         <main id="main" className="content" onClick={() => menu && setMenu(false)}>
           {!online ? (
             <div className="content-banner">
-              <Banner tone="warning" title="Vahikosha not reachable" action={(fieldWork || catalogueWork) && !offlineDesk ? <Button size="sm" icon="offline" onClick={() => setOfflineDesk(true)}>Work offline</Button> : undefined}>
-                Check your internet connection. {fieldWork ? "You can still write receipts and notes offline; they are sent when you are back." : "Changes cannot be saved until it is back."}
+              <Banner tone="warning" title="Vahikosha not reachable" action={(fieldWork || salesWork || catalogueWork || pending.waiting + pending.refused > 0) && !offlineDesk ? <Button size="sm" icon="offline" onClick={() => setOfflineDesk(true)}>Work offline</Button> : undefined}>
+                Check your internet connection. {fieldWork || salesWork ? `You can still write ${[fieldWork ? "receipts and notes" : null, salesWork ? "orders and return requests" : null].filter(Boolean).join(", ")} offline; they are sent when you are back.` : "Changes cannot be saved until it is back."}
               </Banner>
             </div>
           ) : null}
           {sentNote ? <div className="content-banner"><Banner tone="success" action={<Button size="sm" variant="ghost" onClick={() => setSentNote(null)}>Close</Button>}>{sentNote}</Banner></div> : null}
-          {offlineDesk ? <OfflineDesk onBack={() => setOfflineDesk(false)} backLabel={online ? "Back to Vahikosha" : "Back"} /> : null}
+          {pending.locked && pending.waiting + pending.refused > 0 && loginId && !offlineDesk ? (
+            <div className="content-banner">
+              <Banner tone="warning" title="Offline work waiting to send. Enter your password to send it.">
+                {pending.waiting + pending.refused} item{pending.waiting + pending.refused === 1 ? "" : "s"} written offline {pending.waiting + pending.refused === 1 ? "is" : "are"} kept on this phone, locked with your password.
+                <PasswordUnlock login={loginId} label="Unlock and send" onOpened={() => void checkPending()} />
+              </Banner>
+            </div>
+          ) : null}
+          {!pending.locked && pending.refused > 0 && !offlineDesk ? (
+            <div className="content-banner">
+              <Banner tone="danger" title={`${pending.refused} offline item${pending.refused === 1 ? "" : "s"} not accepted`}
+                action={<Button size="sm" onClick={() => (setDeskView("sales"), setOfflineDesk(true))}>Review</Button>}>
+                Vahikosha did not accept {pending.refused === 1 ? "it" : "them"}. Fix, try again or remove {pending.refused === 1 ? "it" : "them"}; nothing is sent or dropped until you do.
+              </Banner>
+            </div>
+          ) : null}
+          {offlineDesk ? <OfflineDesk login={loginId} initialView={deskView} onBack={() => (setOfflineDesk(false), setDeskView(undefined), void checkPending())} backLabel={online ? "Back to Vahikosha" : "Back"} /> : null}
           <PageBoundary resetKey={`${current}|${partyId ?? ""}|${productId ?? ""}`}>
           <div key={`${current}|${tab.n}`} className="contents" hidden={offlineDesk || undefined}>
           {current === "dashboard" ? (
@@ -390,6 +450,8 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
             <Receivables />
           ) : current === "inventory" ? (
             <Inventory />
+          ) : current === "sales" ? (
+            <Sales />
           ) : (
             <ComingSoon section={sec} />
           )}
