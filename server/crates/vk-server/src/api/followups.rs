@@ -248,6 +248,30 @@ pub async fn create(State(state): State<AppState>, ctx: WsCtx, Json(b): Json<New
         .await
 }
 
+/// An open visit follow-up for a party on a date, assigned to the person who made it. Used when
+/// a field visit ends with "follow up" and a next visit date (routes.rs); the caller has already
+/// checked the party and the right to record the visit, and writes the audit entry.
+#[allow(clippy::too_many_arguments)]
+pub fn insert_visit_follow_up(
+    c: &Connection,
+    id: &str,
+    ws: &str,
+    party_id: &str,
+    note: Option<&str>,
+    next_date: &str,
+    me: &str,
+    offline: bool,
+    now: i64,
+) -> rusqlite::Result<()> {
+    let note = note.map(str::trim).filter(|s| !s.is_empty()).map(|s| s.chars().take(2000).collect::<String>());
+    c.execute(
+        "INSERT INTO follow_up (id, workspace_id, party_id, kind, note, next_date, assigned_to, status, offline, created_at, created_by, updated_at)
+         VALUES (?1, ?2, ?3, 'visit', ?4, ?5, ?6, 'open', ?7, ?8, ?6, ?8)",
+        params![id, ws, party_id, note, next_date, me, offline, now],
+    )?;
+    Ok(())
+}
+
 #[derive(Deserialize)]
 pub struct Close {
     /// done | kept | cancelled | resolved | confirmed | disputed
