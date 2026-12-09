@@ -160,7 +160,7 @@ async fn sync_now_wakes_a_waiting_connector_at_once() {
         .store
         .write(|tx| {
             tx.execute(
-                "UPDATE tally_link SET last_attempt_at = ?1, last_success_at = ?1",
+                "UPDATE tally_link SET last_attempt_at = ?1, last_success_at = ?1, last_full_at = ?1",
                 [vk_store::clock::now_ms()],
             )
             .map_err(vk_store::Error::from)
