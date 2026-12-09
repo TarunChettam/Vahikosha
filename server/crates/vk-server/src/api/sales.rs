@@ -714,7 +714,6 @@ fn summary(c: &Connection, acc: &Access, d: &Doc, today: &str) -> ApiResult<Valu
         "revision": d.revision,
         "status": d.status,
         "progress": progress(c, d)?,
-        "dispatch_progress": if d.kind == "order" { json!(super::dispatch::order_progress(c, &d.id)?) } else { Value::Null },
         "doc_date": d.doc_date,
         "valid_until": d.valid_until,
         "expired": d.expired(today),
@@ -827,6 +826,7 @@ fn history_json(c: &Connection, acc: &Access, d: &Doc) -> ApiResult<Vec<Value>> 
 fn doc_json(c: &Connection, acc: &Access, d: &Doc) -> ApiResult<Value> {
     let today = books::india_today(now_ms());
     let mut v = summary(c, acc, d, &today)?;
+    v["dispatch_progress"] = if d.kind == "order" { json!(super::dispatch::order_progress(c, &d.id)?) } else { Value::Null };
     let mut stock = Stock::new(&d.org);
     let mut parts = Vec::new();
     let mut hidden = 0;
@@ -965,6 +965,12 @@ fn cancel_allowed(c: &Connection, acc: &Access, d: &Doc) -> ApiResult<Result<(),
     }
     if any_confirmed_link(c, d)? {
         return Ok(Err(ApiError::Conflict("a Tally invoice is already linked; close it instead of cancelling".into())));
+    }
+    // Phase 5b: goods on their way or delivered keep the order from being cancelled.
+    if d.kind == "order"
+        && let Some(why) = super::dispatch::blocks_cancel(c, &d.id)?
+    {
+        return Ok(Err(ApiError::Denied("dispatches_active", why.into())));
     }
     let approve = acc.every(c, d, "sales", "approve")?;
     let ok = match s {
@@ -1481,7 +1487,7 @@ impl From<ApiError> for SalesError {
 impl axum::response::IntoResponse for SalesError {
     fn into_response(self) -> axum::response::Response {
         match self.0 {
-            ApiError::Denied(code @ ("party_archived" | "product_unavailable"), message) => {
+            ApiError::Denied(code @ ("party_archived" | "product_unavailable" | "dispatches_active"), message) => {
                 (axum::http::StatusCode::CONFLICT, Json(json!({ "error": code, "message": message }))).into_response()
             }
             ApiError::Denied(code @ "bad_written_at", message) => {
@@ -2202,10 +2208,14 @@ pub async fn list_docs(State(state): State<AppState>, ctx: WsCtx, Query(q): Quer
                     .query_map(rusqlite::params_from_iter(args.iter()), |r| r.get(0))?
                     .collect::<rusqlite::Result<_>>()?;
                 let today = books::india_today(now_ms());
+                // Phase 5b: dispatch progress of every listed document in one grouped query.
+                let shipped = super::dispatch::progress_for(c, &ids)?;
                 let mut rows = Vec::new();
                 for id in ids {
                     if let Some(d) = load_doc(c, &id)? {
-                        rows.push(summary(c, &acc, &d, &today)?);
+                        let mut v = summary(c, &acc, &d, &today)?;
+                        v["dispatch_progress"] = if d.kind == "order" { json!(shipped.get(&d.id).copied().unwrap_or("not_dispatched")) } else { Value::Null };
+                        rows.push(v);
                     }
                 }
                 let can_create = acc.cos.iter().any(|co| co.ctx.perms.allows("sales", "create"));

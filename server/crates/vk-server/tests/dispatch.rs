@@ -170,7 +170,7 @@ async fn numbers_follow_the_year_and_a_resend_is_kept_once() {
     assert_eq!(first["part_lines"].as_array().unwrap().len(), 2);
     assert_eq!(first["tally_invoice_made"], false);
     assert_eq!(first["tally_invoice"], json!({ "made": false, "numbers": [] }));
-    assert_eq!(first["can"], json!({ "edit": true, "edit_lines": true, "pack": true, "dispatch": false, "deliver": false, "return": false, "cancel": true }));
+    assert_eq!(first["can"], json!({ "edit": true, "edit_lines": true, "pack": true, "dispatch": true, "deliver": false, "return": false, "cancel": true }));
     assert_eq!(first["history"][0]["action"], "dispatch.created");
     // Sent again by a device that did not hear the answer: the same dispatch, once.
     let (st, again) = b.post("/dispatch", &b.owner, body.clone()).await;
@@ -285,7 +285,7 @@ async fn cancel_and_return_free_the_quantity_and_the_flow_is_enforced() {
     let a = ok_plan(b, &b.owner, &part, vec![dl(&fan, 4000)]).await;
     let aid = id(&a);
     // Invalid transitions are refused.
-    for (action, body) in [("dispatch", json!({ "dispatch_date": today() })), ("deliver", json!({ "delivered_on": today() })), ("return", json!({ "reason": "x" }))] {
+    for (action, body) in [("deliver", json!({ "delivered_on": today() })), ("return", json!({ "reason": "x" }))] {
         let (st, v) = act(b, &b.owner, &aid, action, body).await;
         assert_eq!(st, StatusCode::CONFLICT, "{action} from planned: {v}");
     }
@@ -685,5 +685,139 @@ async fn pick_lists_for_a_day_or_chosen_dispatches() {
     assert_eq!(st, StatusCode::NOT_FOUND);
     let (st, _) = b.get("/dispatch/picklist?date=09-12-2026", &b.owner).await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
+    nothing_pushed(b, &[&b.tally]);
+}
+
+#[tokio::test]
+async fn packing_is_optional_a_planned_dispatch_may_go_out() {
+    let s = shop().await;
+    let b = &s.b;
+    let (_, store) = b.member("gopal", "Gopal Stores", "warehouse_staff").await;
+    let (o, part) = confirmed(b, &s.lakshmi, vec![ln(&s.fan, 2000)]).await;
+    let a = ok_plan(b, &store, &part, vec![dl(&line_id(&o, 0), 2000)]).await;
+    assert_eq!((a["can"]["pack"].as_bool(), a["can"]["dispatch"].as_bool()), (Some(true), Some(true)));
+    let x = ok_act(b, &store, &id(&a), "dispatch", json!({ "dispatch_date": today(), "note": "Own vehicle" })).await;
+    assert_eq!((x["status"].as_str(), x["notes"].as_str()), (Some("dispatched"), Some("Own vehicle")));
+    let actions: Vec<&str> = x["history"].as_array().unwrap().iter().map(|h| h["action"].as_str().unwrap()).collect();
+    assert_eq!(actions, vec!["dispatch.created", "dispatch.dispatched"]);
+    // Once out, it cannot be packed or dispatched again.
+    for action in ["pack", "dispatch"] {
+        let (st, _) = act(b, &store, &id(&a), action, json!({ "dispatch_date": today() })).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{action}");
+    }
+    nothing_pushed(b, &[&b.tally]);
+}
+
+#[tokio::test]
+async fn an_order_with_live_or_delivered_dispatches_cannot_be_cancelled() {
+    let s = shop().await;
+    let b = &s.b;
+    let cancel = |doc: String| async move {
+        b.post(&format!("/sales/docs/{doc}/cancel"), &b.owner, json!({ "reason": "Party changed mind" })).await
+    };
+    // Planned, packed or dispatched: cancel or finish the dispatches first.
+    let (o, part) = confirmed(b, &s.lakshmi, vec![ln(&s.fan, 2000)]).await;
+    let oid = id(&o);
+    let a = ok_plan(b, &b.owner, &part, vec![dl(&line_id(&o, 0), 1000)]).await;
+    for step in ["planned", "packed", "dispatched"] {
+        match step {
+            "packed" => drop(ok_act(b, &b.owner, &id(&a), "pack", json!({})).await),
+            "dispatched" => drop(ok_act(b, &b.owner, &id(&a), "dispatch", json!({ "dispatch_date": today() })).await),
+            _ => {}
+        }
+        let (st, v) = cancel(oid.clone()).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{step}: {v}");
+        assert_eq!((v["error"].as_str(), v["message"].as_str()), (Some("dispatches_active"), Some("Cancel or finish its dispatches first")), "{step}");
+        let (_, d) = b.get(&format!("/sales/docs/{oid}"), &b.owner).await;
+        assert_eq!(d["can"]["cancel"], false, "{step}");
+    }
+    // Returned undelivered (or cancelled) dispatches no longer block it.
+    ok_act(b, &b.owner, &id(&a), "return", json!({ "reason": "Shop closed" })).await;
+    let c = ok_plan(b, &b.owner, &part, vec![dl(&line_id(&o, 0), 500)]).await;
+    ok_act(b, &b.owner, &id(&c), "cancel", json!({ "reason": "Not needed" })).await;
+    let (_, d) = b.get(&format!("/sales/docs/{oid}"), &b.owner).await;
+    assert_eq!(d["can"]["cancel"], true);
+    let (st, v) = cancel(oid.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["status"], "cancelled");
+
+    // Delivered goods: close the order instead.
+    let (o2, part2) = confirmed(b, &s.lakshmi, vec![ln(&s.fan, 2000)]).await;
+    let d2 = ok_plan(b, &b.owner, &part2, vec![dl(&line_id(&o2, 0), 2000)]).await;
+    ok_act(b, &b.owner, &id(&d2), "dispatch", json!({ "dispatch_date": today() })).await;
+    ok_act(b, &b.owner, &id(&d2), "deliver", json!({ "delivered_on": today() })).await;
+    let (st, v) = cancel(id(&o2)).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert_eq!((v["error"].as_str(), v["message"].as_str()), (Some("dispatches_active"), Some("Goods were delivered; close the order instead")));
+    let (_, d) = b.get(&format!("/sales/docs/{}", id(&o2)), &b.owner).await;
+    assert_eq!(d["status"], "confirmed");
+    let (st, closed) = b.post(&format!("/sales/docs/{}/close", id(&o2)), &b.owner, json!({ "version": d["version"] })).await;
+    assert_eq!((st, closed["status"].clone()), (StatusCode::OK, json!("closed")), "{closed}");
+    nothing_pushed(b, &[&b.tally]);
+}
+
+#[tokio::test]
+async fn the_planned_date_stays_within_a_year_of_today() {
+    let s = shop().await;
+    let b = &s.b;
+    let (o, part) = confirmed(b, &s.lakshmi, vec![ln(&s.fan, 3000)]).await;
+    let fan = line_id(&o, 0);
+    let day = |n: i64| vk_server::api::books::add_days(&today(), n).unwrap();
+    for n in [366, -366] {
+        let (st, v) = b.post("/dispatch", &b.owner, json!({ "part_id": part, "planned_date": day(n), "lines": [dl(&fan, 1000)] })).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{n}: {v}");
+    }
+    let (st, a) = b.post("/dispatch", &b.owner, json!({ "part_id": part, "planned_date": day(365), "lines": [dl(&fan, 1000)] })).await;
+    assert_eq!(st, StatusCode::OK, "{a}");
+    let (st, bb) = b.post("/dispatch", &b.owner, json!({ "part_id": part, "planned_date": day(-365), "lines": [dl(&fan, 1000)] })).await;
+    assert_eq!(st, StatusCode::OK, "{bb}");
+    let (st, _) = b.patch(&format!("/dispatch/{}", id(&a)), &b.owner, json!({ "version": a["version"], "planned_date": day(400) })).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, a2) = b.patch(&format!("/dispatch/{}", id(&a)), &b.owner, json!({ "version": a["version"], "planned_date": day(10) })).await;
+    assert_eq!((st, a2["planned_date"].clone()), (StatusCode::OK, json!(day(10))));
+    nothing_pushed(b, &[&b.tally]);
+}
+
+#[tokio::test]
+async fn the_order_list_shows_each_orders_own_dispatch_progress() {
+    let s = shop().await;
+    let b = &s.b;
+    // Four orders: nothing out, partly out (one dispatch only planned), fully out across two
+    // dispatches (one delivered), and one whose only dispatch came back. Plus a quotation.
+    let (none, _) = confirmed(b, &s.lakshmi, vec![ln(&s.fan, 1000)]).await;
+    let (part_o, p2) = confirmed(b, &s.lakshmi, vec![ln(&s.fan, 2000), ln(&s.bulb, 10_000)]).await;
+    let (full_o, p3) = confirmed(b, &s.lakshmi, vec![ln(&s.fan, 3000)]).await;
+    let (back_o, p4) = confirmed(b, &s.lakshmi, vec![ln(&s.bulb, 5000)]).await;
+    let (st, qt) = b.post("/sales/docs", &b.owner, json!({ "kind": "quotation", "parts": [{ "party_id": s.lakshmi, "lines": [ln(&s.fan, 1000)] }] })).await;
+    assert_eq!(st, StatusCode::OK, "{qt}");
+
+    let x = ok_plan(b, &b.owner, &p2, vec![dl(&line_id(&part_o, 0), 2000)]).await;
+    ok_act(b, &b.owner, &id(&x), "dispatch", json!({ "dispatch_date": today() })).await;
+    ok_plan(b, &b.owner, &p2, vec![dl(&line_id(&part_o, 1), 10_000)]).await;
+    let y = ok_plan(b, &b.owner, &p3, vec![dl(&line_id(&full_o, 0), 1000)]).await;
+    ok_act(b, &b.owner, &id(&y), "dispatch", json!({ "dispatch_date": today() })).await;
+    ok_act(b, &b.owner, &id(&y), "deliver", json!({ "delivered_on": today() })).await;
+    let z = ok_plan(b, &b.owner, &p3, vec![dl(&line_id(&full_o, 0), 2000)]).await;
+    ok_act(b, &b.owner, &id(&z), "dispatch", json!({ "dispatch_date": today() })).await;
+    let w = ok_plan(b, &b.owner, &p4, vec![dl(&line_id(&back_o, 0), 5000)]).await;
+    ok_act(b, &b.owner, &id(&w), "dispatch", json!({ "dispatch_date": today() })).await;
+    ok_act(b, &b.owner, &id(&w), "return", json!({ "reason": "Shop closed" })).await;
+
+    let want = [(id(&none), "not_dispatched"), (id(&part_o), "partly_dispatched"), (id(&full_o), "dispatched"), (id(&back_o), "not_dispatched")];
+    let (_, list) = b.get("/sales/docs", &b.owner).await;
+    let rows = list["docs"].as_array().unwrap();
+    for (doc, progress) in &want {
+        let row = rows.iter().find(|r| r["id"] == doc.as_str()).unwrap();
+        assert_eq!(row["dispatch_progress"], *progress, "list row {doc}");
+        let (_, d) = b.get(&format!("/sales/docs/{doc}"), &b.owner).await;
+        assert_eq!(d["dispatch_progress"], *progress, "detail {doc}");
+    }
+    let q = rows.iter().find(|r| r["id"] == qt["id"]).unwrap();
+    assert_eq!(q["dispatch_progress"], Value::Null, "not an order");
+    // The same in a filtered list.
+    let (_, list) = b.get("/sales/docs?kind=order&status=confirmed", &b.owner).await;
+    assert_eq!(list["docs"].as_array().unwrap().len(), 4);
+    let row = list["docs"].as_array().unwrap().iter().find(|r| r["id"] == full_o["id"]).unwrap();
+    assert_eq!(row["dispatch_progress"], "dispatched");
     nothing_pushed(b, &[&b.tally]);
 }

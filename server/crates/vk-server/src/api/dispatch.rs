@@ -43,6 +43,8 @@ const MAX_QTY: i64 = 1_000_000_000_000;
 const MAX_FREIGHT: i64 = 10_000_000_000;
 const MAX_LIST: usize = 500;
 const MAX_PICK_IDS: usize = 100;
+/// A planned date may be at most this many days before or after today.
+const MAX_PLAN_DAYS: i64 = 365;
 /// Audit detail keys that are safe to show anyone who can see the dispatch.
 const SAFE_KEYS: &[&str] = &[
     "label", "order", "status", "reason", "note", "lines", "lines_replaced", "changed", "planned_date", "dispatch_date", "delivered_on", "received_by",
@@ -67,6 +69,15 @@ fn date_opt(v: &Option<String>) -> ApiResult<Option<String>> {
         Some(d) if books::valid_date(d) => Ok(Some(d.to_string())),
         Some(_) => Err(ApiError::BadRequest("dates must be YYYY-MM-DD".into())),
     }
+}
+
+/// A planned date within a year either way of today.
+fn planned_window(d: &str) -> ApiResult<()> {
+    let gap = books::days_between(&books::india_today(now_ms()), d).unwrap_or(i64::MAX);
+    if gap.abs() > MAX_PLAN_DAYS {
+        return Err(ApiError::BadRequest(format!("the planned date must be within {MAX_PLAN_DAYS} days of today")));
+    }
+    Ok(())
 }
 
 fn not_future(d: &str, what: &str) -> ApiResult<()> {
@@ -512,7 +523,7 @@ fn can_json(c: &Connection, acc: &Access, d: &Ds) -> rusqlite::Result<Value> {
         "edit": edit && d.open(),
         "edit_lines": edit && s == "planned",
         "pack": edit && s == "planned" && order_live,
-        "dispatch": edit && s == "packed" && order_live,
+        "dispatch": edit && d.open() && order_live,
         "deliver": edit && s == "dispatched",
         "return": edit && s == "dispatched",
         "cancel": edit && d.open(),
@@ -590,22 +601,57 @@ fn full(c: &Connection, acc: &Access, id: &str) -> ApiResult<Value> {
 
 // ---------- for the order page (sales.rs) ----------
 
-/// Dispatch progress of an order over all its parts: not_dispatched, partly_dispatched or
-/// dispatched (dispatched or delivered quantity against ordered plus free quantity).
-pub fn order_progress(c: &Connection, doc_id: &str) -> rusqlite::Result<&'static str> {
-    let (want, got): (i64, i64) = c.query_row(
-        "SELECT IFNULL((SELECT SUM(qty + free_qty) FROM sales_line WHERE doc_id = ?1), 0),
-                IFNULL((SELECT SUM(dl.qty) FROM dispatch_line dl JOIN dispatch ds ON ds.id = dl.dispatch_id
-                        WHERE ds.doc_id = ?1 AND ds.status IN ('dispatched', 'delivered')), 0)",
-        [doc_id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    Ok(if got == 0 {
+fn progress_of(want: i64, got: i64) -> &'static str {
+    if got == 0 {
         "not_dispatched"
     } else if got >= want {
         "dispatched"
     } else {
         "partly_dispatched"
+    }
+}
+
+/// Dispatch progress of an order over all its parts: not_dispatched, partly_dispatched or
+/// dispatched (dispatched or delivered quantity against ordered plus free quantity).
+pub fn order_progress(c: &Connection, doc_id: &str) -> rusqlite::Result<&'static str> {
+    Ok(progress_for(c, &[doc_id.to_string()])?.get(doc_id).copied().unwrap_or("not_dispatched"))
+}
+
+/// Dispatch progress of many documents in one grouped query (a document with no lines is left
+/// out: not dispatched).
+pub fn progress_for(c: &Connection, doc_ids: &[String]) -> rusqlite::Result<HashMap<String, &'static str>> {
+    if doc_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let marks = (1..=doc_ids.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",");
+    let sql = format!(
+        "WITH want AS (SELECT doc_id, SUM(qty + free_qty) AS w FROM sales_line WHERE doc_id IN ({marks}) GROUP BY doc_id),
+              got AS (SELECT ds.doc_id, SUM(dl.qty) AS g FROM dispatch_line dl JOIN dispatch ds ON ds.id = dl.dispatch_id
+                      WHERE ds.doc_id IN ({marks}) AND ds.status IN ('dispatched', 'delivered') GROUP BY ds.doc_id)
+         SELECT want.doc_id, want.w, IFNULL(got.g, 0) FROM want LEFT JOIN got ON got.doc_id = want.doc_id"
+    );
+    c.prepare(&sql)?
+        .query_map(rusqlite::params_from_iter(doc_ids.iter()), |r| {
+            Ok((r.get::<_, String>(0)?, progress_of(r.get(1)?, r.get(2)?)))
+        })?
+        .collect()
+}
+
+/// Why an order may not be cancelled because of its dispatches: goods delivered (close it
+/// instead), or dispatches still planned, packed or on the way.
+pub fn blocks_cancel(c: &Connection, doc_id: &str) -> rusqlite::Result<Option<&'static str>> {
+    let (delivered, active): (bool, bool) = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM dispatch WHERE doc_id = ?1 AND status = 'delivered'),
+                EXISTS (SELECT 1 FROM dispatch WHERE doc_id = ?1 AND status IN ('planned', 'packed', 'dispatched'))",
+        [doc_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(if delivered {
+        Some("Goods were delivered; close the order instead")
+    } else if active {
+        Some("Cancel or finish its dispatches first")
+    } else {
+        None
     })
 }
 
@@ -1089,6 +1135,7 @@ pub async fn create(State(state): State<AppState>, ctx: WsCtx, Json(b): Json<Cre
                 let now = now_ms();
                 let today = books::india_today(now);
                 let planned = planned.unwrap_or_else(|| today.clone());
+                planned_window(&planned)?;
                 let fy = fy_of(&today).unwrap_or_default();
                 let number = next_number(tx, &acc.org, &fy)?;
                 let ship_to = match ship_to {
@@ -1211,6 +1258,7 @@ impl Shipping {
         if let Some(d) = &self.dispatch_date {
             not_future(d, "dispatch date")?;
         }
+
         Ok(())
     }
 
@@ -1287,6 +1335,11 @@ pub async fn update(State(state): State<AppState>, ctx: WsCtx, Path((_ws, id)): 
                 set_text(&mut new.ship_to, &b.ship_to, 500)?;
                 set_text(&mut new.notes, &b.notes, 2000)?;
                 new.validate(tx, &d.ws, d.transporter_id.as_deref())?;
+                if new.planned_date != old.planned_date
+                    && let Some(p) = &new.planned_date
+                {
+                    planned_window(p)?;
+                }
                 let now = now_ms();
                 let mut detail = json!({ "changed": new.changed(&old), "lines_replaced": b.lines.is_some() });
                 if let Some(lines_in) = &b.lines {
@@ -1373,7 +1426,8 @@ pub async fn action(
                         "packed"
                     }
                     "dispatch" => {
-                        if st != "packed" {
+                        // Packing is optional: planned or packed may go out.
+                        if !d.open() {
                             return Err(refuse("dispatched"));
                         }
                         order_live()?;
