@@ -9,6 +9,7 @@ import { dmy, qty, rupees } from "../../../ui/money";
 import type { Perm } from "../../session";
 import { useSession } from "../../session";
 import type { Freshness } from "../Tally";
+import { DispatchProgressBadge } from "../dispatch/shared";
 import { KIND, PROGRESS, STATUS, reasonText, replacedLabel } from "./logic";
 import type { DocSummary, FreeStock as FreeStockT, Progress } from "./types";
 
@@ -79,7 +80,7 @@ export function DocRows({ docs, onOpen, showReasons }: { docs: DocSummary[]; onO
                 </td>
                 <td>{d.companies.filter(Boolean).join(", ")}</td>
                 <td className="num-col"><Money paise={d.totals?.with_gst} /></td>
-                <td><div className="badge-stack"><StatusBadge status={d.status} expired={d.expired} replaced={replaced(d)} /><ProgressBadge p={d.progress} status={d.status} /></div></td>
+                <td><div className="badge-stack"><StatusBadge status={d.status} expired={d.expired} replaced={replaced(d)} /><ProgressBadge p={d.progress} status={d.status} /><DispatchProgressBadge p={d.dispatch_progress} status={d.status} /></div></td>
               </tr>
             ))}
           </tbody>
@@ -96,7 +97,7 @@ export function DocRows({ docs, onOpen, showReasons }: { docs: DocSummary[]; onO
               <span className="cell-main">{[...new Set(d.parties)].join(", ") || "—"}</span>
               <span className="cell-sub">{dmy(d.doc_date)} · {d.companies.filter(Boolean).join(", ")}</span>
               {showReasons && d.approval_reasons.length ? <span className="cell-sub">{d.approval_reasons.map(reasonText).join(" · ")}</span> : null}
-              <span className="badge-stack"><StatusBadge status={d.status} expired={d.expired} replaced={replaced(d)} /><ProgressBadge p={d.progress} status={d.status} /></span>
+              <span className="badge-stack"><StatusBadge status={d.status} expired={d.expired} replaced={replaced(d)} /><ProgressBadge p={d.progress} status={d.status} /><DispatchProgressBadge p={d.dispatch_progress} status={d.status} /></span>
             </button>
           </li>
         ))}

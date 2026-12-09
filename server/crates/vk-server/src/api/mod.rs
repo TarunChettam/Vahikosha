@@ -7,6 +7,7 @@ pub mod catalogue;
 pub mod companies;
 pub mod share;
 pub mod connector;
+pub mod dispatch;
 mod devices;
 pub mod followups;
 mod members;
@@ -195,7 +196,15 @@ pub fn router(state: AppState) -> Router {
         .route("/sales/offline-pack", get(sales::offline_pack))
         .route("/sales/pending", get(sales::pending))
         .route("/sales/schemes", get(sales::list_schemes).post(sales::create_scheme))
-        .route("/sales/schemes/{id}/archive", post(sales::archive_scheme));
+        .route("/sales/schemes/{id}/archive", post(sales::archive_scheme))
+        // Dispatch (Phase 5b). Nothing here writes to Tally.
+        .route("/dispatch", get(dispatch::list).post(dispatch::create))
+        .route("/dispatch/ready", get(dispatch::ready))
+        .route("/dispatch/picklist", get(dispatch::picklist))
+        .route("/dispatch/transporters", get(dispatch::list_transporters).post(dispatch::create_transporter))
+        .route("/dispatch/transporters/{id}/archive", post(dispatch::archive_transporter))
+        .route("/dispatch/{id}", get(dispatch::get).patch(dispatch::update))
+        .route("/dispatch/{id}/{action}", post(dispatch::action));
 
     // The Tally connector's own calls. Uploads of a month of vouchers can be several megabytes.
     let connector = Router::new()

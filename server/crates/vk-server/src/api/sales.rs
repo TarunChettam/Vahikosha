@@ -76,7 +76,7 @@ pub fn fy_of(date: &str) -> Option<String> {
     Some(format!("{:02}-{:02}", start.rem_euclid(100), (start + 1).rem_euclid(100)))
 }
 
-fn label(kind: &str, fy: &str, number: i64, revision: i64) -> String {
+pub(crate) fn label(kind: &str, fy: &str, number: i64, revision: i64) -> String {
     let rev = if revision > 0 { format!("-R{revision}") } else { String::new() };
     format!("{}/{fy}/{number:04}{rev}", prefix(kind))
 }
@@ -518,14 +518,14 @@ fn any_confirmed_link(c: &Connection, d: &Doc) -> rusqlite::Result<bool> {
 }
 
 /// Free stock per business, worked out once per request.
-struct Stock {
+pub(crate) struct Stock {
     org: String,
     reserved: HashMap<String, HashMap<String, i64>>,
     fresh: HashMap<String, Value>,
 }
 
 impl Stock {
-    fn new(org: &str) -> Stock {
+    pub(crate) fn new(org: &str) -> Stock {
         Stock { org: org.to_string(), reserved: HashMap::new(), fresh: HashMap::new() }
     }
 
@@ -559,7 +559,7 @@ impl Stock {
     }
 
     /// Tally's closing quantity less what confirmed orders still have to deliver.
-    fn free(&mut self, c: &Connection, ws: &str, product: &str, closing: Option<i64>) -> ApiResult<Value> {
+    pub(crate) fn free(&mut self, c: &Connection, ws: &str, product: &str, closing: Option<i64>) -> ApiResult<Value> {
         let on_orders = self.reserved_in(c, ws)?.get(product).copied().unwrap_or(0);
         Ok(json!({
             "tally_qty": closing,
@@ -826,6 +826,8 @@ fn history_json(c: &Connection, acc: &Access, d: &Doc) -> ApiResult<Vec<Value>> 
 fn doc_json(c: &Connection, acc: &Access, d: &Doc) -> ApiResult<Value> {
     let today = books::india_today(now_ms());
     let mut v = summary(c, acc, d, &today)?;
+    let seen = seen_part_ids(c, acc, d)?;
+    v["dispatch_progress"] = dispatch_progress(d, &seen, &super::dispatch::part_totals(c, &seen)?);
     let mut stock = Stock::new(&d.org);
     let mut parts = Vec::new();
     let mut hidden = 0;
@@ -887,6 +889,7 @@ fn doc_json(c: &Connection, acc: &Access, d: &Doc) -> ApiResult<Value> {
             "totals": if priced { totals_json(b, g) } else { Value::Null },
             "tally_invoice_made": links.iter().any(|l| l["removed_in_tally"] == false),
             "links": links,
+            "dispatch": dispatch_json(c, acc, d, p, priced)?,
         }));
     }
     v["parts"] = json!(parts);
@@ -909,6 +912,37 @@ fn doc_json(c: &Connection, acc: &Access, d: &Doc) -> ApiResult<Value> {
     v["history"] = json!(history_json(c, acc, d)?);
     v["can"] = can_json(c, acc, d)?;
     Ok(v)
+}
+
+/// The parts of a document this person sees (the same rule as the parts shown in doc_json).
+fn seen_part_ids(c: &Connection, acc: &Access, d: &Doc) -> rusqlite::Result<Vec<String>> {
+    let mut out = Vec::new();
+    for p in &d.parts {
+        if acc.sees_part(c, p)? {
+            out.push(p.id.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// Phase 5b: an order's dispatch progress over the parts this viewer sees; null for other kinds.
+fn dispatch_progress(d: &Doc, seen: &[String], totals: &HashMap<String, (i64, i64)>) -> Value {
+    if d.kind != "order" {
+        return Value::Null;
+    }
+    let (want, got) = seen.iter().filter_map(|p| totals.get(p)).fold((0, 0), |(w, g), (x, y)| (w + x, g + y));
+    json!(super::dispatch::progress_of(want, got))
+}
+
+/// Phase 5b: what has been dispatched of an order's part, for anyone who sees the part (freight
+/// only with prices.view). "Plan dispatch" needs dispatch.create for the party in that business.
+fn dispatch_json(c: &Connection, acc: &Access, d: &Doc, p: &Part, priced: bool) -> ApiResult<Value> {
+    if d.kind != "order" {
+        return Ok(Value::Null);
+    }
+    let ordered: Vec<(String, i64)> = p.lines.iter().map(|l| (l.id.clone(), l.qty + l.free_qty)).collect();
+    let can_plan = d.status == "confirmed" && acc.allows(c, &p.ws, &p.party_id, "dispatch", "create")?;
+    Ok(super::dispatch::part_json(c, &p.id, &ordered, priced, can_plan)?)
 }
 
 fn can_json(c: &Connection, acc: &Access, d: &Doc) -> ApiResult<Value> {
@@ -950,15 +984,25 @@ fn cancel_allowed(c: &Connection, acc: &Access, d: &Doc) -> ApiResult<Result<(),
     if matches!(s, "cancelled" | "closed" | "lost" | "quoted" | "accepted") || d.replaced_by.is_some() {
         return Ok(Err(ApiError::Conflict(format!("this {} is {s} and cannot be cancelled", d.kind))));
     }
-    if any_confirmed_link(c, d)? {
-        return Ok(Err(ApiError::Conflict("a Tally invoice is already linked; close it instead of cancelling".into())));
-    }
+    // The right to cancel first, so someone without it learns nothing about links or dispatches.
     let approve = acc.every(c, d, "sales", "approve")?;
     let ok = match s {
         "confirmed" | "received" => approve,
         _ => approve || acc.may_change(c, d)?,
     };
-    Ok(if ok { Ok(()) } else { Err(ApiError::Forbidden) })
+    if !ok {
+        return Ok(Err(ApiError::Forbidden));
+    }
+    if any_confirmed_link(c, d)? {
+        return Ok(Err(ApiError::Conflict("a Tally invoice is already linked; close it instead of cancelling".into())));
+    }
+    // Phase 5b: goods on their way or delivered keep the order from being cancelled.
+    if d.kind == "order"
+        && let Some(why) = super::dispatch::blocks_cancel(c, &d.id)?
+    {
+        return Ok(Err(ApiError::Denied("dispatches_active", why.into())));
+    }
+    Ok(Ok(()))
 }
 
 // ---------- settings ----------
@@ -1468,7 +1512,7 @@ impl From<ApiError> for SalesError {
 impl axum::response::IntoResponse for SalesError {
     fn into_response(self) -> axum::response::Response {
         match self.0 {
-            ApiError::Denied(code @ ("party_archived" | "product_unavailable"), message) => {
+            ApiError::Denied(code @ ("party_archived" | "product_unavailable" | "dispatches_active"), message) => {
                 (axum::http::StatusCode::CONFLICT, Json(json!({ "error": code, "message": message }))).into_response()
             }
             ApiError::Denied(code @ "bad_written_at", message) => {
@@ -2189,11 +2233,21 @@ pub async fn list_docs(State(state): State<AppState>, ctx: WsCtx, Query(q): Quer
                     .query_map(rusqlite::params_from_iter(args.iter()), |r| r.get(0))?
                     .collect::<rusqlite::Result<_>>()?;
                 let today = books::india_today(now_ms());
-                let mut rows = Vec::new();
+                let mut docs = Vec::new();
                 for id in ids {
                     if let Some(d) = load_doc(c, &id)? {
-                        rows.push(summary(c, &acc, &d, &today)?);
+                        let seen = seen_part_ids(c, &acc, &d)?;
+                        docs.push((d, seen));
                     }
+                }
+                // Phase 5b: dispatch progress over the parts each viewer sees, in one grouped query.
+                let all: Vec<String> = docs.iter().filter(|(d, _)| d.kind == "order").flat_map(|(_, s)| s.iter().cloned()).collect();
+                let shipped = super::dispatch::part_totals(c, &all)?;
+                let mut rows = Vec::new();
+                for (d, seen) in &docs {
+                    let mut v = summary(c, &acc, d, &today)?;
+                    v["dispatch_progress"] = dispatch_progress(d, seen, &shipped);
+                    rows.push(v);
                 }
                 let can_create = acc.cos.iter().any(|co| co.ctx.perms.allows("sales", "create"));
                 Ok(Json(json!({ "docs": rows, "can_create": can_create })))
