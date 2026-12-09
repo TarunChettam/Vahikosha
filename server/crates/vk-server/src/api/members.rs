@@ -31,7 +31,7 @@ pub async fn list_members(State(state): State<AppState>, ctx: WsCtx) -> ApiResul
                 let mut stmt = c.prepare(
                     "SELECT m.id, u.id, u.login_id, u.display_name, u.email, u.mobile, r.code, r.name, m.status, m.version, u.totp_enabled
                      FROM workspace_member m JOIN app_user u ON u.id = m.user_id JOIN role r ON r.id = m.role_id
-                     WHERE m.workspace_id = ?1 ORDER BY m.status, u.display_name",
+                     WHERE m.workspace_id = ?1 AND m.hidden_at IS NULL ORDER BY m.status, u.display_name",
                 )?;
                 let rows = stmt
                     .query_map([&ctx.workspace_id], |r| {
@@ -125,15 +125,36 @@ pub async fn add_member(
                         (id, true)
                     }
                 };
-                let member_id = new_id();
-                tx.execute(
-                    "INSERT INTO workspace_member (id, workspace_id, user_id, role_id, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-                    params![member_id, ctx.workspace_id, user_id, role_id, now],
-                )
-                .map_err(|e| match ApiError::from(e) {
-                    ApiError::Conflict(_) => ApiError::Conflict("this person is already a member of this business".into()),
-                    other => other,
-                })?;
+                // Someone deleted from this business earlier comes back on the same membership row.
+                let deleted: Option<String> = tx
+                    .query_row(
+                        "SELECT id FROM workspace_member WHERE workspace_id = ?1 AND user_id = ?2 AND hidden_at IS NOT NULL",
+                        params![ctx.workspace_id, user_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let member_id = match deleted {
+                    Some(id) => {
+                        tx.execute(
+                            "UPDATE workspace_member SET role_id = ?1, status = 'active', hidden_at = NULL, updated_at = ?2, version = version + 1
+                             WHERE id = ?3",
+                            params![role_id, now, id],
+                        )?;
+                        id
+                    }
+                    None => {
+                        let id = new_id();
+                        tx.execute(
+                            "INSERT INTO workspace_member (id, workspace_id, user_id, role_id, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                            params![id, ctx.workspace_id, user_id, role_id, now],
+                        )
+                        .map_err(|e| match ApiError::from(e) {
+                            ApiError::Conflict(_) => ApiError::Conflict("this person is already a member of this business".into()),
+                            other => other,
+                        })?;
+                        id
+                    }
+                };
                 set_branches(tx, &ctx.workspace_id, &member_id, &req.branch_ids)?;
                 ctx.audit(tx, "member.added", "workspace_member", Some(&member_id),
                           json!({ "login_id": login_id, "role": req.role_code, "new_user": created }))?;
@@ -253,6 +274,59 @@ pub async fn update_member(
                 }
                 ctx.audit(tx, "member.updated", "workspace_member", Some(&member_id),
                           json!({ "role": req.role_code, "status": req.status, "branches": req.branch_ids }))?;
+                Ok(ok())
+            })
+        })
+        .await
+}
+
+#[derive(Deserialize)]
+pub struct DeleteMember {
+    pub version: i64,
+}
+
+/// Delete a person from this business's list. Only someone whose access was already revoked
+/// (status "removed") can be deleted. Nothing is physically removed: the membership is hidden,
+/// their past work and the audit log stay, and they can be added again with the same user ID.
+pub async fn delete_member(
+    State(state): State<AppState>,
+    ctx: WsCtx,
+    Path((_ws, member_id)): Path<(String, String)>,
+    Json(req): Json<DeleteMember>,
+) -> ApiResult<Json<Value>> {
+    ctx.require("users", "delete")?;
+    if member_id == ctx.member_id {
+        return Err(ApiError::BadRequest("you cannot delete yourself".into()));
+    }
+    state
+        .db(move |s| {
+            s.store.write(|tx| {
+                let (status, version, hidden, role): (String, i64, Option<i64>, String) = tx
+                    .query_row(
+                        "SELECT m.status, m.version, m.hidden_at, r.code FROM workspace_member m JOIN role r ON r.id = m.role_id
+                         WHERE m.id = ?1 AND m.workspace_id = ?2",
+                        params![member_id, ctx.workspace_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .optional()?
+                    .ok_or(ApiError::NotFound)?;
+                if hidden.is_some() {
+                    return Err(ApiError::NotFound);
+                }
+                if role == "owner" && ctx.role_code != "owner" {
+                    return Err(ApiError::Denied("owner_only", "only an Owner can delete another Owner".into()));
+                }
+                if version != req.version {
+                    return Err(ApiError::Conflict("someone else changed this member; reload and try again".into()));
+                }
+                if status != "removed" {
+                    return Err(ApiError::Conflict("revoke this person's access first, then delete them".into()));
+                }
+                tx.execute(
+                    "UPDATE workspace_member SET hidden_at = ?1, updated_at = ?1, version = version + 1 WHERE id = ?2",
+                    params![now_ms(), member_id],
+                )?;
+                ctx.audit(tx, "member.deleted", "workspace_member", Some(&member_id), json!({}))?;
                 Ok(ok())
             })
         })

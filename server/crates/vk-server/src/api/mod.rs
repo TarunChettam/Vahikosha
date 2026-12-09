@@ -52,7 +52,10 @@ pub fn router(state: AppState) -> Router {
             "/members",
             get(members::list_members).post(members::add_member),
         )
-        .route("/members/{member_id}", patch(members::update_member))
+        .route(
+            "/members/{member_id}",
+            patch(members::update_member).delete(members::delete_member),
+        )
         .route("/roles", get(members::list_roles))
         .route("/permission-catalogue", get(members::permission_catalogue))
         .route(
