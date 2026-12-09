@@ -19,7 +19,9 @@ export function Devices({ onChanged }: { onChanged: () => void }) {
   const s = useSession();
   const list = useLoad<{ attachments: Attachment[] }>(s.ws("/devices"));
   const [pairing, setPairing] = useState(false);
-  const [acting, setActing] = useState<{ a: Attachment; action: "approve" | "reject" | "revoke" | "reactivate" } | null>(null);
+  const [acting, setActing] = useState<{ a: Attachment; action: "approve" | "reject" | "revoke" | "reactivate" | "allow-in" } | null>(null);
+  // Other companies to approve the device in too (approve and allow-in); all ticked at first.
+  const [also, setAlso] = useState<string[]>([]);
   const [msg, setMsg] = useState<{ tone: "success" | "danger"; text: string } | null>(null);
   const canApprove = s.can("devices", "approve");
   const canManage = s.can("devices", "manage");
@@ -31,8 +33,10 @@ export function Devices({ onChanged }: { onChanged: () => void }) {
   async function act() {
     if (!acting) return;
     try {
-      await bridge.api("POST", s.ws(`/devices/attachments/${acting.a.attachment_id}/${acting.action}`), { version: acting.a.version });
-      setMsg({ tone: "success", text: `${acting.a.device.name}: ${acting.action === "approve" ? "approved" : acting.action === "reject" ? "rejected" : acting.action === "revoke" ? "access removed, and signed out now" : "approved again"}.` });
+      const many = acting.action === "approve" || acting.action === "allow-in";
+      await bridge.api("POST", s.ws(`/devices/attachments/${acting.a.attachment_id}/${acting.action}`), { version: acting.a.version, ...(many && also.length ? { workspace_ids: also } : {}) });
+      const where = many && also.length ? ` Also approved in ${also.length} more ${also.length === 1 ? "company" : "companies"}.` : "";
+      setMsg({ tone: "success", text: `${acting.a.device.name}: ${acting.action === "approve" ? "approved" : acting.action === "reject" ? "rejected" : acting.action === "revoke" ? "access removed, and signed out now" : acting.action === "allow-in" ? "allowed" : "approved again"}.${where}` });
     } catch (err) {
       const be = err as BridgeError;
       setMsg({ tone: "danger", text: be.code === "conflict" ? "This device changed meanwhile. The list has been refreshed; try again." : be.message });
@@ -41,6 +45,13 @@ export function Devices({ onChanged }: { onChanged: () => void }) {
     await list.reload();
     onChanged();
   }
+
+  const allowable = (a: Attachment) => (a.companies ?? []).filter((c) => c.status !== "active" && c.can_allow);
+  const open = (a: Attachment, action: NonNullable<typeof acting>["action"]) => {
+    setAlso(action === "approve" || action === "allow-in" ? allowable(a).map((c) => c.id) : []);
+    setActing({ a, action });
+  };
+  const hasOthers = rows.some((a) => (a.companies ?? []).length > 0);
 
   return (
     <div className="form">
@@ -55,7 +66,7 @@ export function Devices({ onChanged }: { onChanged: () => void }) {
         <div className="table-wrap">
           <table className="table">
             <thead>
-              <tr><th>Device</th><th>Person</th><th>Status</th><th>Requested</th><th>Last seen</th><th className="actions"><span className="sr-only">Actions</span></th></tr>
+              <tr><th>Device</th><th>Person</th><th>Status</th>{hasOthers ? <th>Other companies</th> : null}<th>Requested</th><th>Last seen</th><th className="actions"><span className="sr-only">Actions</span></th></tr>
             </thead>
             <tbody>
               {rows.map((a) => {
@@ -68,20 +79,30 @@ export function Devices({ onChanged }: { onChanged: () => void }) {
                     </td>
                     <td>{a.user.display_name}</td>
                     <td><Badge tone={st.tone}>{st.label}</Badge></td>
+                    {hasOthers ? (
+                      <td>
+                        {(a.companies ?? []).length === 0 ? <span className="muted">None</span> : (a.companies ?? []).map((c) => (
+                          <div key={c.id} className="cell-sub">{c.name}: {c.status === "active" ? "approved" : c.status === "pending" ? "waiting" : "not allowed"}</div>
+                        ))}
+                      </td>
+                    ) : null}
                     <td>{formatDateTime(a.requested_at)}</td>
                     <td>{formatDateTime(a.device.last_seen_at)}</td>
                     <td className="actions">
                       {a.status === "pending" && canApprove ? (
                         <>
-                          <Button size="sm" variant="ghost" icon="reject" onClick={() => setActing({ a, action: "reject" })}>Reject</Button>
-                          <Button size="sm" variant="primary" icon="approve" onClick={() => setActing({ a, action: "approve" })}>Approve</Button>
+                          <Button size="sm" variant="ghost" icon="reject" onClick={() => open(a, "reject")}>Reject</Button>
+                          <Button size="sm" variant="primary" icon="approve" onClick={() => open(a, "approve")}>Approve</Button>
                         </>
                       ) : null}
+                      {a.status === "active" && canApprove && allowable(a).length ? (
+                        <Button size="sm" variant="primary" icon="approve" onClick={() => open(a, "allow-in")}>Allow in all companies</Button>
+                      ) : null}
                       {a.status === "active" && canManage && a.device.id !== s.me.device_id ? (
-                        <Button size="sm" variant="danger" icon="lock" onClick={() => setActing({ a, action: "revoke" })}>Remove access</Button>
+                        <Button size="sm" variant="danger" icon="lock" onClick={() => open(a, "revoke")}>Remove access</Button>
                       ) : null}
                       {a.status === "revoked" && canApprove ? (
-                        <Button size="sm" variant="ghost" onClick={() => setActing({ a, action: "reactivate" })}>Approve again</Button>
+                        <Button size="sm" variant="ghost" onClick={() => open(a, "reactivate")}>Approve again</Button>
                       ) : null}
                     </td>
                   </tr>
@@ -95,15 +116,26 @@ export function Devices({ onChanged }: { onChanged: () => void }) {
       <Dialog
         open={acting !== null}
         size="sm"
-        title={acting ? { approve: "Approve this device?", reject: "Reject this device?", revoke: "Remove access?", reactivate: "Approve again?" }[acting.action] : ""}
+        title={acting ? { approve: "Approve this device?", reject: "Reject this device?", revoke: "Remove access?", reactivate: "Approve again?", "allow-in": "Allow in other companies?" }[acting.action] : ""}
         onClose={() => setActing(null)}
-        footer={<><Button onClick={() => setActing(null)}>Cancel</Button><Button variant={acting?.action === "revoke" || acting?.action === "reject" ? "danger" : "primary"} onClick={act}>{acting ? { approve: "Approve", reject: "Reject", revoke: "Remove access", reactivate: "Approve again" }[acting.action] : ""}</Button></>}
+        footer={<><Button onClick={() => setActing(null)}>Cancel</Button><Button variant={acting?.action === "revoke" || acting?.action === "reject" ? "danger" : "primary"} onClick={act}>{acting ? { approve: "Approve", reject: "Reject", revoke: "Remove access", reactivate: "Approve again", "allow-in": "Allow" }[acting.action] : ""}</Button></>}
       >
         {acting ? (
           <p>
             <strong>{acting.a.device.name}</strong> for {acting.a.user.display_name}.{" "}
             {acting.action === "approve" ? "Ask them to read out the device number on their screen and make sure it was them who asked." : acting.action === "revoke" ? "They are signed out on that device at once. " : ""}
           </p>
+        ) : null}
+        {acting && (acting.action === "approve" || acting.action === "allow-in") && allowable(acting.a).length ? (
+          <fieldset className="field">
+            <legend>Also approve it in</legend>
+            {allowable(acting.a).map((c) => (
+              <label key={c.id} className="check">
+                <input type="checkbox" checked={also.includes(c.id)} onChange={(e) => setAlso((x) => (e.target.checked ? [...x, c.id] : x.filter((y) => y !== c.id)))} /> {c.name}
+              </label>
+            ))}
+            <p className="muted">All companies together needs the device in every company.</p>
+          </fieldset>
         ) : null}
       </Dialog>
     </div>

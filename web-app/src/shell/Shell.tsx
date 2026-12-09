@@ -89,6 +89,41 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
     };
   }, [wsId, many, orgOf, groupN]);
 
+  // This device's state in the person's other companies. A device approved in one company only
+  // cannot show "All companies together" (Tarun, 9 Dec 2026), so offer to allow it in the rest.
+  const [thisDevice, setThisDevice] = useState<{ attachment_id: string; version: number; companies: { id: string; name: string; status: string; can_allow: boolean }[] } | null>(null);
+  const [allowBusy, setAllowBusy] = useState(false);
+  const [allowError, setAllowError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!wsId) return;
+    let live = true;
+    bridge
+      .api<NonNullable<typeof thisDevice>>("GET", `/w/${wsId}/devices/this-device`)
+      .then((r) => live && setThisDevice(r))
+      .catch(() => live && setThisDevice(null));
+    return () => {
+      live = false;
+    };
+  }, [wsId, groupN]);
+  const missing = thisDevice?.companies.filter((c) => c.status !== "active") ?? [];
+  const allowAll = useCallback(async () => {
+    if (!thisDevice || !wsId) return;
+    setAllowBusy(true);
+    setAllowError(null);
+    try {
+      await bridge.api("POST", `/w/${wsId}/devices/attachments/${thisDevice.attachment_id}/allow-in`, {
+        version: thisDevice.version,
+        workspace_ids: thisDevice.companies.filter((c) => c.status !== "active" && c.can_allow).map((c) => c.id),
+      });
+      await refreshMe();
+      setGroupN((n) => n + 1);
+    } catch (e) {
+      setAllowError((e as Error).message);
+    } finally {
+      setAllowBusy(false);
+    }
+  }, [thisDevice, wsId, refreshMe]);
+
   useEffect(() => {
     if (!wsId) return;
     safeSet(WS_KEY, wsId);
@@ -407,6 +442,19 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
             <div className="content-banner">
               <Banner tone="warning" title="Vahikosha not reachable" action={(fieldWork || salesWork || catalogueWork || pending.waiting + pending.refused > 0) && !offlineDesk ? <Button size="sm" icon="offline" onClick={() => setOfflineDesk(true)}>Work offline</Button> : undefined}>
                 Check your internet connection. {fieldWork || salesWork ? `You can still write ${[fieldWork ? "receipts and notes" : null, salesWork ? "orders and return requests" : null].filter(Boolean).join(", ")} offline; they are sent when you are back.` : "Changes cannot be saved until it is back."}
+              </Banner>
+            </div>
+          ) : null}
+          {online && missing.length ? (
+            <div className="content-banner">
+              <Banner
+                tone="warning"
+                title={`This device opens only ${session.workspace.name}`}
+                action={missing.some((c) => c.can_allow) ? <Button size="sm" variant="primary" busy={allowBusy} onClick={allowAll}>Allow this device in all my companies</Button> : undefined}
+              >
+                {`You also have ${missing.map((c) => c.name).join(", ")}. `}
+                {missing.some((c) => c.can_allow) ? "Allow this device there too, so balances, statements and stock show all companies together." : "Ask your Owner to allow this device there too (Administration, Devices)."}
+                {allowError ? ` ${allowError}` : ""}
               </Banner>
             </div>
           ) : null}
