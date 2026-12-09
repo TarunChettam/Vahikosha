@@ -40,7 +40,7 @@ export function Users() {
                   <td className="mono">{m.login_id}</td>
                   <td>{m.role_name}</td>
                   <td>{m.app_code_enabled ? <Badge tone="success">On</Badge> : ["owner", "administrator"].includes(m.role_code) ? <Badge tone="warning">Not set up</Badge> : <span className="muted">—</span>}</td>
-                  <td>{m.status === "active" ? <Badge tone="success">Active</Badge> : <Badge>Removed</Badge>}</td>
+                  <td>{m.status !== "active" ? <Badge>Removed</Badge> : m.sign_in_blocked ? <Badge tone="danger">Access revoked</Badge> : <Badge tone="success">Active</Badge>}</td>
                   <td className="actions">
                     {s.can("users", "edit") && m.role_code !== "owner" && m.user_id !== s.me.user.id ? (
                       <Button size="sm" variant="ghost" icon="edit" onClick={() => setEditing(m)}>Change</Button>
@@ -142,6 +142,22 @@ function EditPerson({ member, roles, onClose, onSaved }: { member: Member; roles
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirmRemove, setConfirmRemove] = useState(false);
+  const [confirm, setConfirm] = useState<"revoke" | "delete" | null>(null);
+  const isOwner = s.workspace.role_code === "owner";
+
+  async function act(action: "revoke" | "restore" | "delete") {
+    setBusy(true);
+    setError(null);
+    try {
+      await bridge.api("POST", s.ws(`/members/${member.member_id}/${action}`), { version: member.version });
+      onSaved();
+    } catch (err) {
+      const be = err as BridgeError;
+      setError(be.code === "conflict" ? "Someone else changed this person meanwhile. Close and open again." : be.message);
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function save(body: Record<string, unknown>) {
     setBusy(true);
@@ -166,12 +182,20 @@ function EditPerson({ member, roles, onClose, onSaved }: { member: Member; roles
         member.status === "active" ? (
           <>
             {s.can("users", "delete") ? <Button variant="danger" icon="delete" onClick={() => setConfirmRemove(true)} disabled={busy}>Remove from business</Button> : null}
+            {s.can("users", "delete") && isOwner ? (
+              member.sign_in_blocked
+                ? <Button icon="approve" onClick={() => act("restore")} busy={busy}>Restore access</Button>
+                : <Button variant="danger" icon="lock" onClick={() => setConfirm("revoke")} disabled={busy}>Revoke access</Button>
+            ) : null}
+            {s.can("users", "delete") ? <Button variant="danger" icon="delete" onClick={() => setConfirm("delete")} disabled={busy}>Delete person</Button> : null}
             <span style={{ flex: 1 }} />
             <Button onClick={onClose}>Cancel</Button>
             <Button variant="primary" busy={busy} disabled={role === member.role_code} onClick={() => save({ role_code: role })}>Save</Button>
           </>
         ) : (
           <>
+            {s.can("users", "delete") ? <Button variant="danger" icon="delete" onClick={() => setConfirm("delete")} disabled={busy}>Delete person</Button> : null}
+            <span style={{ flex: 1 }} />
             <Button onClick={onClose}>Cancel</Button>
             <Button variant="primary" busy={busy} onClick={() => save({ status: "active" })}>Add back</Button>
           </>
@@ -184,6 +208,17 @@ function EditPerson({ member, roles, onClose, onSaved }: { member: Member; roles
           They will be signed out everywhere and cannot sign in to this business. Their past work stays in the records.
         </Banner>
       ) : null}
+      {confirm === "revoke" ? (
+        <Banner tone="warning" title={`Revoke ${member.display_name}'s access?`} action={<Button variant="danger" size="sm" busy={busy} onClick={() => act("revoke")}>Yes, revoke</Button>}>
+          They are signed out on every device at once and cannot sign in to any company. They stay on the list, and you can restore their access later.
+        </Banner>
+      ) : null}
+      {confirm === "delete" ? (
+        <Banner tone="warning" title={`Delete ${member.display_name}?`} action={<Button variant="danger" size="sm" busy={busy} onClick={() => act("delete")}>Yes, delete</Button>}>
+          They are signed out, their devices are detached, and they are taken off the Users and Devices lists of this business. Their name stays on past entries and in the audit log. Adding the same user ID again brings them back.
+        </Banner>
+      ) : null}
+      {member.sign_in_blocked ? <Banner tone="danger">Their access is revoked: they cannot sign in.</Banner> : null}
       {member.status === "active" ? (
         <Field label="Role" hint="A new role applies the next time they sign in.">
           {(p) => (

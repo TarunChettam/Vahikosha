@@ -177,7 +177,7 @@ pub async fn list_devices(State(state): State<AppState>, ctx: WsCtx) -> ApiResul
                             d.id, d.name, d.platform, d.os_version, d.app_version, d.security_status, d.registered_at,
                             d.last_seen_at, d.last_sync_at, u.id, u.display_name
                      FROM device_attachment a JOIN device d ON d.id = a.device_id JOIN app_user u ON u.id = a.user_id
-                     WHERE a.workspace_id = ?1
+                     WHERE a.workspace_id = ?1 AND a.hidden_at IS NULL
                      ORDER BY CASE a.status WHEN 'pending' THEN 0 WHEN 'active' THEN 1 ELSE 2 END, a.requested_at DESC",
                 )?;
                 let rows = stmt
@@ -357,7 +357,7 @@ struct Att {
 fn load_att(c: &Connection, ws: &str, id: &str, version: i64) -> ApiResult<Att> {
     let (device_id, user_id, status, v): (String, String, String, i64) = c
         .query_row(
-            "SELECT device_id, user_id, status, version FROM device_attachment WHERE id = ?1 AND workspace_id = ?2",
+            "SELECT device_id, user_id, status, version FROM device_attachment WHERE id = ?1 AND workspace_id = ?2 AND hidden_at IS NULL",
             params![id, ws],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
@@ -396,7 +396,7 @@ pub async fn attachment_action(
 ) -> ApiResult<Json<Value>> {
     match action.as_str() {
         "approve" | "reject" | "transfer" | "reactivate" | "allow-in" => ctx.require("devices", "approve")?,
-        "revoke" | "detach" => ctx.require("devices", "manage")?,
+        "revoke" | "detach" | "delete" => ctx.require("devices", "manage")?,
         _ => return Err(ApiError::NotFound),
     };
     state
@@ -451,6 +451,26 @@ pub async fn attachment_action(
                         if action == "revoke" {
                             tx.execute("UPDATE device SET security_status = 'warning' WHERE id = ?1", [&att.device_id])?;
                         }
+                    }
+                    "delete" => {
+                        // Takes the device off this company's list. A live device is detached first,
+                        // so it is signed out; the rows stay for the audit log and history.
+                        if att.device_id == ctx.auth.device_id && att.user_id == ctx.auth.user_id {
+                            return Err(ApiError::BadRequest("you cannot delete the device you are using".into()));
+                        }
+                        if matches!(att.status.as_str(), "active" | "pending") {
+                            tx.execute(
+                                "UPDATE device_attachment SET status = 'detached', ended_at = ?1, decided_by = ?2, decision_note = ?3 WHERE id = ?4",
+                                params![now, me, note, att_id],
+                            )?;
+                            end_sessions_if_unattached(tx, &att.device_id, &att.user_id)?;
+                        }
+                        // Earlier ended rows of the same device here go too, so it leaves the list.
+                        tx.execute(
+                            "UPDATE device_attachment SET hidden_at = ?1, version = version + 1
+                             WHERE device_id = ?2 AND workspace_id = ?3 AND hidden_at IS NULL AND status NOT IN ('pending','active')",
+                            params![now, att.device_id, ctx.workspace_id],
+                        )?;
                     }
                     "transfer" => {
                         if att.status != "active" {

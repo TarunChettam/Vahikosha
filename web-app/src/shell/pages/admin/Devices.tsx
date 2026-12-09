@@ -19,7 +19,7 @@ export function Devices({ onChanged }: { onChanged: () => void }) {
   const s = useSession();
   const list = useLoad<{ attachments: Attachment[] }>(s.ws("/devices"));
   const [pairing, setPairing] = useState(false);
-  const [acting, setActing] = useState<{ a: Attachment; action: "approve" | "reject" | "revoke" | "reactivate" | "allow-in" } | null>(null);
+  const [acting, setActing] = useState<{ a: Attachment; action: "approve" | "reject" | "revoke" | "reactivate" | "allow-in" | "detach" | "delete" } | null>(null);
   // Other companies to approve the device in too (approve and allow-in); all ticked at first.
   const [also, setAlso] = useState<string[]>([]);
   const [msg, setMsg] = useState<{ tone: "success" | "danger"; text: string } | null>(null);
@@ -36,7 +36,7 @@ export function Devices({ onChanged }: { onChanged: () => void }) {
       const many = acting.action === "approve" || acting.action === "allow-in";
       await bridge.api("POST", s.ws(`/devices/attachments/${acting.a.attachment_id}/${acting.action}`), { version: acting.a.version, ...(many && also.length ? { workspace_ids: also } : {}) });
       const where = many && also.length ? ` Also approved in ${also.length} more ${also.length === 1 ? "company" : "companies"}.` : "";
-      setMsg({ tone: "success", text: `${acting.a.device.name}: ${acting.action === "approve" ? "approved" : acting.action === "reject" ? "rejected" : acting.action === "revoke" ? "access removed, and signed out now" : acting.action === "allow-in" ? "allowed" : "approved again"}.${where}` });
+      setMsg({ tone: "success", text: `${acting.a.device.name}: ${acting.action === "approve" ? "approved" : acting.action === "reject" ? "rejected" : acting.action === "revoke" ? "access removed, and signed out now" : acting.action === "detach" ? "detached, and signed out now" : acting.action === "delete" ? "deleted from the list" : acting.action === "allow-in" ? "allowed" : "approved again"}.${where}` });
     } catch (err) {
       const be = err as BridgeError;
       setMsg({ tone: "danger", text: be.code === "conflict" ? "This device changed meanwhile. The list has been refreshed; try again." : be.message });
@@ -101,8 +101,14 @@ export function Devices({ onChanged }: { onChanged: () => void }) {
                       {a.status === "active" && canManage && a.device.id !== s.me.device_id ? (
                         <Button size="sm" variant="danger" icon="lock" onClick={() => open(a, "revoke")}>Remove access</Button>
                       ) : null}
-                      {a.status === "revoked" && canApprove ? (
+                      {a.status === "active" && canManage && a.device.id !== s.me.device_id ? (
+                        <Button size="sm" variant="ghost" icon="link-off" onClick={() => open(a, "detach")}>Detach</Button>
+                      ) : null}
+                      {(a.status === "revoked" || a.status === "detached") && canApprove ? (
                         <Button size="sm" variant="ghost" onClick={() => open(a, "reactivate")}>Approve again</Button>
+                      ) : null}
+                      {canManage && a.device.id !== s.me.device_id ? (
+                        <Button size="sm" variant="ghost" icon="delete" onClick={() => open(a, "delete")}>Delete</Button>
                       ) : null}
                     </td>
                   </tr>
@@ -116,14 +122,14 @@ export function Devices({ onChanged }: { onChanged: () => void }) {
       <Dialog
         open={acting !== null}
         size="sm"
-        title={acting ? { approve: "Approve this device?", reject: "Reject this device?", revoke: "Remove access?", reactivate: "Approve again?", "allow-in": "Allow in other companies?" }[acting.action] : ""}
+        title={acting ? { approve: "Approve this device?", reject: "Reject this device?", revoke: "Remove access?", reactivate: "Approve again?", "allow-in": "Allow in other companies?", detach: "Detach this device?", delete: "Delete this device?" }[acting.action] : ""}
         onClose={() => setActing(null)}
-        footer={<><Button onClick={() => setActing(null)}>Cancel</Button><Button variant={acting?.action === "revoke" || acting?.action === "reject" ? "danger" : "primary"} onClick={act}>{acting ? { approve: "Approve", reject: "Reject", revoke: "Remove access", reactivate: "Approve again", "allow-in": "Allow" }[acting.action] : ""}</Button></>}
+        footer={<><Button onClick={() => setActing(null)}>Cancel</Button><Button variant={acting && ["revoke", "reject", "detach", "delete"].includes(acting.action) ? "danger" : "primary"} onClick={act}>{acting ? { approve: "Approve", reject: "Reject", revoke: "Remove access", reactivate: "Approve again", "allow-in": "Allow", detach: "Detach", delete: "Delete" }[acting.action] : ""}</Button></>}
       >
         {acting ? (
           <p>
             <strong>{acting.a.device.name}</strong> for {acting.a.user.display_name}.{" "}
-            {acting.action === "approve" ? "Ask them to read out the device number on their screen and make sure it was them who asked." : acting.action === "revoke" ? "They are signed out on that device at once. " : ""}
+            {acting.action === "approve" ? "Ask them to read out the device number on their screen and make sure it was them who asked." : acting.action === "revoke" ? "They are signed out on that device at once, and it is marked as not safe. " : acting.action === "detach" ? "They are signed out on that device at once. It can be paired again later with a new code. " : acting.action === "delete" ? "It is signed out if still connected, and taken off this list. Its history stays in the audit log. To use it again, pair it with a new code. " : ""}
           </p>
         ) : null}
         {acting && (acting.action === "approve" || acting.action === "allow-in") && allowable(acting.a).length ? (
