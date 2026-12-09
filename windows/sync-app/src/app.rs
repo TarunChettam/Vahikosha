@@ -27,15 +27,17 @@ const ICON_OK: &[u8] = include_bytes!("../assets/tray-ok.rgba");
 const ICON_WARN: &[u8] = include_bytes!("../assets/tray-warn.rgba");
 const ICON_BAD: &[u8] = include_bytes!("../assets/tray-bad.rgba");
 
-const NOT_RUNNING_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Vahikosha Sync</title>
-<style>body{margin:0;font:15px/1.5 "Segoe UI",system-ui,sans-serif;color:#14234B;background:#F6F7FB}
-header{background:#14234B;color:#fff;padding:14px 20px}main{max-width:640px;margin:24px auto;padding:0 20px}
-.card{background:#fff;border:1px solid #D8DCE8;border-radius:10px;padding:18px}</style></head>
-<body><header><b>Vahikosha Sync</b></header><main><div class="card">
-<h2 style="margin-top:0">Tally sync is starting or not running</h2>
-<p>Wait a few seconds; this window opens the sync page by itself once it answers.</p>
+const NOT_RUNNING_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Tally Sync - Vahikosha</title>
+<style>body{margin:0;font:13px/1.45 "Segoe UI",system-ui,sans-serif;color:#14234B;background:#FAFAFA}
+.wrap{max-width:900px;margin:0 auto;padding:16px 20px}h1{font-size:20px;margin:0 0 12px}
+.card{background:#fff;border:1px solid #E4E6EC;border-radius:6px;padding:12px 14px;max-width:520px}
+.head{display:flex;align-items:center;gap:8px;font-weight:700;font-size:14px}.dot{width:10px;height:10px;border-radius:50%;background:#E9A51A}
+p{color:#5B6478;margin:8px 0 0}</style></head>
+<body><div class="wrap"><h1>Tally Sync</h1><div class="card">
+<div class="head"><span class="dot"></span>Tally sync is starting</div>
+<p>This window opens the sync page by itself once it answers.</p>
 <p>If it stays like this, restart the PC. If it still does not start, run the Vahikosha setup again (it keeps your settings).</p>
-</div></main><script>setInterval(()=>fetch("http://127.0.0.1:8475/status.json",{mode:"no-cors"}).then(()=>location.href="http://127.0.0.1:8475/").catch(()=>{}),3000)</script></body></html>"#;
+</div></div><script>setInterval(()=>fetch("http://127.0.0.1:8475/status.json",{mode:"no-cors"}).then(()=>location.href="http://127.0.0.1:8475/").catch(()=>{}),3000)</script></body></html>"#;
 
 #[derive(Debug, Clone)]
 struct Snapshot {
@@ -312,7 +314,7 @@ fn open_settings_window(
 ) -> Option<Ui> {
     let window = WindowBuilder::new()
         .with_title("Tally Sync - Vahikosha")
-        .with_inner_size(tao::dpi::LogicalSize::new(980.0, 760.0))
+        .with_inner_size(tao::dpi::LogicalSize::new(900.0, 640.0))
         .with_window_icon(window_icon())
         .build(target)
         .ok()?;

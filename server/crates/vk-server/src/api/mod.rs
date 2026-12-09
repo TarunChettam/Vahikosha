@@ -78,6 +78,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/devices", get(devices::list_devices))
         .route("/devices/pairing-codes", post(devices::create_pairing_code))
+        .route("/devices/this-device", get(devices::this_device))
         .route(
             "/devices/attachments/{attachment_id}/{action}",
             post(devices::attachment_action),

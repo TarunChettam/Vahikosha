@@ -197,6 +197,16 @@ pub async fn list_devices(State(state): State<AppState>, ctx: WsCtx) -> ApiResul
                         }))
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
+                // For live devices: the person's other companies and the device's state there.
+                let mut rows = rows;
+                for r in rows.iter_mut() {
+                    if !matches!(r["status"].as_str(), Some("active" | "pending")) {
+                        continue;
+                    }
+                    let (dev, user) = (r["device"]["id"].as_str().unwrap_or_default().to_string(), r["user"]["id"].as_str().unwrap_or_default().to_string());
+                    let list = siblings(c, &ctx.workspace_id, &dev, &user, &ctx.auth.user_id)?;
+                    r["companies"] = Value::Array(list.iter().map(sibling_json).collect());
+                }
                 Ok(Json(json!({ "attachments": rows })))
             })
         })
@@ -209,6 +219,133 @@ pub struct AttachmentActionBody {
     pub note: Option<String>,
     /// For "transfer": the person the device moves to.
     pub user_id: Option<String>,
+    /// For "approve" and "allow-in": the other companies of the same organisation the device is
+    /// also allowed in (its person must already be a member there).
+    pub workspace_ids: Option<Vec<String>>,
+}
+
+/// Another business of the same organisation where the device's person is an active member: the
+/// device's state there, and whether the person approving may allow the device there.
+struct Sibling {
+    id: String,
+    name: String,
+    status: Option<String>,
+    can_allow: bool,
+}
+
+fn siblings(c: &Connection, ws: &str, device_id: &str, user_id: &str, approver: &str) -> ApiResult<Vec<Sibling>> {
+    let mut stmt = c.prepare(
+        "SELECT w.id, w.name,
+                (SELECT a.status FROM device_attachment a
+                  WHERE a.device_id = ?2 AND a.workspace_id = w.id AND a.user_id = ?3 AND a.status IN ('active', 'pending')
+                  ORDER BY a.status = 'active' DESC LIMIT 1),
+                EXISTS (SELECT 1 FROM workspace_member am JOIN role_permission p ON p.role_id = am.role_id
+                         WHERE am.workspace_id = w.id AND am.user_id = ?4 AND am.status = 'active'
+                           AND p.module = 'devices' AND p.action = 'approve')
+         FROM workspace w
+         JOIN workspace_member m ON m.workspace_id = w.id AND m.user_id = ?3 AND m.status = 'active'
+         WHERE w.organisation_id = (SELECT organisation_id FROM workspace WHERE id = ?1)
+           AND w.id <> ?1 AND w.deleted_at IS NULL
+         ORDER BY w.name COLLATE NOCASE",
+    )?;
+    let rows = stmt
+        .query_map(params![ws, device_id, user_id, approver], |r| {
+            Ok(Sibling { id: r.get(0)?, name: r.get(1)?, status: r.get(2)?, can_allow: r.get(3)? })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn sibling_json(s: &Sibling) -> Value {
+    json!({ "id": s.id, "name": s.name, "status": s.status.as_deref().unwrap_or("none"), "can_allow": s.can_allow })
+}
+
+/// Allow a device that is approved in this business in other companies of the same organisation
+/// as well (Tarun, 9 Dec 2026: a device approved in one company could not see the others, so
+/// "All companies together" stayed hidden on it). Each company needs the approver's own
+/// devices.approve there; each is recorded in that company's device history and audit log.
+fn allow_in(c: &Connection, ctx: &WsCtx, att: &Att, targets: &[String], note: Option<&str>) -> ApiResult<Vec<String>> {
+    let list = siblings(c, &ctx.workspace_id, &att.device_id, &att.user_id, &ctx.auth.user_id)?;
+    let now = now_ms();
+    let me = ctx.auth.user_id.as_str();
+    let mut done = Vec::new();
+    for t in targets {
+        let s = list.iter().find(|s| &s.id == t).ok_or_else(|| {
+            ApiError::BadRequest("that company is not part of this group, or the person is not a member there".into())
+        })?;
+        if !s.can_allow {
+            return Err(ApiError::Forbidden);
+        }
+        let note = note.unwrap_or("Allowed in all companies");
+        let att_id = match s.status.as_deref() {
+            Some("active") => continue,
+            Some(_) => {
+                let id: String = c.query_row(
+                    "SELECT id FROM device_attachment WHERE device_id = ?1 AND workspace_id = ?2 AND user_id = ?3 AND status = 'pending'",
+                    params![att.device_id, s.id, att.user_id],
+                    |r| r.get(0),
+                )?;
+                c.execute(
+                    "UPDATE device_attachment SET status = 'active', decided_at = ?1, decided_by = ?2, decision_note = ?3,
+                            activated_at = ?1, version = version + 1 WHERE id = ?4",
+                    params![now, me, note, id],
+                )?;
+                id
+            }
+            None => {
+                let id = new_id();
+                c.execute(
+                    "INSERT INTO device_attachment (id, device_id, workspace_id, user_id, status, requested_at, decided_at, decided_by, decision_note, activated_at)
+                     VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?5, ?6, ?7, ?5)",
+                    params![id, att.device_id, s.id, att.user_id, now, me, note],
+                )?;
+                id
+            }
+        };
+        let detail = json!({ "attachment_id": att_id, "device_id": att.device_id, "from_company": ctx.workspace_id, "note": note });
+        device_event(c, &att.device_id, Some(&s.id), "approve", Some(me), detail.clone())?;
+        audit::append(
+            c,
+            &AuditEntry {
+                workspace_id: Some(&s.id),
+                actor_user_id: Some(me),
+                actor_device_id: Some(&ctx.auth.device_id),
+                action: "device.approve",
+                entity_type: "device_attachment",
+                entity_id: Some(&att_id),
+                detail,
+            },
+        )?;
+        done.push(s.id.clone());
+    }
+    Ok(done)
+}
+
+/// The device being used now, in this business: its attachment, and the person's other companies
+/// with this device's state there, so the app can offer "Allow this device in all my companies".
+pub async fn this_device(State(state): State<AppState>, ctx: WsCtx) -> ApiResult<Json<Value>> {
+    state
+        .db(move |s| {
+            s.store.read(|c| {
+                let (id, version): (String, i64) = c.query_row(
+                    "SELECT id, version FROM device_attachment WHERE device_id = ?1 AND workspace_id = ?2 AND user_id = ?3 AND status = 'active'",
+                    params![ctx.auth.device_id, ctx.workspace_id, ctx.auth.user_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let can_approve_here = ctx.perms.allows("devices", "approve");
+                let list = siblings(c, &ctx.workspace_id, &ctx.auth.device_id, &ctx.auth.user_id, &ctx.auth.user_id)?;
+                let companies: Vec<Value> = list
+                    .iter()
+                    .map(|s| {
+                        let mut v = sibling_json(s);
+                        v["can_allow"] = json!(s.can_allow && can_approve_here);
+                        v
+                    })
+                    .collect();
+                Ok::<_, ApiError>(Json(json!({ "attachment_id": id, "version": version, "companies": companies })))
+            })
+        })
+        .await
 }
 
 struct Att {
@@ -258,7 +395,7 @@ pub async fn attachment_action(
     Json(body): Json<AttachmentActionBody>,
 ) -> ApiResult<Json<Value>> {
     match action.as_str() {
-        "approve" | "reject" | "transfer" | "reactivate" => ctx.require("devices", "approve")?,
+        "approve" | "reject" | "transfer" | "reactivate" | "allow-in" => ctx.require("devices", "approve")?,
         "revoke" | "detach" => ctx.require("devices", "manage")?,
         _ => return Err(ApiError::NotFound),
     };
@@ -283,6 +420,20 @@ pub async fn attachment_action(
                              WHERE id = ?5",
                             params![new_status, now, me, note, att_id],
                         )?;
+                        if action == "approve" {
+                            if let Some(t) = body.workspace_ids.as_deref() {
+                                result["allowed_in"] = json!(allow_in(tx, &ctx, &att, t, None)?);
+                            }
+                        }
+                    }
+                    "allow-in" => {
+                        if att.status != "active" {
+                            return Err(ApiError::Conflict("approve the device in this company first".into()));
+                        }
+                        let t = body.workspace_ids.as_deref().unwrap_or_default();
+                        let done = allow_in(tx, &ctx, &att, t, note)?;
+                        // Recorded in each company it was allowed in; nothing changes here.
+                        return Ok(Json(json!({ "attachment_id": att_id, "allowed_in": done })));
                     }
                     "revoke" | "detach" => {
                         if !matches!(att.status.as_str(), "active" | "pending") {
