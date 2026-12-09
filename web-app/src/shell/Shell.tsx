@@ -291,7 +291,7 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
       }
       if (visitWork && visitsPackDue(cur.visits, session.workspaceId, Date.now(), 15 * 60_000)) {
         const pack = await bridge.api<Omit<VisitsPack, "workspace_id" | "made_at">>("GET", session.ws("/visits/offline-pack"));
-        await offline.setVisitsPack({ ...pack, made_at: Date.now(), workspace_id: session.workspaceId });
+        await offline.setVisitsPack({ ...pack, made_at: Date.now(), workspace_id: session.workspaceId, can_edit_visits: session.can("routes", "edit") });
       }
     };
     // Runs now, again the moment the copy is unlocked (sign-in makes the key a moment after the

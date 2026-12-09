@@ -68,7 +68,7 @@ export function PartyVisits({ partyId }: { partyId: string }) {
             <span className="muted">Not saved yet{x.can_set_location ? ". Set it from a recent visit made at the shop with a good reading." : "."}</span>
           )}
         </dd>
-        <dt>Last visit</dt><dd>{lastVisitText(x.last_visit, s.me.user.id)}</dd>
+        {x.can_see_visits !== false ? <><dt>Last visit</dt><dd>{lastVisitText(x.last_visit, s.me.user.id)}</dd></> : null}
       </dl>
       {x.can_see_visits === false ? (
         <p className="muted">Your role does not show visits at this party.</p>

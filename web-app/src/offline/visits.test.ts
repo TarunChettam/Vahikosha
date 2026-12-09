@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { due, flushOutbox, indiaDate, OutboxItem, pathFor, methodFor, requestBody, sendMineAnyway, waitingOnRefused, alreadyApplied } from "./outbox";
 import {
-  changeableToday, dayVisits, lastItemOf, planFor, progress, prunedVisits, VisitData, VisitsPack, visitsPackDue, withCheckIn, withOutcomeChange, withoutVisitItems,
+  canRecord, changeableToday, changeOffline, dayVisits, earlierVisits, lastItemOf, planFor, progress, prunedVisits, VisitData, VisitsPack, visitsPackDue, withCheckIn, withOutcomeChange, withoutVisitItems,
   LocalVisit, PackStop,
 } from "./visitsPack";
 
@@ -304,6 +304,26 @@ describe("conflicts and refusals are kept for the person, never dropped", () => 
     expect(localOf(back2, "v1")).toMatchObject({ outcome: null, note: null });
   });
 
+  it("a check-in at an archived party is kept, refused, with the server's message", async () => {
+    const d = withCheckIn({ outbox: [] }, checkIn("v1"), T0);
+    const st = memStore(d);
+    const msg = "Lakshmi Stores is archived in Vahikosha. Unarchive it or choose another party.";
+    const r = await flushOutbox(st, async () => Promise.reject({ status: 409, code: "party_archived", message: msg }), { now: () => T0 });
+    expect(r).toMatchObject({ sent: 0, refused: 1 });
+    expect(st.get().outbox[0]).toMatchObject({ id: "v1", error: msg, error_code: "party_archived" });
+    expect(st.get().my_visits!.map((v) => v.id)).toEqual(["v1"]);
+  });
+
+  it("a visit answer that hides times or says it was recorded late changes nothing for the phone", async () => {
+    let d = withCheckIn({ outbox: [] }, checkIn("v1"), T0);
+    d = withOutcomeChange(d, localOf(d, "v1"), change("no_order"), { id: "c", now: T0 + 1 });
+    const st = memStore(d);
+    const srv = visitServer();
+    const api = async (m: string, p: string, b?: unknown) => ({ ...((await srv.api(m, p, b)) as object), times_hidden: true, recorded_late: true });
+    expect(await flushOutbox(st, api, { now: () => T0 + 2 })).toMatchObject({ sent: 2, refused: 0 });
+    expect(st.get().visit_versions).toEqual({ v1: 2 });
+  });
+
   it("a change on another day is refused with words that say why", async () => {
     const it: OutboxItem = { id: "c", type: "visit_change", visit_id: "v1", workspace_id: "ws1", party, created_at: T0, body: { outcome: "no_order", version: 1 } };
     const st = memStore({ outbox: [it] });
@@ -434,19 +454,41 @@ describe("today's visits on the phone", () => {
 
   it("forgets the phone's older visits once sent, and never ones with unsent work", () => {
     let d: VisitData = { outbox: [] };
-    d = withCheckIn(d, checkIn("old-sent"), T0 - 2 * 86_400_000);
-    d = withCheckIn(d, checkIn("old-unsent"), T0 - 2 * 86_400_000 + 1);
+    d = withCheckIn(d, checkIn("old-sent"), T0 - 4 * 86_400_000);
+    d = withCheckIn(d, checkIn("old-unsent"), T0 - 4 * 86_400_000 + 1);
+    d = withCheckIn(d, checkIn("three-days"), T0 - 3 * 86_400_000);
     d = withCheckIn(d, checkIn("today"), T0);
-    d = { ...d, outbox: d.outbox.filter((x) => x.id === "old-unsent"), visit_versions: { "old-sent": 1, today: 1 } };
+    d = { ...d, outbox: d.outbox.filter((x) => x.id === "old-unsent"), visit_versions: { "old-sent": 1, "three-days": 2, today: 1 } };
     const kept = prunedVisits(d, pack());
-    expect(kept.my_visits!.map((v) => v.id)).toEqual(["old-unsent", "today"]);
-    expect(kept.visit_versions).toEqual({ today: 1 });
+    expect(kept.my_visits!.map((v) => v.id)).toEqual(["old-unsent", "three-days", "today"]);
+    expect(kept.visit_versions).toEqual({ "three-days": 2, today: 1 });
+    // Earlier days are listed apart from today's, newest first, with the version the phone knows.
+    expect(earlierVisits({ ...d, ...kept }, "2026-12-09").map((v) => [v.id, v.pending, v.version])).toEqual([["three-days", false, 2], ["old-unsent", true, null]]);
   });
 
   it("lets the person change an outcome only on the visit's day (India)", () => {
     expect(changeableToday(T0, T0 + 3600_000)).toBe(true);
     expect(changeableToday(T0, T0 + 14 * 3600_000)).toBe(false);
     expect(indiaDate(T0 + 13 * 3600_000)).toBe("2026-12-09");
+  });
+
+  it("offers an offline change on the visit's day; up to 3 days later only to someone who may edit visits; then says why not", () => {
+    const v = { checked_in_at: T0, workspace_id: "ws1" };
+    const day = 86_400_000;
+    const plain = pack();
+    const editor = pack({ can_edit_visits: true });
+    expect(changeOffline(v, T0 + 3600_000, plain)).toEqual({ ok: true });
+    expect(changeOffline(v, T0 + day, plain)).toMatchObject({ ok: false, why: expect.stringMatching(/only on the day of the visit/) });
+    expect(changeOffline(v, T0 + 3 * day, editor)).toEqual({ ok: true });
+    expect(changeOffline({ ...v, workspace_id: "ws2" }, T0 + day, editor)).toMatchObject({ ok: false }); // edit right known for ws1 only
+    expect(changeOffline(v, T0 + 4 * day, editor)).toMatchObject({ ok: false, why: expect.stringMatching(/More than 3 days/) });
+    const look = pack({ companies: [{ id: "ws1", name: "Demo Traders", can_record: false, parties: [] }] });
+    expect(changeOffline(v, T0, look)).toMatchObject({ ok: false, why: expect.stringMatching(/cannot record/) });
+  });
+
+  it("hides check-in for companies where the person cannot record visits (an older pack without the flag: allowed)", () => {
+    const p = pack({ companies: [{ id: "ws1", name: "A", can_record: true, parties: [] }, { id: "ws2", name: "B", can_record: false, parties: [] }, { id: "ws3", name: "C", parties: [] }] });
+    expect([canRecord(p, "ws1"), canRecord(p, "ws2"), canRecord(p, "ws3")]).toEqual([true, false, true]);
   });
 
   it("finds the visit's last unsent item", () => {

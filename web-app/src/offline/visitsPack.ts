@@ -32,6 +32,8 @@ export type PackVisit = {
   id: string; workspace_id: string; party: { id: string; name: string }; plan_stop_id: string | null;
   checked_in_at: number; location_status: LocationStatus; outcome: string | null; note: string | null; next_visit_on: string | null;
   status: "ok" | "cancelled"; version: number; far?: boolean | null;
+  /** Shown to others only; never changes what the phone does with the person's own visits. */
+  times_hidden?: boolean; recorded_late?: boolean;
 };
 export type PackStop = {
   id: string; position: number; status: "planned" | "visited" | "skipped"; skip_reason: string | null;
@@ -48,11 +50,13 @@ export type PackPlan = {
 export type PackVisitParty = { id: string; name: string; city: string | null; address: string | null; phone: string | null; location_set: boolean };
 export type VisitsPack = {
   generated_at: number; today: string; tomorrow: string; me: { id: string; name: string | null } | null;
-  plans: PackPlan[]; companies: { id: string; name: string; parties: PackVisitParty[] }[];
+  /** can_record: the person may record visits in that company (false: look only). */
+  plans: PackPlan[]; companies: { id: string; name: string; can_record?: boolean; parties: PackVisitParty[] }[];
   routes: { id: string; workspace_id: string; name: string; days: string[]; party_ids: string[] }[];
   outcomes?: string[]; far_m?: number;
-  /** Added on the phone: when it was saved, and the company it was fetched through. */
-  made_at: number; workspace_id: string;
+  /** Added on the phone: when it was saved, the company it was fetched through, and whether the
+   *  person may edit visits there (routes.edit), which allows changes after the visit's day. */
+  made_at: number; workspace_id: string; can_edit_visits?: boolean;
 };
 
 /** A visit made on this phone, as the person last left it (shown until the pack has it). */
@@ -107,6 +111,16 @@ export function dayVisits(pack: VisitsPack | null, d: VisitData, day: string): S
   return [...out.values()].sort((a, b) => a.checked_in_at - b.checked_in_at);
 }
 
+/** Visits made on this phone on the days before `day` (kept for a few days, see prunedVisits),
+ *  newest first, as the screen shows them. */
+export function earlierVisits(d: VisitData, day: string): ShownVisit[] {
+  const pendingIds = new Set(d.outbox.map(visitOf).filter((x): x is string => !!x));
+  return (d.my_visits ?? [])
+    .filter((v) => indiaDate(v.checked_in_at) < day)
+    .map((v) => ({ ...v, pending: pendingIds.has(v.id), version: d.visit_versions?.[v.id] ?? null }))
+    .sort((a, b) => b.checked_in_at - a.checked_in_at);
+}
+
 /** Visited, skipped and still planned, counting visits made on this phone. */
 export function progress(plan: PackPlan | null, visits: ShownVisit[]): { visited: number; skipped: number; total: number } {
   if (!plan) return { visited: 0, skipped: 0, total: 0 };
@@ -123,6 +137,32 @@ export function progress(plan: PackPlan | null, visits: ShownVisit[]): { visited
 /** The server lets a person change their own visit only on the visit's day (India). */
 export function changeableToday(checkedInAt: number, now: number): boolean {
   return indiaDate(checkedInAt) === indiaDate(now);
+}
+
+/** An offline change counts on the phone's day only within this many days after the visit's day. */
+export const OFFLINE_EDIT_DAYS = 3;
+
+/** Whole India days from the visit's day to today's. */
+export function daysAfterVisit(checkedInAt: number, now: number): number {
+  return Math.round((Date.parse(indiaDate(now)) - Date.parse(indiaDate(checkedInAt))) / 86_400_000);
+}
+
+/** Can an outcome change be saved offline now, and if not, why. The server takes an offline change
+ *  written on the visit's day; from the next day up to 3 days after, only from someone who may edit
+ *  visits (routes.edit); later than that, not offline at all. Companies that cannot record visits
+ *  take no changes. */
+export function changeOffline(v: Pick<LocalVisit, "checked_in_at" | "workspace_id">, now: number, pack: Pick<VisitsPack, "companies" | "workspace_id" | "can_edit_visits"> | null): { ok: true } | { ok: false; why: string } {
+  if (pack?.companies.find((c) => c.id === v.workspace_id)?.can_record === false) return { ok: false, why: "Your role cannot record visits in this company." };
+  const days = daysAfterVisit(v.checked_in_at, now);
+  if (days <= 0) return { ok: true };
+  if (days > OFFLINE_EDIT_DAYS) return { ok: false, why: `More than ${OFFLINE_EDIT_DAYS} days after the visit: change it in Vahikosha when online, or ask your manager.` };
+  if (pack?.can_edit_visits && pack.workspace_id === v.workspace_id) return { ok: true };
+  return { ok: false, why: "Your own visit's outcome can be changed only on the day of the visit. Ask your manager to change it." };
+}
+
+/** May the person check in at parties of this company (unknown, from an older pack: yes)? */
+export function canRecord(pack: Pick<VisitsPack, "companies">, workspaceId: string): boolean {
+  return pack.companies.find((c) => c.id === workspaceId)?.can_record !== false;
 }
 
 export type CheckIn = {
@@ -195,10 +235,12 @@ export function withoutVisitItems(d: VisitData, id: string): VisitData {
 }
 
 /** When a new pack is saved: keep the phone's visits that still have unsent work or are from the
- *  pack's day; forget older ones (the server has them) and their versions. */
+ *  last few days (they may still be changed offline); forget older ones (the server has them) and
+ *  their versions. */
 export function prunedVisits(d: VisitData, pack: Pick<VisitsPack, "today">): Pick<VisitData, "my_visits" | "visit_versions"> {
   const pendingIds = new Set(d.outbox.map(visitOf).filter((x): x is string => !!x));
-  const my_visits = (d.my_visits ?? []).filter((v) => pendingIds.has(v.id) || indiaDate(v.checked_in_at) >= pack.today);
+  const from = indiaDate(Date.parse(pack.today) - OFFLINE_EDIT_DAYS * 86_400_000);
+  const my_visits = (d.my_visits ?? []).filter((v) => pendingIds.has(v.id) || indiaDate(v.checked_in_at) >= from);
   const keep = new Set([...my_visits.map((v) => v.id), ...pendingIds]);
   const visit_versions = Object.fromEntries(Object.entries(d.visit_versions ?? {}).filter(([id]) => keep.has(id)));
   return { my_visits, visit_versions };

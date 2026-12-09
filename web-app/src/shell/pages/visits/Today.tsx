@@ -161,16 +161,19 @@ export function Today({ online, onTakeOrder, orderSaved, onOrderLinked, onPlan }
         </Banner>
       ) : null}
       {error ? <Banner tone="danger">{error}</Banner> : null}
+      {!p.can.edit ? <Banner tone="info">You can see this plan but not record visits. Recording needs Sales: create, Receivables: create or Routes: edit; ask your Owner.</Banner> : null}
       {p.hidden_stops ? <p className="cell-sub">{p.hidden_stops} more stop{p.hidden_stops === 1 ? " is" : "s are"} on this plan in companies or parties your role cannot see.</p> : null}
 
-      <div className="vs-today-actions">
-        <Button icon="add" disabled={!canEdit || !!checking} onClick={() => setOther(true)}>Visit another party</Button>
-      </div>
+      {p.can.edit ? (
+        <div className="vs-today-actions">
+          <Button icon="add" disabled={!canEdit || !!checking} onClick={() => setOther(true)}>Visit another party</Button>
+        </div>
+      ) : null}
 
       {!p.stops.length ? (
         <EmptyState icon="route" title="No visits planned for today"
-          action={<Button variant="primary" icon="route" onClick={onPlan}>Plan today's visits</Button>}>
-          <p>Load a beat or add parties on Visit plans, or use Visit another party for an unplanned visit.</p>
+          action={p.can.edit ? <Button variant="primary" icon="route" onClick={onPlan}>Plan today's visits</Button> : undefined}>
+          <p>{p.can.edit ? "Load a beat or add parties on Visit plans, or use Visit another party for an unplanned visit." : "Nothing is planned for you today."}</p>
         </EmptyState>
       ) : (
         <ol className="vs-stops" aria-label="Today's stops">

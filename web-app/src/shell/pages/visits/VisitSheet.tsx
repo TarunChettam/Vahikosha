@@ -97,7 +97,7 @@ export function OutcomeSheet({ visit, suggest, onClose, onSaved, extras }: {
         <Field label="Note" error={tried ? problems.note ?? null : null}>
           {(p) => <textarea {...p} className="input textarea" rows={3} maxLength={2000} value={f.note} onChange={(e) => setF((x) => ({ ...x, note: e.target.value }))} />}
         </Field>
-        <Field label="Next visit" hint={f.outcome === "follow_up" ? "A follow-up is made for this date." : "Optional."} error={tried ? problems.next_visit_on ?? null : null}>
+        <Field label="Next visit" hint={f.outcome === "follow_up" ? "A follow-up for this date is made for the person who visited (once per visit)." : "Optional."} error={tried ? problems.next_visit_on ?? null : null}>
           {(p) => <TextInput {...p} type="date" min={today} value={f.next_visit_on} onChange={(e) => setF((x) => ({ ...x, next_visit_on: e.target.value }))} />}
         </Field>
         {extras && (extras.onTakeOrder || extras.onReceipt || extras.elsewhere) ? (

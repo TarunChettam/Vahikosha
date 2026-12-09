@@ -13,7 +13,7 @@ import { indiaDate } from "./outbox";
 import { packAge } from "./salesPack";
 import { saveCheckIn, saveOutcome } from "./store";
 import type { OfflineData } from "./store";
-import { changeableToday, dayVisits, OUTCOMES, OUTCOME_WORD, outcomeWord, PackStop, planFor, progress, ShownVisit, VisitsPack } from "./visitsPack";
+import { canRecord, changeOffline, dayVisits, earlierVisits, OUTCOMES, OUTCOME_WORD, outcomeWord, PackStop, planFor, progress, ShownVisit, VisitsPack } from "./visitsPack";
 
 const TOUCH = { minHeight: 44 } as const;
 const when = (ms: number) => new Intl.DateTimeFormat("en-IN", { dateStyle: "medium", timeStyle: "short" }).format(ms);
@@ -43,7 +43,9 @@ export function OfflineVisits({ data, onChange }: { data: OfflineData; onChange:
   const many = pack.companies.length > 1;
   const stopIds = new Set(plan?.stops.map((s) => s.id) ?? []);
   const others = visits.filter((v) => !v.plan_stop_id || !stopIds.has(v.plan_stop_id));
+  const earlier = earlierVisits(data, day);
   const age = packAge(pack.made_at, now);
+  const anyRecord = pack.companies.some((c) => c.can_record !== false);
 
   async function checkIn(t: Target, key: string) {
     setError(null);
@@ -78,7 +80,7 @@ export function OfflineVisits({ data, onChange }: { data: OfflineData; onChange:
           <div className="cell-sub"><Icon name="stale-data" size={16} /> Plan as of {when(pack.made_at)} ({age.text}). {dmy(day)}</div>
         </div>
         <span className="topbar-spacer" />
-        <Button icon="add" style={TOUCH} onClick={() => (setAnother((a) => !a), setSheet(null))} aria-expanded={another}>Visit another party</Button>
+        {anyRecord ? <Button icon="add" style={TOUCH} onClick={() => (setAnother((a) => !a), setSheet(null))} aria-expanded={another}>Visit another party</Button> : null}
       </div>
       {stale ? (
         <Banner tone="warning" title={`This copy was made on ${dmy(pack.today)}`}>
@@ -88,7 +90,8 @@ export function OfflineVisits({ data, onChange }: { data: OfflineData; onChange:
       <p className="cell-sub"><Icon name="status-info" size={16} /> Location is taken only when you check in, once, for that visit. It is never tracked.</p>
       {error ? <Banner tone="danger">{error}</Banner> : null}
       {sheet ? <OutcomeSheet key={sheet.visit.id} visit={sheet.visit} reading={sheet.reading} onDone={() => (setSheet(null), onChange())} /> : null}
-      {another ? <AnotherParty pack={pack} busy={checking} onPick={(t) => {
+      {!anyRecord ? <p className="cell-sub">Your role can see this plan but cannot record visits.</p> : null}
+      {another && anyRecord ? <AnotherParty pack={pack} busy={checking} onPick={(t) => {
         // A party on today's plan is checked in at its stop.
         const stop = plan?.stops.find((s) => s.workspace_id === t.workspace_id && s.party.id === t.party.id);
         void checkIn({ ...t, plan_stop_id: stop?.id ?? null }, `p:${t.workspace_id}:${t.party.id}`);
@@ -96,7 +99,7 @@ export function OfflineVisits({ data, onChange }: { data: OfflineData; onChange:
       {plan && plan.stops.length ? (
         <ul className="plain-list stack-sm">
           {plan.stops.map((s) => (
-            <StopCard key={s.id} stop={s} many={many} visits={visits.filter((v) => v.plan_stop_id === s.id)} now={now} busy={checking === `s:${s.id}`} disabled={!!checking}
+            <StopCard key={s.id} stop={s} pack={pack} many={many} visits={visits.filter((v) => v.plan_stop_id === s.id)} now={now} busy={checking === `s:${s.id}`} disabled={!!checking}
               onCheckIn={() => void checkIn({ workspace_id: s.workspace_id, company: s.company.name, party: { id: s.party.id, name: s.party.name }, plan_stop_id: s.id }, `s:${s.id}`)}
               onOutcome={(v) => (setSheet({ visit: v }), setAnother(false))} />
           ))}
@@ -110,7 +113,14 @@ export function OfflineVisits({ data, onChange }: { data: OfflineData; onChange:
       {others.length ? (
         <Card title={`Other visits today (${others.length})`}>
           <ul className="plain-list rank-list">
-            {others.map((v) => <VisitLine key={v.id} visit={v} many={many} now={now} onOutcome={() => (setSheet({ visit: v }), setAnother(false))} />)}
+            {others.map((v) => <VisitLine key={v.id} visit={v} pack={pack} many={many} now={now} onOutcome={() => (setSheet({ visit: v }), setAnother(false))} />)}
+          </ul>
+        </Card>
+      ) : null}
+      {earlier.length ? (
+        <Card title={`Earlier visits from this phone (${earlier.length})`}>
+          <ul className="plain-list rank-list">
+            {earlier.map((v) => <VisitLine key={v.id} visit={v} pack={pack} many={many} now={now} showDay onOutcome={() => (setSheet({ visit: v }), setAnother(false))} />)}
           </ul>
         </Card>
       ) : null}
@@ -118,11 +128,14 @@ export function OfflineVisits({ data, onChange }: { data: OfflineData; onChange:
   );
 }
 
-function StopCard({ stop, many, visits, now, busy, disabled, onCheckIn, onOutcome }: {
-  stop: PackStop; many: boolean; visits: ShownVisit[]; now: number; busy: boolean; disabled: boolean; onCheckIn: () => void; onOutcome: (v: ShownVisit) => void;
+function StopCard({ stop, pack, many, visits, now, busy, disabled, onCheckIn, onOutcome }: {
+  stop: PackStop; pack: VisitsPack; many: boolean; visits: ShownVisit[]; now: number; busy: boolean; disabled: boolean; onCheckIn: () => void; onOutcome: (v: ShownVisit) => void;
 }) {
   const visited = stop.status === "visited" || visits.length > 0;
   const place = [stop.party.address, stop.party.city].filter(Boolean).join(", ");
+  const recordable = canRecord(pack, stop.workspace_id);
+  const last = visits[visits.length - 1];
+  const change = last ? changeOffline(last, now, pack) : null;
   return (
     <li className="card">
       <div className="stack-sm">
@@ -144,6 +157,8 @@ function StopCard({ stop, many, visits, now, busy, disabled, onCheckIn, onOutcom
             stop.route?.name ? `Beat: ${stop.route.name}` : null,
           ].filter(Boolean).join(" · ")}
         </div>
+        {last && change && !change.ok ? <div className="cell-sub">{change.why}</div> : null}
+        {!visited && !recordable ? <div className="cell-sub">Your role cannot record visits in this company.</div> : null}
         {stop.status === "skipped" && stop.skip_reason && !visited ? <div className="cell-sub">Skipped: {stop.skip_reason}</div> : null}
         {visits.map((v) => (
           <div key={v.id} className="cell-sub">
@@ -152,14 +167,10 @@ function StopCard({ stop, many, visits, now, busy, disabled, onCheckIn, onOutcom
           </div>
         ))}
         <div className="filters">
-          {!visited ? (
+          {!visited && recordable ? (
             <Button variant="primary" icon="visit" style={TOUCH} busy={busy} disabled={disabled && !busy} onClick={onCheckIn}>{busy ? "Taking location…" : "Check in"}</Button>
           ) : null}
-          {visits.slice(-1).map((v) =>
-            changeableToday(v.checked_in_at, now) ? (
-              <Button key={v.id} icon="edit" style={TOUCH} onClick={() => onOutcome(v)}>{v.outcome ? "Change outcome" : "Add outcome"}</Button>
-            ) : null,
-          )}
+          {last && change?.ok ? <Button icon="edit" style={TOUCH} onClick={() => onOutcome(last)}>{last.outcome ? "Change outcome" : "Add outcome"}</Button> : null}
           {stop.party.phone ? <a className="btn btn-ghost" style={TOUCH} href={telHref(stop.party.phone)}><Icon name="phone" size={16} /> <span>Call</span></a> : null}
         </div>
       </div>
@@ -167,16 +178,17 @@ function StopCard({ stop, many, visits, now, busy, disabled, onCheckIn, onOutcom
   );
 }
 
-function VisitLine({ visit: v, many, now, onOutcome }: { visit: ShownVisit; many: boolean; now: number; onOutcome: () => void }) {
+function VisitLine({ visit: v, pack, many, now, showDay, onOutcome }: { visit: ShownVisit; pack: VisitsPack; many: boolean; now: number; showDay?: boolean; onOutcome: () => void }) {
   return (
     <li>
       <div>
         <div className="cell-main">{v.party.name}{many && v.company ? ` · ${v.company}` : ""}</div>
-        <div className="cell-sub">Checked in {time(v.checked_in_at)} · {LOCATION_WORD[v.location_status] ?? v.location_status} · {outcomeWord(v.outcome)}</div>
+        <div className="cell-sub">Checked in {showDay ? `${dmy(indiaDate(v.checked_in_at))} ` : ""}{time(v.checked_in_at)} · {LOCATION_WORD[v.location_status] ?? v.location_status} · {outcomeWord(v.outcome)}</div>
+        {(() => { const c = changeOffline(v, now, pack); return c.ok ? null : <div className="cell-sub">{c.why}</div>; })()}
       </div>
       <div className="fu-actions">
         {v.pending ? <Badge tone="info">Saved on phone</Badge> : <Badge tone="success">Sent</Badge>}
-        {changeableToday(v.checked_in_at, now) ? <Button size="sm" style={TOUCH} onClick={onOutcome}>{v.outcome ? "Change outcome" : "Add outcome"}</Button> : null}
+        {changeOffline(v, now, pack).ok ? <Button size="sm" style={TOUCH} onClick={onOutcome}>{v.outcome ? "Change outcome" : "Add outcome"}</Button> : null}
       </div>
     </li>
   );
@@ -239,6 +251,7 @@ function AnotherParty({ pack, busy, onPick, onClose }: { pack: VisitsPack; busy:
   const shown = useMemo(() => {
     const t = dq.trim().toLowerCase();
     return pack.companies
+      .filter((c) => c.can_record !== false)
       .flatMap((c) => c.parties.map((p) => ({ c, p })))
       .filter(({ p }) => !t || p.name.toLowerCase().includes(t) || (p.city ?? "").toLowerCase().includes(t) || (p.phone ?? "").includes(t))
       .slice(0, 60);

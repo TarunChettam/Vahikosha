@@ -139,7 +139,7 @@ export function refusalText(e: unknown, type?: OutboxType): string {
   const msg = (err.message ?? "").trim();
   const bare = !msg || /^(not found|forbidden|conflict|bad request|error)$/i.test(msg);
   if (!bare) return msg;
-  if (type === "visit_change" && err.status === 403) return "A visit's outcome can be changed only on the day of the visit, unless your role can edit visits. Ask your manager.";
+  if (type === "visit_change" && err.status === 403) return "Your own visit's outcome can be changed only on the day of the visit (a manager can change it up to 3 days later from a phone). Ask your manager.";
   if ((type === "visit" || type === "visit_change") && err.status === 404) return "Vahikosha could not find this party or visit for you. The party may have been given to someone else, or archived.";
   if (err.status === 404) return "Vahikosha could not find the party or a product for you. It may have been given to someone else, or removed.";
   if (err.status === 403) return "Your role cannot do this in that company any more. Ask your Owner.";
