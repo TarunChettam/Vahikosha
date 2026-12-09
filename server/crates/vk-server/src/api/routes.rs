@@ -59,6 +59,8 @@ const MAX_STOPS: usize = 300;
 const MAX_LINKS: usize = 20;
 const MAX_LIST: usize = 500;
 const MAX_PARTY_VISITS: usize = 200;
+/// GET /visits with neither `from` nor `to` lists this many days, ending today.
+const DEFAULT_LIST_DAYS: i64 = 30;
 const PACK_PARTIES: usize = 3000;
 /// A plan's date may be at most this many days before or after today.
 const MAX_PLAN_DAYS: i64 = 365;
@@ -1048,8 +1050,26 @@ fn plan_stops(c: &Connection, plan_id: &str) -> rusqlite::Result<Vec<StopRow>> {
     .collect()
 }
 
+/// The latest visit (not cancelled) at a party by anyone: when, the outcome and who. Never the
+/// coordinates or the note, so it may be shown to anyone who sees the party on a plan or its page.
+fn last_visit(c: &Connection, ws: &str, party: &str) -> rusqlite::Result<Value> {
+    Ok(c.query_row(
+        "SELECT v.checked_in_at, v.outcome, v.person_id, u.display_name FROM visit v LEFT JOIN app_user u ON u.id = v.person_id
+         WHERE v.workspace_id = ?1 AND v.party_id = ?2 AND v.status = 'ok' ORDER BY v.checked_in_at DESC LIMIT 1",
+        params![ws, party],
+        |r| {
+            let at: i64 = r.get(0)?;
+            Ok(json!({
+                "at": at, "date": books::india_today(at), "outcome": r.get::<_, Option<String>>(1)?,
+                "person": { "id": r.get::<_, String>(2)?, "name": r.get::<_, Option<String>>(3)? },
+            }))
+        },
+    )
+    .optional()?
+    .unwrap_or(Value::Null))
+}
+
 fn plan_json(c: &Connection, acc: &Access, person_id: &str, date: &str, plan: Option<&PlanRow>) -> ApiResult<Value> {
-    let vis = acc.visit_vis_sql();
     let mut stops = Vec::new();
     let mut hidden = 0i64;
     let (mut visited, mut skipped) = (0i64, 0i64);
@@ -1090,17 +1110,7 @@ fn plan_json(c: &Connection, acc: &Access, person_id: &str, date: &str, plan: Op
             } else {
                 Value::Null
             };
-            let last: Option<(i64, Option<String>)> = c
-                .query_row(
-                    &format!(
-                        "SELECT v.checked_in_at, v.outcome FROM visit v JOIN party p ON p.id = v.party_id
-                         WHERE v.workspace_id = ?1 AND v.party_id = ?2 AND v.status = 'ok' AND (v.plan_stop_id IS NULL OR v.plan_stop_id <> ?3) AND {vis}
-                         ORDER BY v.checked_in_at DESC LIMIT 1"
-                    ),
-                    params![s.ws, s.party_id, s.id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
+            let last = last_visit(c, &s.ws, &s.party_id)?;
             stops.push(json!({
                 "id": s.id,
                 "position": s.position,
@@ -1113,7 +1123,7 @@ fn plan_json(c: &Connection, acc: &Access, person_id: &str, date: &str, plan: Op
                 "location_set": s.location_set,
                 "balance_receivable_paise": balance,
                 "pending_orders": pending,
-                "last_visit": last.map(|(at, outcome)| json!({ "at": at, "date": books::india_today(at), "outcome": outcome })),
+                "last_visit": last,
                 "visits": vj,
             }));
         }
@@ -1958,6 +1968,11 @@ pub async fn list_visits(State(state): State<AppState>, ctx: WsCtx, Query(q): Qu
                     args.push(v);
                     cond.push(sql.replace('?', &format!("?{}", args.len())));
                 };
+                // Neither end given: the last 30 days (today and the 29 before).
+                let from = match (&from, &to) {
+                    (None, None) => books::add_days(&books::india_today(now_ms()), -(DEFAULT_LIST_DAYS - 1)),
+                    _ => from.clone(),
+                };
                 if let Some(f) = from.as_deref().and_then(day_start_ms) {
                     arg(f.into(), &mut cond, "v.checked_in_at >= ?");
                 }
@@ -1988,7 +2003,7 @@ pub async fn list_visits(State(state): State<AppState>, ctx: WsCtx, Query(q): Qu
                     out.push(visit_json(c, &acc, v)?);
                 }
                 let team = acc.cos.iter().any(|co| co.ctx.perms.scope("routes", "view").is_some_and(|s| s != Scope::Own));
-                Ok(Json(json!({ "visits": out, "truncated": truncated, "can_see_team": team, "far_m": FAR_M })))
+                Ok(Json(json!({ "visits": out, "from": from, "to": to, "truncated": truncated, "can_see_team": team, "far_m": FAR_M })))
             })
         })
         .await
@@ -2035,6 +2050,7 @@ pub async fn party_visits(State(state): State<AppState>, ctx: WsCtx, Path((_ws, 
                 let (loc, _) = party_location(c, &ws, &id)?;
                 Ok(Json(json!({
                     "party": { "id": id, "name": name, "location": loc },
+                    "last_visit": last_visit(c, &ws, &id)?,
                     "visits": out,
                     "can_set_location": acc.allows(c, &ws, &id, "parties", "edit")?,
                     "far_m": FAR_M,

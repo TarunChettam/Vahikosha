@@ -471,3 +471,44 @@ async fn one_plan_covers_two_companies_and_a_collection_executive_records_visits
     assert_eq!(st, StatusCode::NOT_FOUND);
     nothing_pushed(b);
 }
+
+#[tokio::test]
+async fn the_visit_list_defaults_to_the_last_30_days_and_last_visit_shows_anyones_latest_visit() {
+    let e = env().await;
+    let b = &e.b;
+    // The owner visited Lakshmi 40 days ago and today; the salesperson cannot see those visits.
+    let old = visit(b, &b.owner, json!({ "party_id": e.lakshmi, "location_status": "denied", "checked_in_at": now_ms() - 40 * 86_400_000 })).await;
+    let recent = visit(b, &b.owner, json!({ "party_id": e.lakshmi, "location": { "lat": 12.3, "lng": 76.6, "accuracy_m": 9.0 },
+        "outcome": "order_taken", "note": "Private note" })).await;
+    let (_, l) = b.get("/visits", &b.owner).await;
+    assert_eq!(l["visits"].as_array().unwrap().iter().map(|v| v["id"].clone()).collect::<Vec<_>>(), vec![recent["id"].clone()], "{l}");
+    assert_eq!((l["from"].as_str(), l["to"].clone()), (Some(days_ago(29).as_str()), Value::Null));
+    let (_, l) = b.get(&format!("/visits?from={}", days_ago(60)), &b.owner).await;
+    assert_eq!(l["visits"].as_array().unwrap().len(), 2);
+    let (_, l) = b.get(&format!("/visits?to={}", days_ago(35)), &b.owner).await;
+    assert_eq!(l["visits"].as_array().unwrap().iter().map(|v| v["id"].clone()).collect::<Vec<_>>(), vec![old["id"].clone()], "only `to`: no default start");
+
+    // On the salesperson's plan: the latest visit by anyone, without coordinates or the note.
+    let (st, p) = b.put("/visit-plans", &e.sp, json!({ "date": today(), "stops": [{ "workspace_id": b.ws, "party_id": e.lakshmi }] })).await;
+    assert_eq!(st, StatusCode::OK, "{p}");
+    let last = p["stops"][0]["last_visit"].clone();
+    assert_eq!(last["at"], recent["checked_in_at"]);
+    assert_eq!((last["date"].as_str(), last["outcome"].as_str()), (Some(today().as_str()), Some("order_taken")));
+    assert_eq!(last["person"]["name"], "Asha Owner");
+    let mut keys: Vec<&str> = last.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort();
+    assert_eq!(keys, vec!["at", "date", "outcome", "person"]);
+    let (st, _) = b.get(&format!("/visits/{}", id(&recent)), &e.sp).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "the visit itself stays hidden");
+    // The party page too; a cancelled visit does not count.
+    let (_, pv) = b.get(&format!("/parties/{}/visits", e.lakshmi), &e.sp).await;
+    assert_eq!(pv["last_visit"]["at"], recent["checked_in_at"]);
+    assert!(pv["visits"].as_array().unwrap().is_empty());
+    let (st, _) = b.post(&format!("/visits/{}/cancel", id(&recent)), &b.owner, json!({ "version": 1, "reason": "Entered twice" })).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, pv) = b.get(&format!("/parties/{}/visits", e.lakshmi), &e.sp).await;
+    assert_eq!(pv["last_visit"]["at"], old["checked_in_at"]);
+    let (_, pv) = b.get(&format!("/parties/{}/visits", e.ganesh), &b.owner).await;
+    assert_eq!(pv["last_visit"], Value::Null);
+    nothing_pushed(b);
+}
