@@ -12,6 +12,8 @@ import { inr } from "../money/shared";
 import { KIND, historyText, reasonText, replacedLabel } from "./logic";
 import { FreeStock, Money, ProgressBadge, StatusBadge } from "./shared";
 import type { Doc, DocPart, Invoices } from "./types";
+import { lineDispatch, undeliveredCount } from "../dispatch/logic";
+import { DispatchProgressBadge, DsStatusBadge, TallyInvoiceChip } from "../dispatch/shared";
 
 type Act = "submit" | "approve" | "convert_quotation" | "convert_order" | "revise" | "lose" | "cancel" | "receive" | "close";
 
@@ -97,6 +99,7 @@ export function DocPage({ id, onBack, onOpen, onEdit }: { id: string; onBack: ()
       <div className="badge-stack">
         <StatusBadge status={d.status} expired={d.expired} replaced={replacedLabel(d.replaced_by?.id, d.replaced_by?.label)} />
         <ProgressBadge p={d.progress} status={d.status} />
+        <DispatchProgressBadge p={d.dispatch_progress} status={d.status} />
         {d.offline ? <Badge tone="info">Made on a phone offline</Badge> : null}
         {d.parts.length > 1 ? <Badge>{d.parts.length} companies</Badge> : null}
       </div>
@@ -172,6 +175,12 @@ export function DocPage({ id, onBack, onOpen, onEdit }: { id: string; onBack: ()
           <div className="form">
             {error ? <Banner tone="danger">{error}</Banner> : null}
             {asking === "approve" && d.approval_reasons.length ? <ul className="reason-list">{d.approval_reasons.map((r, i) => <li key={i}>{reasonText(r)}</li>)}</ul> : null}
+            {(asking === "close" || asking === "cancel") && undeliveredCount(d.parts) > 0 ? (
+              <Banner tone="warning">
+                {undeliveredCount(d.parts)} dispatch{undeliveredCount(d.parts) === 1 ? " is" : "es are"} planned, packed or on the way.{" "}
+                {asking === "close" ? "Closing the order does not cancel them; finish or cancel them on the Dispatch page." : "Cancel or finish them first; the order cannot be cancelled while goods are on their way or delivered."}
+              </Banner>
+            ) : null}
             <p>{ask.text}</p>
             {ask.field ? <Field label={ask.field} required={ask.required}>{(fp) => <TextInput {...fp} value={text} maxLength={300} autoFocus onChange={(e) => setText(e.target.value)} />}</Field> : null}
           </div>
@@ -186,6 +195,8 @@ function PartCard({ p, d }: { p: DocPart; d: Doc }) {
   const order = d.kind === "order";
   const showStock = order && ["draft", "waiting_approval", "confirmed"].includes(d.status);
   const showInvoiced = order && ["confirmed", "closed"].includes(d.status);
+  const pd = order ? p.dispatch ?? null : null;
+  const showDispatch = !!pd && (["confirmed", "closed"].includes(d.status) || pd.dispatches.length > 0);
   return (
     <Card
       title={p.company.name ?? "Company"}
@@ -210,11 +221,12 @@ function PartCard({ p, d }: { p: DocPart; d: Doc }) {
               <th className="num-col">Quantity</th>
               {p.sees_prices ? <><th className="num-col">Rate</th><th className="num-col col-gst">GST</th><th className="num-col">Amount</th></> : null}
               {showInvoiced ? <th className="num-col">Invoiced</th> : null}
+              {showDispatch ? <th className="num-col">Dispatched</th> : null}
               {showStock ? <th className="col-stock">Free stock</th> : null}
             </tr>
           </thead>
           <tbody>
-            {p.lines.length === 0 ? <tr><td colSpan={6} className="muted">No products on this part.</td></tr> : p.lines.map((l) => (
+            {p.lines.length === 0 ? <tr><td colSpan={7} className="muted">No products on this part.</td></tr> : p.lines.map((l) => (
               <tr key={l.id}>
                 <td className="line-cell-product">
                   <div className="cell-main">{l.product.name}</div>
@@ -237,6 +249,7 @@ function PartCard({ p, d }: { p: DocPart; d: Doc }) {
                   </>
                 ) : null}
                 {showInvoiced ? <td className="num num-col" data-label="Invoiced">{qty(l.invoiced_qty)}{l.remaining_qty ? <div className="cell-sub">{qty(l.remaining_qty)} left</div> : null}</td> : null}
+                {showDispatch ? <DispatchCell q={lineDispatch(pd, l.id)} /> : null}
                 {showStock ? <td className="col-stock" data-label="Free stock"><FreeStock f={l.free_stock} unit={l.unit} want={d.status === "confirmed" ? l.remaining_qty : l.qty + l.free_qty} /></td> : null}
               </tr>
             ))}
@@ -248,7 +261,51 @@ function PartCard({ p, d }: { p: DocPart; d: Doc }) {
           <span>Before GST {inr(p.totals.before_gst)}</span><span>GST {inr(p.totals.gst)}</span><span className="cell-main">With GST {inr(p.totals.with_gst)}</span>
         </p>
       ) : null}
+      {showDispatch && pd ? <PartDispatchSection p={p} pd={pd} /> : null}
     </Card>
+  );
+}
+
+/** Per line: dispatched (left the warehouse), delivered, and what is only planned. */
+function DispatchCell({ q }: { q: ReturnType<typeof lineDispatch> }) {
+  return (
+    <td className="num num-col" data-label="Dispatched">
+      {q.dispatched ? qty(q.dispatched) : "—"}
+      {q.delivered ? <div className="cell-sub">{qty(q.delivered)} delivered</div> : null}
+      {q.planned ? <div className="cell-sub">{qty(q.planned)} planned</div> : null}
+    </td>
+  );
+}
+
+/** The part's dispatches and the Plan dispatch button (shown only when the server says can_plan). */
+function PartDispatchSection({ p, pd }: { p: DocPart; pd: NonNullable<DocPart["dispatch"]> }) {
+  const s = useSession();
+  const canOpen = s.can("dispatch");
+  return (
+    <section className="part-dispatch stack-sm" aria-label={`Dispatch for ${p.party.name}`}>
+      <div className="part-dispatch-head">
+        <h3 className="section-title"><Icon name="dispatch" size={20} /> Dispatch</h3>
+        {!p.tally_invoice_made ? <TallyInvoiceChip made={false} /> : null}
+        <span className="topbar-spacer" />
+        {pd.can_plan ? <Button size="sm" variant="primary" icon="dispatch" onClick={() => s.go("dispatch", `plan:${p.id}`)}>Plan dispatch</Button> : null}
+      </div>
+      {pd.dispatches.length ? (
+        <ul className="plain-list">
+          {pd.dispatches.map((x) => (
+            <li key={x.id} className="link-row">
+              {canOpen ? <button type="button" className="link-btn mono" onClick={() => s.go("dispatch", `ds:${x.id}`)}>{x.label}</button> : <span className="mono cell-main">{x.label}</span>}
+              <DsStatusBadge status={x.status} />
+              <span className="num">
+                {x.status === "delivered" && x.delivered_on ? `Delivered ${dmy(x.delivered_on)}` : x.dispatch_date ? `Dispatched ${dmy(x.dispatch_date)}` : x.planned_date ? `Planned for ${dmy(x.planned_date)}` : ""}
+              </span>
+              {x.transporter?.name || x.vehicle_no ? <span className="cell-sub">{[x.transporter?.name, x.vehicle_no].filter(Boolean).join(" · ")}</span> : null}
+              {x.lr_no ? <span className="cell-sub">LR {x.lr_no}</span> : null}
+              {x.freight_paise != null ? <span className="cell-sub">Freight {inr(x.freight_paise)}{x.freight_paid_by ? `, paid by ${x.freight_paid_by === "us" ? "us" : "the party"}` : ""}</span> : null}
+            </li>
+          ))}
+        </ul>
+      ) : <p className="muted">No dispatch yet.</p>}
+    </section>
   );
 }
 

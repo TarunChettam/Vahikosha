@@ -683,3 +683,69 @@ a.btn { text-decoration: none; }
   .picked .btn, .line-changed .btn { min-height: var(--vk-size-touch-target-min); }
   .rejected summary { min-height: var(--vk-size-touch-target-min); }
 }
+
+/* ---------- Phase 5b: dispatch ---------- */
+.ready-meta { display: flex; flex-wrap: wrap; gap: var(--vk-space-1) var(--vk-space-3); align-items: center; margin: 0 0 var(--vk-space-3); }
+.col-pick { width: 44px; }
+.col-pick .check { justify-content: center; }
+.ready-pick-text { display: none; }
+.ready-lines tr.row-on td { background: var(--vk-color-selected); }
+.ready-qty { display: inline-grid; gap: 2px; justify-items: end; }
+.ready-qty .input-num { width: 110px; min-height: 32px; }
+.ready-foot { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: var(--vk-space-2) var(--vk-space-4); margin-top: var(--vk-space-3); }
+.plan-lines { border: var(--vk-border-thin) solid var(--vk-color-border); border-radius: var(--vk-radius-sm); padding: 0 var(--vk-space-3); max-height: 220px; overflow: auto; gap: 0; }
+.pick-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--vk-space-2) var(--vk-space-3); padding: var(--vk-space-2) var(--vk-space-3); background: var(--vk-color-selected); border-radius: var(--vk-radius-sm); }
+.ds-card-row { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--vk-space-2); align-items: stretch; }
+.ds-card-pick { align-self: center; min-width: var(--vk-size-touch-target-min); justify-content: center; }
+.ds-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); gap: var(--vk-space-4); align-items: start; }
+.edit-line { display: grid; grid-template-columns: minmax(0, 1fr) 120px; gap: 2px var(--vk-space-3); align-items: center; }
+.edit-line .field-error { grid-column: 1 / -1; }
+.edit-line .input-num { width: 100%; }
+.tr-card { display: grid; gap: 4px; padding: var(--vk-space-3) var(--vk-space-4); background: var(--vk-color-surface); border: var(--vk-border-thin) solid var(--vk-color-border); border-radius: var(--vk-radius-md); }
+.pick-day { display: flex; flex-wrap: wrap; gap: var(--vk-space-3); align-items: end; }
+.pick-day .field { min-width: 200px; }
+.picklist-tools { display: flex; flex-wrap: wrap; gap: var(--vk-space-2); align-items: center; }
+.picklist-head .page-title { margin: 0; }
+.picklist-section { display: grid; gap: var(--vk-space-2); }
+.picklist-ds { border-top: var(--vk-border-thin) solid var(--vk-color-border); padding-top: var(--vk-space-4); }
+.picklist-ds-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: var(--vk-space-2); }
+.picklist-shipto { margin: 0; }
+.col-tick { width: 64px; }
+.tick-box { display: inline-block; width: 18px; height: 18px; border: 1.5px solid var(--vk-color-text); border-radius: 3px; vertical-align: middle; }
+.print-only { display: none; }
+.part-dispatch { border-top: var(--vk-border-thin) solid var(--vk-color-border); margin-top: var(--vk-space-4); padding-top: var(--vk-space-3); }
+.part-dispatch-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--vk-space-2) var(--vk-space-3); }
+
+@media (max-width: 900px) {
+  /* Ready lines: one card per line, the checkbox labelled "Choose" with a 44px target. */
+  .ready-lines td.col-pick { width: 100%; text-align: left; padding-bottom: 0; }
+  .ready-lines td.col-pick .check { justify-content: flex-start; gap: var(--vk-space-2); }
+  .ready-lines .ready-pick-text { display: inline; }
+  .ready-lines tr.row-on { border-color: var(--vk-color-primary); box-shadow: inset 3px 0 0 var(--vk-color-primary); }
+  .ready-lines tr.row-on td { background: transparent; }
+  .ready-qty .input-num { width: 140px; min-height: var(--vk-size-touch-target-min); font-size: 16px; }
+  .ready-foot .btn { flex: 1 1 100%; }
+  .pick-bar .btn { flex: 1; }
+  .picklist-tools .btn-primary { flex: 1; }
+  .edit-line .input-num { min-height: var(--vk-size-touch-target-min); font-size: 16px; }
+  .ds-card-pick input { width: 22px; height: 22px; }
+  .tr-card .btn { min-height: var(--vk-size-touch-target-min); }
+}
+
+/* Print: only the pick list, on white paper, without the app around it. */
+@media print {
+  .sidebar, .topbar, .content-banner, .nav-scrim, .no-print, .no-print-link { display: none !important; }
+  .print-only { display: block; }
+  .section-title .print-only { display: inline; }
+  html, body, #root, .shell, .content { height: auto !important; overflow: visible !important; background: #fff !important; color: #000 !important; }
+  .shell { display: block !important; }
+  .page.picklist-page { max-width: none; padding: 0; gap: 12px; }
+  .picklist-page .table-wrap { border: 0; overflow: visible; }
+  .picklist-page .table th, .picklist-page .table td { height: auto; padding: 4px 6px; border-bottom: 1px solid #999; color: #000; background: #fff; }
+  .picklist-page .badge { border: 1px solid #666; background: #fff !important; color: #000 !important; }
+  .picklist-ds { break-inside: avoid; border-top: 1px solid #000; }
+  .picklist-section h2 { font-size: 14pt; }
+  .tick-box { border-color: #000; }
+}
+.ds-card-row .sales-card-top { flex-wrap: wrap; }
+.ds-card-row .sales-card-top > * { white-space: nowrap; }

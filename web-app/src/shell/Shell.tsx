@@ -15,6 +15,7 @@ import { Receivables } from "./pages/Receivables";
 import { Inventory } from "./pages/Inventory";
 import { AllCompanies } from "./pages/AllCompanies";
 import { Sales } from "./pages/sales/Sales";
+import { Dispatch } from "./pages/dispatch/Dispatch";
 import { GlobalSearch } from "./GlobalSearch";
 import { PageBoundary } from "./PageBoundary";
 import * as offline from "../offline/store";
@@ -452,6 +453,8 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
             <Inventory />
           ) : current === "sales" ? (
             <Sales />
+          ) : current === "dispatch" ? (
+            <Dispatch />
           ) : (
             <ComingSoon section={sec} />
           )}

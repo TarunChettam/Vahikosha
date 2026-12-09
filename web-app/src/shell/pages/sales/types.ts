@@ -4,6 +4,7 @@
 
 import type { Freshness } from "../Tally";
 import type { GstMode } from "../products/prices";
+import type { DispatchProgress, PartDispatch } from "../dispatch/types";
 
 export type Kind = "enquiry" | "quotation" | "order" | "return";
 export type DocStatus =
@@ -26,6 +27,8 @@ export type DocSummary = {
   salesperson: Ref | null; created_by: Ref; created_at: number; offline: boolean; approval_reasons: ApprovalReason[]; version: number;
   /** The ID of the newer revision or document that replaced this one. */
   replaced_by?: string | null;
+  /** Phase 5b: orders only (null otherwise); absent from older servers. */
+  dispatch_progress?: DispatchProgress | null;
 };
 
 export type FreeStock = { tally_qty: number | null; on_orders_qty: number; free_qty: number | null; freshness: Freshness };
@@ -50,6 +53,8 @@ export type DocPart = {
   lines: DocLine[]; totals: Totals | null; tally_invoice_made: boolean; links: InvoiceLink[];
   /** Returns: the Tally invoice the goods came on. `missing` when it is no longer in the Tally data. */
   invoice?: { guid: string; number: string | null; date: string | null; amount_paise: number | null; missing?: boolean } | null;
+  /** Phase 5b: what has been dispatched of this part (orders only; null on other kinds). */
+  dispatch?: PartDispatch | null;
 };
 
 /** A linked document; `visible` false (label null) when this person may not open it. */
