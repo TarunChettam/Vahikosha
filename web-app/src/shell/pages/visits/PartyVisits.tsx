@@ -8,7 +8,7 @@ import { Badge, Banner, Button, Dialog, EmptyState, Loading, formatDateTime } fr
 import { useSession } from "../../session";
 import { useLoad } from "../../useLoad";
 import { LOCATION_TEXT, dmyIso, isClash, lastVisitText, setLocationBlocker, timeText, whereText } from "./logic";
-import { FarChip, LoadError, MapLink, OutcomeBadge, useOnline } from "./shared";
+import { FarChip, LateChip, LoadError, MapLink, OutcomeBadge, VisitTime, useOnline } from "./shared";
 import type { PartyVisits as Data, Visit } from "./types";
 import { VisitDialog } from "./VisitSheet";
 import "./visits.css";
@@ -31,7 +31,7 @@ export function PartyVisits({ partyId }: { partyId: string }) {
       // With the party's version as this tab read it: a change made meanwhile is never overwritten.
       await bridge.api("POST", s.ws(`/parties/${partyId}/location`), { visit_id: v.id, version: d.data?.party.version });
       setSetting(null);
-      setDone(`Shop location set from the visit of ${dmyIso(v.visit_date)} ${timeText(v.checked_in_at)}. Later visits show their distance from it.`);
+      setDone(`Shop location set from the visit of ${dmyIso(v.visit_date)}${v.checked_in_at != null ? ` ${timeText(v.checked_in_at)}` : ""}. Later visits show their distance from it.`);
       await d.reload();
     } catch (e) {
       const m = (e as Error).message;
@@ -84,10 +84,10 @@ export function PartyVisits({ partyId }: { partyId: string }) {
               <tbody>
                 {x.visits.map((v) => (
                   <tr key={v.id}>
-                    <td className="nowrap"><button type="button" className="link-btn" onClick={() => setOpen(v.id)}>{dmyIso(v.visit_date)} {timeText(v.checked_in_at)}</button></td>
+                    <td className="nowrap"><button type="button" className="link-btn" onClick={() => setOpen(v.id)}>{dmyIso(v.visit_date)} <VisitTime v={v} /></button></td>
                     <td>{v.person.name ?? "—"}</td>
                     <td><span className="badge-stack">{v.status === "cancelled" ? <Badge>Cancelled</Badge> : <OutcomeBadge o={v.outcome} />}{v.note ? <span className="cell-sub">{v.note}</span> : null}</span></td>
-                    <td><span className="badge-stack"><FarChip v={v} /><span className="cell-sub">{whereText(v)}</span><MapLink loc={v.location} /></span></td>
+                    <td><span className="badge-stack"><FarChip v={v} /><LateChip v={v} /><span className="cell-sub">{whereText(v)}</span><MapLink loc={v.location} /></span></td>
                     <td className="actions"><SetButton v={v} show={canSet} onSet={() => setSetting(v)} /></td>
                   </tr>
                 ))}
@@ -97,8 +97,8 @@ export function PartyVisits({ partyId }: { partyId: string }) {
           <ul className="sales-cards">
             {x.visits.map((v) => (
               <li key={v.id} className="tr-card">
-                <div className="sales-card-top"><span className="cell-main">{dmyIso(v.visit_date)} {timeText(v.checked_in_at)}</span><span className="cell-sub">{v.person.name}</span></div>
-                <span className="badge-stack">{v.status === "cancelled" ? <Badge>Cancelled</Badge> : <OutcomeBadge o={v.outcome} />}<FarChip v={v} /></span>
+                <div className="sales-card-top"><span className="cell-main">{dmyIso(v.visit_date)} <VisitTime v={v} /></span><span className="cell-sub">{v.person.name}</span></div>
+                <span className="badge-stack">{v.status === "cancelled" ? <Badge>Cancelled</Badge> : <OutcomeBadge o={v.outcome} />}<FarChip v={v} /><LateChip v={v} /></span>
                 <span className="cell-sub">{v.location_status === "ok" ? whereText(v) : LOCATION_TEXT[v.location_status]}</span>
                 <div className="vs-stop-actions">
                   <button type="button" className="link-btn" onClick={() => setOpen(v.id)}>Details</button>
@@ -117,7 +117,7 @@ export function PartyVisits({ partyId }: { partyId: string }) {
           footer={<><Button variant="ghost" onClick={() => setSetting(null)}>Back</Button><Button variant="primary" busy={busy} onClick={() => void setLocation(setting)}>Set shop location</Button></>}>
           <div className="form">
             {error ? <Banner tone="danger" title="Not set">{error}</Banner> : null}
-            <p>The reading taken at check-in on {dmyIso(setting.visit_date)} {timeText(setting.checked_in_at)} by {setting.person.name ?? "—"} ({whereText(setting)}) becomes this shop's location{loc ? ", in place of the one saved now" : ""}.</p>
+            <p>The reading taken at check-in on {dmyIso(setting.visit_date)} <VisitTime v={setting} /> by {setting.person.name ?? "—"} ({whereText(setting)}) becomes this shop's location{loc ? ", in place of the one saved now" : ""}.</p>
             <p className="cell-sub">Later visits show how far they were from it. The change is kept in the audit log.</p>
           </div>
         </Dialog>

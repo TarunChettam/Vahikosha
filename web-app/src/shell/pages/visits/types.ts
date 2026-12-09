@@ -50,7 +50,7 @@ export type Plan = {
   stops: PlanStop[]; hidden_stops: number;
   progress: { visited: number; skipped: number; planned: number; total: number };
   can: { edit: boolean }; today: string;
-  loaded?: { added: number; already_planned: number; not_in_scope: number; archived: number };
+  loaded?: { added: number; already_planned: number; not_in_scope: number; archived: number; /** Names of the parties left out, when the server sends them. */ not_in_scope_names?: string[] };
 };
 
 export type RouteStop = {

@@ -89,6 +89,10 @@ export function timeText(ms: number | null | undefined): string {
   return `${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")}`;
 }
 
+/** Shown in place of a time the viewer may not see. */
+export const TIME_HIDDEN = "time hidden";
+export const TIME_HIDDEN_WHY = "Visit times are shown only to the person who visited and to managers.";
+
 /** "12-12-2026" for an ISO date. */
 export function dmyIso(iso: string | null | undefined): string {
   if (!iso || iso.length < 10) return "—";
@@ -234,7 +238,8 @@ export function osmLink(loc: { lat: number; lng: number } | null | undefined): s
 /** One line for where the visit was: the reading's status, accuracy and distance. */
 export function whereText(v: Pick<Visit, "location_status" | "location" | "location_hidden" | "distance_m" | "far">): string {
   if (v.location_status !== "ok") return LOCATION_TEXT[v.location_status];
-  if (v.location_hidden) return v.far === true ? "Far from shop" : v.far === false ? "Near the shop" : "Location taken";
+  // "Far from shop" is the far chip's to say; the text never repeats it.
+  if (v.location_hidden) return v.far === false ? "Near the shop" : "Location taken";
   const bits = ["Location taken"];
   if (v.location?.accuracy_m != null) bits.push(accuracyText(v.location.accuracy_m));
   if (v.distance_m != null) bits.push(`${distanceText(v.distance_m)} from shop`);
@@ -342,7 +347,10 @@ export function planPut(a: { date: string; personId: string | null; stops: { wor
 export function loadedText(l: NonNullable<Plan["loaded"]>): string {
   const bits = [`Added ${l.added} ${l.added === 1 ? "party" : "parties"}`];
   if (l.already_planned) bits.push(`${l.already_planned} already planned`);
-  if (l.not_in_scope) bits.push(`${l.not_in_scope} not among this person's parties`);
+  if (l.not_in_scope) {
+    const names = (l.not_in_scope_names ?? []).filter(Boolean);
+    bits.push(`${l.not_in_scope} not among this person's parties${names.length ? ` (${names.slice(0, 8).join(", ")}${names.length > 8 ? `, and ${names.length - 8} more` : ""})` : ""}`);
+  }
   if (l.archived) bits.push(`${l.archived} archived`);
   return bits.join("; ") + ".";
 }

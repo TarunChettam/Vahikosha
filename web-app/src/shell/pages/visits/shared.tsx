@@ -3,11 +3,14 @@
 // outcome chips as one radio group, and the people of a company.
 
 import { useEffect, useId, useState } from "react";
-import { Badge, Banner, Button, Icon, Select } from "../../../ui/kit";
+import { bridge } from "../../../bridge";
+import { useDebounced } from "../../../ui/list";
+import type { PartyRef } from "../money/shared";
+import { Badge, Banner, Button, Icon, Select, formatDateTime } from "../../../ui/kit";
 import { useSession } from "../../session";
 import { useLoad } from "../../useLoad";
 import type { Lists } from "../money/shared";
-import { OUTCOMES, farChip, isDenied, isStale, osmLink, outcomeLabel, outcomeTone, timeText } from "./logic";
+import { OUTCOMES, TIME_HIDDEN, TIME_HIDDEN_WHY, dmyIso, farChip, isDenied, isStale, osmLink, outcomeLabel, outcomeTone, timeText } from "./logic";
 import type { Outcome, Person, Visit } from "./types";
 
 export { useOnline } from "../dispatch/shared";
@@ -120,4 +123,94 @@ export function CompanySelect({ id, value, onChange, ariaLabel }: { id?: string;
       {s.sameOrg.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
     </Select>
   );
+}
+
+/** Reached the server on a later day than it was written on the phone. */
+export function LateChip({ v }: { v: Pick<Visit, "recorded_late" | "written_at"> }) {
+  if (!v.recorded_late) return null;
+  return <span title={v.written_at ? `Written on the phone on ${dmyIso(v.written_at)}, sent later` : "Written offline and sent on a later day"}><Badge tone="info">Recorded late</Badge></span>;
+}
+
+/** A visit's time, or "time hidden" (with why) when the viewer may not see it. */
+export function VisitTime({ v, full }: { v: Pick<Visit, "checked_in_at" | "visit_date" | "times_hidden">; full?: boolean }) {
+  if (v.checked_in_at == null) {
+    return <span className="vs-time-hidden" title={TIME_HIDDEN_WHY}>{full ? `${dmyIso(v.visit_date)}, ` : ""}{TIME_HIDDEN}<span className="sr-only"> ({TIME_HIDDEN_WHY})</span></span>;
+  }
+  return <>{full ? formatDateTime(v.checked_in_at) : timeText(v.checked_in_at)}</>;
+}
+
+/**
+ * A searching party picker for a list the caller fetches (for example only one person's
+ * parties in one company). Arrow keys move, Enter picks.
+ */
+export function SearchPicker({ search, value, onChange, placeholder, label, empty }: {
+  search: (q: string) => Promise<PartyRef[]>; value: PartyRef | null; onChange: (p: PartyRef | null) => void; placeholder: string; label: string; empty?: string;
+}) {
+  const id = useId();
+  const [q, setQ] = useState("");
+  const [hits, setHits] = useState<PartyRef[] | null>(null);
+  const [active, setActive] = useState(0);
+  const [error, setError] = useState<string | null>(null);
+  const dq = useDebounced(q.trim(), 200);
+  useEffect(() => {
+    if (!dq) return setHits(null);
+    let live = true;
+    search(dq).then((r) => live && (setHits(r), setActive(0), setError(null)), (e) => live && setError((e as Error).message));
+    return () => {
+      live = false;
+    };
+  }, [dq, search]);
+  if (value) {
+    return (
+      <div className="picked">
+        <span className="cell-main">{value.name}</span>
+        <Button size="sm" variant="ghost" onClick={() => onChange(null)}>Change</Button>
+      </div>
+    );
+  }
+  const list = hits ?? [];
+  return (
+    <div className="search picker">
+      <Icon name="search" size={16} />
+      <input id={id} className="input" role="combobox" aria-label={label} aria-expanded={list.length > 0} aria-controls={`${id}-list`} aria-autocomplete="list"
+        aria-activedescendant={list[active] ? `${id}-opt-${active}` : undefined} autoComplete="off" placeholder={placeholder} value={q}
+        onChange={(e) => setQ(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "ArrowDown") (e.preventDefault(), setActive((a) => Math.min(list.length - 1, a + 1)));
+          else if (e.key === "ArrowUp") (e.preventDefault(), setActive((a) => Math.max(0, a - 1)));
+          else if (e.key === "Enter" && list[active]) (e.preventDefault(), onChange(list[active]!));
+        }} />
+      {list.length ? (
+        <ul id={`${id}-list`} role="listbox" className="search-results">
+          {list.map((h, i) => (
+            <li key={h.id} id={`${id}-opt-${i}`} role="option" aria-selected={i === active} className="search-hit" onMouseDown={(e) => (e.preventDefault(), onChange(h))}>
+              <span className="cell-main">{h.name}</span>
+              {h.phone ? <span className="cell-sub">{h.phone}</span> : null}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {error ? <p className="field-error" role="alert">{error}</p> : hits && !hits.length && dq ? <p className="cell-sub" role="status">{empty ?? "No party found."}</p> : null}
+    </div>
+  );
+}
+
+/** The companies (of this organisation) a person belongs to, from each company's people list. */
+export function usePersonCompanies(personId: string | null) {
+  const s = useSession();
+  const [state, setState] = useState<{ ids: string[] | null; error: string | null }>({ ids: null, error: null });
+  useEffect(() => {
+    if (!personId) return setState({ ids: s.sameOrg.map((w) => w.id), error: null });
+    let live = true;
+    setState({ ids: null, error: null });
+    Promise.all(
+      s.sameOrg.map((w) =>
+        bridge.api<Lists>("GET", `/w/${w.id}/party-lists`).then((l) => (l.people.some((p) => p.id === personId) ? w.id : null), () => null),
+      ),
+    ).then((r) => live && setState({ ids: r.filter((x): x is string => !!x), error: null }), (e) => live && setState({ ids: [], error: (e as Error).message }));
+    return () => {
+      live = false;
+    };
+  }, [personId]); // eslint-disable-line react-hooks/exhaustive-deps
+  return state;
 }

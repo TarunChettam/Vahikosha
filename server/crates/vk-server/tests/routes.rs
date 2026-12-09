@@ -75,8 +75,8 @@ async fn routes_are_unique_while_live_and_stops_follow_the_viewers_scope() {
     assert_eq!(r["stops"].as_array().unwrap().iter().map(|s| s["party"]["name"].clone()).collect::<Vec<_>>(), vec![json!("Ganesh Agencies"), json!("Lakshmi Stores")]);
     assert_eq!(r["can"], json!({ "edit": true, "archive": true, "assign": true }));
     // The same name, in any case, while the first is live.
-    let (st, _) = b.post("/routes", &b.owner, json!({ "name": "monday north" })).await;
-    assert_eq!(st, StatusCode::CONFLICT);
+    let (st, v) = b.post("/routes", &b.owner, json!({ "name": "monday north" })).await;
+    assert_eq!((st, v["message"].as_str()), (StatusCode::CONFLICT, Some("monday north is already a beat here")));
     let (st, _) = b.post("/routes", &b.owner, json!({ "name": "Bad", "stops": [e.lakshmi, e.lakshmi] })).await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
     let (st, _) = b.post("/routes", &b.owner, json!({ "name": "Bad", "days": ["someday"] })).await;
@@ -148,6 +148,7 @@ async fn plans_are_made_replaced_loaded_from_a_route_and_stops_skipped() {
     // The owner plans the salesperson's day; a party outside their scope is refused.
     let (st, v) = b.put("/visit-plans", &b.owner, json!({ "date": d, "person_id": e.spid, "stops": [{ "workspace_id": b.ws, "party_id": e.ganesh }] })).await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["message"], "Ganesh Agencies is not one of Sunil Sales's parties in Demo Traders");
     let (st, p) = b.put("/visit-plans", &b.owner, json!({ "date": d, "person_id": e.spid, "stops": [{ "workspace_id": b.ws, "party_id": e.lakshmi }], "notes": "Collect cheque" })).await;
     assert_eq!(st, StatusCode::OK, "{p}");
     assert_eq!(p["person"]["name"], "Sunil Sales");
@@ -181,7 +182,11 @@ async fn plans_are_made_replaced_loaded_from_a_route_and_stops_skipped() {
     let (_, r) = b.post("/routes", &b.owner, json!({ "name": "Thursday", "assigned_to": e.spid, "stops": [e.lakshmi, e.ganesh] })).await;
     let (st, l) = b.post("/visit-plans/load-route", &e.sp, json!({ "date": d, "route_id": id(&r) })).await;
     assert_eq!(st, StatusCode::OK, "{l}");
-    assert_eq!(l["loaded"], json!({ "added": 0, "already_planned": 1, "not_in_scope": 1, "archived": 0 }));
+    assert_eq!(l["loaded"], json!({ "added": 0, "already_planned": 1, "not_in_scope": 1, "not_in_scope_names": [], "archived": 0 }), "the salesperson may not see Ganesh");
+    // The owner loading it into the salesperson's plan sees which party was left out.
+    let (st, lo) = b.post("/visit-plans/load-route", &b.owner, json!({ "date": d, "person_id": e.spid, "route_id": id(&r) })).await;
+    assert_eq!(st, StatusCode::OK, "{lo}");
+    assert_eq!(lo["loaded"]["not_in_scope_names"], json!(["Ganesh Agencies"]));
     assert_eq!(l["stops"].as_array().unwrap().len(), 1);
     // The owner loads it into their own plan for tomorrow: both, once, even loaded twice.
     let tomorrow = days_ago(-1);
@@ -769,7 +774,7 @@ async fn plan_stops_link_only_on_their_day_archived_parties_and_load_route_edges
     sql(b, "UPDATE party SET archived_at = 1 WHERE id = ?1", &[&e.ganesh]);
     let (st, l) = b.post("/visit-plans/load-route", &b.owner, json!({ "date": tomorrow, "route_id": id(&r), "version": mine["version"] })).await;
     assert_eq!(st, StatusCode::OK, "{l}");
-    assert_eq!(l["loaded"], json!({ "added": 1, "already_planned": 0, "not_in_scope": 0, "archived": 1 }));
+    assert_eq!(l["loaded"], json!({ "added": 1, "already_planned": 0, "not_in_scope": 0, "not_in_scope_names": [], "archived": 1 }));
     // Archived: not added to a plan, no new visit; a resend of a stored visit is still answered.
     let (st, x) = b.put("/visit-plans", &b.owner, json!({ "date": tomorrow, "version": l["version"], "stops": [
         { "workspace_id": b.ws, "party_id": e.lakshmi }, { "workspace_id": b.ws, "party_id": e.ganesh }] })).await;

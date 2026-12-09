@@ -82,12 +82,22 @@ export function planFor(pack: VisitsPack, now: number): { plan: PackPlan | null;
 
 /** One visit as the screen shows it: the phone's own record when it still has unsent work, else
  *  the server's (from the pack), whichever is known. */
-export type ShownVisit = LocalVisit & { pending: boolean; version: number | null };
+export type ShownVisit = LocalVisit & {
+  pending: boolean; version: number | null;
+  /** The server refused this check-in (it waits in the outbox for the person); not a visit yet. */
+  refused?: string | null;
+};
+
+/** Check-ins the server refused, by visit ID, with its reason. */
+function refusedCheckIns(d: OutboxData): Map<string, string> {
+  return new Map(d.outbox.filter((x) => x.type === "visit" && x.error).map((x) => [x.id, x.error!]));
+}
 
 /** The visits of the day: the pack's (not cancelled) and this phone's, one entry per visit. */
 export function dayVisits(pack: VisitsPack | null, d: VisitData, day: string): ShownVisit[] {
   const out = new Map<string, ShownVisit>();
   const pendingIds = new Set(d.outbox.map(visitOf).filter((x): x is string => !!x));
+  const refused = refusedCheckIns(d);
   for (const plan of pack?.plans ?? []) {
     if (plan.date !== day) continue;
     for (const s of plan.stops) {
@@ -106,7 +116,7 @@ export function dayVisits(pack: VisitsPack | null, d: VisitData, day: string): S
     const server = out.get(v.id);
     const pending = pendingIds.has(v.id);
     if (server && !pending) continue;
-    out.set(v.id, { ...v, pending, version: Math.max(server?.version ?? 0, d.visit_versions?.[v.id] ?? 0) || null });
+    out.set(v.id, { ...v, pending, version: Math.max(server?.version ?? 0, d.visit_versions?.[v.id] ?? 0) || null, refused: server ? null : refused.get(v.id) ?? null });
   }
   return [...out.values()].sort((a, b) => a.checked_in_at - b.checked_in_at);
 }
@@ -115,16 +125,18 @@ export function dayVisits(pack: VisitsPack | null, d: VisitData, day: string): S
  *  newest first, as the screen shows them. */
 export function earlierVisits(d: VisitData, day: string): ShownVisit[] {
   const pendingIds = new Set(d.outbox.map(visitOf).filter((x): x is string => !!x));
+  const refused = refusedCheckIns(d);
   return (d.my_visits ?? [])
     .filter((v) => indiaDate(v.checked_in_at) < day)
-    .map((v) => ({ ...v, pending: pendingIds.has(v.id), version: d.visit_versions?.[v.id] ?? null }))
+    .map((v) => ({ ...v, pending: pendingIds.has(v.id), version: d.visit_versions?.[v.id] ?? null, refused: refused.get(v.id) ?? null }))
     .sort((a, b) => b.checked_in_at - a.checked_in_at);
 }
 
-/** Visited, skipped and still planned, counting visits made on this phone. */
+/** Visited, skipped and still planned, counting visits made on this phone that the server accepted
+ *  or that still wait to be sent; a check-in the server refused does not count. */
 export function progress(plan: PackPlan | null, visits: ShownVisit[]): { visited: number; skipped: number; total: number } {
   if (!plan) return { visited: 0, skipped: 0, total: 0 };
-  const done = new Set(visits.map((v) => v.plan_stop_id).filter(Boolean));
+  const done = new Set(visits.filter((v) => !v.refused).map((v) => v.plan_stop_id).filter(Boolean));
   let visited = 0;
   let skipped = 0;
   for (const s of plan.stops) {
@@ -215,7 +227,7 @@ export function withOutcomeChange(d: VisitData, v: LocalVisit, change: OutcomeCh
   // The phone keeps its own copy of the visit until the change reaches the server.
   const mine = d.my_visits ?? [];
   const local = mine.find((x) => x.id === v.id);
-  const { pending: _p, version: _v, ...base } = v as ShownVisit;
+  const { pending: _p, version: _v, refused: _r, ...base } = v as ShownVisit;
   const my_visits = local ? mine.map((x) => (x.id === v.id ? { ...x, ...change } : x)) : [...mine, { ...base, ...change }];
   return { ...d, outbox: [...d.outbox, item], my_visits };
 }

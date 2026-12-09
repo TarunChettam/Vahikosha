@@ -165,7 +165,8 @@ describe("distances, the far chip and the map link", () => {
   });
   it("says where the visit was without coordinates for others", () => {
     expect(whereText(visit())).toBe("Location taken, within 14 m, 42 m from shop");
-    expect(whereText(visit({ location: null, location_hidden: true, distance_m: null, far: true }))).toBe("Far from shop");
+    expect(whereText(visit({ location: null, location_hidden: true, distance_m: null, far: true }))).toBe("Location taken");
+    expect(whereText(visit({ location: null, location_hidden: true, distance_m: null, far: false }))).toBe("Near the shop");
     expect(whereText(visit({ location: null, location_status: "denied", distance_m: null, far: null }))).toBe("Location not allowed on this phone");
   });
   it("lets the shop location be set only from a good reading", () => {
@@ -196,6 +197,8 @@ describe("plans", () => {
   it("says what loading a beat did", () => {
     expect(loadedText({ added: 6, already_planned: 2, not_in_scope: 1, archived: 0 })).toBe("Added 6 parties; 2 already planned; 1 not among this person's parties.");
     expect(loadedText({ added: 1, already_planned: 0, not_in_scope: 0, archived: 0 })).toBe("Added 1 party.");
+    expect(loadedText({ added: 0, already_planned: 0, not_in_scope: 2, archived: 0, not_in_scope_names: ["Hampi Tiles", "Kaveri Paints"] }))
+      .toBe("Added 0 parties; 2 not among this person's parties (Hampi Tiles, Kaveri Paints).");
   });
 });
 

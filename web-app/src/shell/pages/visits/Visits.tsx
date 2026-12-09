@@ -40,7 +40,7 @@ export function Visits() {
   ];
   return (
     <>
-      <div className={`page ${ordering ? "vs-off" : ""}`}>
+      <div className={`page vs-page ${ordering ? "vs-off" : ""}`}>
         <PageHeader title="Routes & Visits" subtitle="Plan the day's visits and record each one at the shop. Location is taken only at check-in, once, for that visit." />
         {!online ? <OfflineNote field={tab === "today"} /> : null}
         <Tabs tabs={tabs} value={tab} onChange={setTab} label="Routes & Visits" />

@@ -71,3 +71,17 @@
 /* One chevron: as it is for down, turned over for up. */
 .vs-up svg { transform: rotate(180deg); }
 .page.vs-order-note { padding-bottom: 0; }
+.vs-time-hidden { font-style: italic; color: var(--vk-color-text-muted); }
+.vs-section-title { margin: 0; font: var(--vk-type-label); font-size: 1.05rem; color: var(--vk-color-text); }
+@media (max-width: 900px) {
+  /* Four tabs as a tidy two-by-two grid on a phone rather than three and one. */
+  .vs-page > .tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 0; }
+  .vs-page > .tabs .tab { justify-content: center; }
+  /* Filters two to a row; the checkbox takes a whole row. */
+  .vs-filters { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--vk-space-2) var(--vk-space-3); }
+  .vs-filters .field { min-width: 0; flex: none; }
+  .vs-filters > .check, .vs-filters > .field:only-child { grid-column: 1 / -1; }
+  .vs-filters .input { min-width: 0; width: 100%; }
+}
+.vs-stop-head-2 { grid-template-columns: minmax(0, 1fr) auto; }
+.vs-stop-party[tabindex="-1"]:focus-visible { outline: var(--vk-border-focus) solid var(--vk-color-focus); outline-offset: 2px; }

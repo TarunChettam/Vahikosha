@@ -3,7 +3,7 @@
 // and save. The plan keeps the version it was opened at; a save never overwrites a change made
 // meanwhile. A stop with a visit stays on the plan.
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { bridge } from "../../../bridge";
 import { Badge, Banner, Button, Field, Loading, Select, TextInput } from "../../../ui/kit";
 import { useSession } from "../../session";
@@ -14,7 +14,7 @@ import {
   addDays, addStop, daysText, dmyIso, isClash, loadedText, moveItem, planKeys, planPut, progressText, sameStops, weekdayOf, type PlanStopKey,
 } from "./logic";
 import { OrderedStops } from "./OrderedStops";
-import { CompanySelect, LoadError, LoadedNote, PersonSelect } from "./shared";
+import { LoadError, LoadedNote, PersonSelect, SearchPicker, usePersonCompanies } from "./shared";
 import type { Plan, RouteList } from "./types";
 
 export function Plans({ online }: { online: boolean }) {
@@ -45,6 +45,23 @@ export function Plans({ online }: { online: boolean }) {
     setError(null);
   }, [plan.data]);
   useEffect(() => setNote(null), [date, person]);
+
+  // Planning for someone else: only companies they belong to, and only their parties there.
+  const other = person && person !== s.me.user.id ? person : null;
+  const pc = usePersonCompanies(other);
+  const companies = s.sameOrg.filter((w) => !other || (pc.ids ?? []).includes(w.id));
+  useEffect(() => {
+    if (pc.ids && !companies.some((w) => w.id === co) && companies[0]) setCo(companies[0].id);
+  }, [pc.ids]); // eslint-disable-line react-hooks/exhaustive-deps
+  const searchTheirs = useCallback(
+    (q: string) =>
+      bridge
+        .api<{ parties: { id: string; name: string; phone?: string | null }[] }>("GET", `/w/${co}/parties?person=${encodeURIComponent(other ?? "")}&q=${encodeURIComponent(q)}&limit=20`)
+        .then((r) => r.parties.map((x) => ({ id: x.id, name: x.name, phone: x.phone ?? null }))),
+    [co, other],
+  );
+  const theirName = opened?.plan.person.name ?? "this person";
+  const coName = s.sameOrg.find((w) => w.id === co)?.name ?? "this company";
 
   const initialStops = useMemo(() => (opened ? planKeys(opened.plan) : []), [opened]);
   const dirty = !!opened && (!sameStops(stops, initialStops) || notes.trim() !== (opened.plan.notes ?? "").trim());
@@ -78,6 +95,8 @@ export function Plans({ online }: { online: boolean }) {
     } catch (e) {
       const m = (e as Error).message;
       setError(m);
+      // A refusal or a clash replaces any earlier "saved" note: it no longer holds.
+      setNote(null);
       if (isClash(m)) setClash(true);
     } finally {
       setBusy(null);
@@ -95,6 +114,8 @@ export function Plans({ online }: { online: boolean }) {
     } catch (e) {
       const m = (e as Error).message;
       setError(m);
+      // A refusal or a clash replaces any earlier "saved" note: it no longer holds.
+      setNote(null);
       if (isClash(m)) setClash(true);
     } finally {
       setBusy(null);
@@ -159,10 +180,27 @@ export function Plans({ online }: { online: boolean }) {
             )}
 
             {canEdit ? (
-              <div className="vs-add">
-                {s.sameOrg.length > 1 ? <Field label="Company">{(p) => <CompanySelect id={p.id} value={co} onChange={setCo} />}</Field> : null}
-                <Field label="Add a party">{() => <PartyPicker key={`${co}:${stops.length}`} ws={co} value={adding} onChange={add} />}</Field>
-              </div>
+              other && pc.ids && !companies.length ? (
+                <p className="cell-sub">{theirName} is not in any company you can plan for, so no parties can be added.</p>
+              ) : (
+                <div className="vs-add">
+                  {companies.length > 1 ? (
+                    <Field label="Company">
+                      {(p) => <Select {...p} value={co} onChange={(e) => setCo(e.target.value)}>{companies.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}</Select>}
+                    </Field>
+                  ) : null}
+                  {other ? (
+                    <Field label="Add a party" hint={`Only ${theirName}'s parties in ${coName} (where they are the salesperson or collector).`}>
+                      {() => !pc.ids ? <p className="muted">Finding {theirName}'s companies…</p> : (
+                        <SearchPicker key={`${co}:${stops.length}`} search={searchTheirs} value={adding} onChange={add} label="Party"
+                          placeholder={`Type one of ${theirName}'s parties`} empty={`No party of ${theirName} in ${coName} matches.`} />
+                      )}
+                    </Field>
+                  ) : (
+                    <Field label="Add a party">{() => <PartyPicker key={`${co}:${stops.length}`} ws={co} value={adding} onChange={add} />}</Field>
+                  )}
+                </div>
+              )
             ) : null}
             <Field label="Notes for the day">{(p) => <textarea {...p} className="input textarea" rows={2} maxLength={2000} disabled={!canEdit} value={notes} onChange={(e) => setNotes(e.target.value)} />}</Field>
             {canEdit ? (

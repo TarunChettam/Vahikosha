@@ -7,9 +7,9 @@ import { bridge } from "../../../bridge";
 import { Banner, Button, Dialog, Field, Icon, TextInput, formatDateTime } from "../../../ui/kit";
 import { useSession } from "../../session";
 import { todayIso } from "../money/shared";
-import { FarChip, MapLink, OutcomeBadge, OutcomeChips } from "./shared";
+import { FarChip, LateChip, MapLink, OutcomeBadge, OutcomeChips, VisitTime } from "./shared";
 import {
-  LOCATION_TEXT, dmyIso, isClash, linkCount, outcomeFormOf, outcomePatch, outcomeProblems, timeText, visitHistoryText, whereText, type OutcomeForm,
+  LOCATION_TEXT, dmyIso, isClash, linkCount, outcomeFormOf, outcomePatch, outcomeProblems, visitHistoryText, whereText, type OutcomeForm,
 } from "./logic";
 import type { Outcome, Visit } from "./types";
 
@@ -85,9 +85,10 @@ export function OutcomeSheet({ visit, suggest, onClose, onSaved, extras }: {
       <div className="form">
         <p className="vs-loc-note">
           <Icon name="visit" size={16} />
-          <span>Checked in at {timeText(opened.checked_in_at)} · {whereText(opened)}</span>
+          <span>Checked in at <VisitTime v={opened} /> · {whereText(opened)}</span>
         </p>
         {opened.far ? <div><FarChip v={opened} /> <span className="cell-sub">Shown only; the visit is saved.</span></div> : null}
+        {opened.recorded_late ? <div><LateChip v={opened} /></div> : null}
         {clash ? (
           <Banner tone="warning" title="Someone else changed this visit" action={<Button size="sm" icon="refresh" busy={busy === "reopen"} onClick={() => void reopen()}>Show the latest</Button>}>
             Nothing was saved. Look at their change, then make yours again.
@@ -155,10 +156,10 @@ export function VisitDialog({ id, onClose, onChanged }: { id: string; onClose: (
           <dl className="vs-facts">
             <dt>Company</dt><dd>{v.company.name ?? "—"}</dd>
             <dt>Who</dt><dd>{v.person.name ?? "—"}</dd>
-            <dt>Checked in</dt><dd>{formatDateTime(v.checked_in_at)}{v.offline ? ` · written offline${v.written_at ? ` on ${dmyIso(v.written_at)}` : ""}` : ""}</dd>
+            <dt>Checked in</dt><dd><VisitTime v={v} full />{v.offline ? ` · written offline${v.written_at ? ` on ${dmyIso(v.written_at)}` : ""}` : ""}</dd>
             {v.checked_out_at ? <><dt>Checked out</dt><dd>{formatDateTime(v.checked_out_at)}</dd></> : null}
             <dt>Location</dt><dd>{whereText(v)} {v.location ? <MapLink loc={v.location} label="Open map" /> : null}</dd>
-            <dt>Outcome</dt><dd><OutcomeBadge o={v.outcome} /> <FarChip v={v} /></dd>
+            <dt>Outcome</dt><dd><span className="badge-stack"><OutcomeBadge o={v.outcome} /><FarChip v={v} /><LateChip v={v} /></span></dd>
             {v.note ? <><dt>Note</dt><dd className="pre-wrap">{v.note}</dd></> : null}
             {v.next_visit_on ? <><dt>Next visit</dt><dd>{dmyIso(v.next_visit_on)}</dd></> : null}
             {v.links.length ? <><dt>Linked</dt><dd>{v.links.map((l) => (l.kind === "order" ? "order" : l.kind === "money" ? "receipt" : "follow-up")).join(", ")}</dd></> : null}

@@ -131,10 +131,12 @@ export function OfflineVisits({ data, onChange }: { data: OfflineData; onChange:
 function StopCard({ stop, pack, many, visits, now, busy, disabled, onCheckIn, onOutcome }: {
   stop: PackStop; pack: VisitsPack; many: boolean; visits: ShownVisit[]; now: number; busy: boolean; disabled: boolean; onCheckIn: () => void; onOutcome: (v: ShownVisit) => void;
 }) {
-  const visited = stop.status === "visited" || visits.length > 0;
+  const accepted = visits.filter((v) => !v.refused);
+  const notAccepted = visits.filter((v) => v.refused);
+  const visited = stop.status === "visited" || accepted.length > 0;
   const place = [stop.party.address, stop.party.city].filter(Boolean).join(", ");
   const recordable = canRecord(pack, stop.workspace_id);
-  const last = visits[visits.length - 1];
+  const last = accepted[accepted.length - 1];
   const change = last ? changeOffline(last, now, pack) : null;
   return (
     <li className="card">
@@ -146,7 +148,7 @@ function StopCard({ stop, pack, many, visits, now, busy, disabled, onCheckIn, on
             {place ? <span className="cell-sub">{place}</span> : null}
           </div>
           <div className="list-card-side">
-            {visited ? <Badge tone="success">Visited</Badge> : stop.status === "skipped" ? <Badge tone="warning">Skipped</Badge> : <Badge>Planned</Badge>}
+            {visited ? <Badge tone="success">Visited</Badge> : notAccepted.length ? <Badge tone="danger">Not accepted</Badge> : stop.status === "skipped" ? <Badge tone="warning">Skipped</Badge> : <Badge>Planned</Badge>}
           </div>
         </div>
         <div className="cell-sub">
@@ -163,11 +165,12 @@ function StopCard({ stop, pack, many, visits, now, busy, disabled, onCheckIn, on
         {visits.map((v) => (
           <div key={v.id} className="cell-sub">
             Checked in {time(v.checked_in_at)} · {LOCATION_WORD[v.location_status] ?? v.location_status} · {outcomeWord(v.outcome)}
-            {v.pending ? <> · <Badge tone="info">Saved on phone</Badge></> : null}
+            {v.refused ? <> · <Badge tone="danger">Not accepted</Badge></> : v.pending ? <> · <Badge tone="info">Saved on phone</Badge></> : null}
+            {v.refused ? <div style={{ color: "var(--vk-color-danger)" }}>Vahikosha did not accept this check-in: {v.refused} Try again or remove it under "Waiting to be sent".</div> : null}
           </div>
         ))}
         <div className="filters">
-          {!visited && recordable ? (
+          {!visited && !notAccepted.length && recordable ? (
             <Button variant="primary" icon="visit" style={TOUCH} busy={busy} disabled={disabled && !busy} onClick={onCheckIn}>{busy ? "Taking location…" : "Check in"}</Button>
           ) : null}
           {last && change?.ok ? <Button icon="edit" style={TOUCH} onClick={() => onOutcome(last)}>{last.outcome ? "Change outcome" : "Add outcome"}</Button> : null}
@@ -184,11 +187,12 @@ function VisitLine({ visit: v, pack, many, now, showDay, onOutcome }: { visit: S
       <div>
         <div className="cell-main">{v.party.name}{many && v.company ? ` · ${v.company}` : ""}</div>
         <div className="cell-sub">Checked in {showDay ? `${dmy(indiaDate(v.checked_in_at))} ` : ""}{time(v.checked_in_at)} · {LOCATION_WORD[v.location_status] ?? v.location_status} · {outcomeWord(v.outcome)}</div>
-        {(() => { const c = changeOffline(v, now, pack); return c.ok ? null : <div className="cell-sub">{c.why}</div>; })()}
+        {v.refused ? <div className="cell-sub" style={{ color: "var(--vk-color-danger)" }}>Vahikosha did not accept this check-in: {v.refused}</div>
+          : (() => { const c = changeOffline(v, now, pack); return c.ok ? null : <div className="cell-sub">{c.why}</div>; })()}
       </div>
       <div className="fu-actions">
-        {v.pending ? <Badge tone="info">Saved on phone</Badge> : <Badge tone="success">Sent</Badge>}
-        {changeOffline(v, now, pack).ok ? <Button size="sm" style={TOUCH} onClick={onOutcome}>{v.outcome ? "Change outcome" : "Add outcome"}</Button> : null}
+        {v.refused ? <Badge tone="danger">Not accepted</Badge> : v.pending ? <Badge tone="info">Saved on phone</Badge> : <Badge tone="success">Sent</Badge>}
+        {!v.refused && changeOffline(v, now, pack).ok ? <Button size="sm" style={TOUCH} onClick={onOutcome}>{v.outcome ? "Change outcome" : "Add outcome"}</Button> : null}
       </div>
     </li>
   );

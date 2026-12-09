@@ -437,6 +437,22 @@ describe("today's visits on the phone", () => {
     expect(dayVisits(p, d, "2026-12-09")[0]).toMatchObject({ id: srvVisit.id, pending: false, version: 3 });
   });
 
+  it("counts check-ins waiting to send, but not one the server refused (shown as not accepted)", () => {
+    let d: VisitData = { outbox: [] };
+    d = withCheckIn(d, checkIn("v2", { plan_stop_id: "s2", party: { id: "p2", name: "p2" } }), T0);
+    expect(progress(pack().plans[0]!, dayVisits(pack(), d, "2026-12-09")).visited).toBe(2);
+    d = { ...d, outbox: d.outbox.map((x) => ({ ...x, error: "Lakshmi Stores is archived in Vahikosha.", error_code: "party_archived" })) };
+    const shown = dayVisits(pack(), d, "2026-12-09");
+    expect(shown.find((v) => v.id === "v2")).toMatchObject({ refused: "Lakshmi Stores is archived in Vahikosha.", pending: true });
+    expect(progress(pack().plans[0]!, shown)).toEqual({ visited: 1, skipped: 1, total: 3 });
+    // A refused outcome change does not undo an accepted check-in.
+    let d2 = withCheckIn({ outbox: [] }, checkIn("v3", { plan_stop_id: "s2", party: { id: "p2", name: "p2" } }), T0);
+    d2 = withOutcomeChange({ ...d2, outbox: [] }, localOf(d2, "v3"), change("no_order"), { id: "c", now: T0 + 1, knownVersion: 1 });
+    d2 = { ...d2, outbox: d2.outbox.map((x) => ({ ...x, error: "x" })) };
+    expect(progress(pack().plans[0]!, dayVisits(pack(), d2, "2026-12-09")).visited).toBe(2);
+    expect(earlierVisits(d, "2026-12-10")[0]!.refused).toBe("Lakshmi Stores is archived in Vahikosha.");
+  });
+
   it("a cancelled visit does not count", () => {
     const p = pack();
     p.plans[0]!.stops[0]!.status = "planned";

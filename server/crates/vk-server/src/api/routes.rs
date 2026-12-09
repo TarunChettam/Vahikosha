@@ -627,7 +627,7 @@ pub async fn create_route(State(state): State<AppState>, ctx: WsCtx, Json(b): Js
                     check_assignee(tx, &ws, a)?;
                 }
                 if name_taken(tx, &ws, &name, "")? {
-                    return Err(ApiError::Conflict(format!("{name} is already a route here")));
+                    return Err(ApiError::Conflict(format!("{name} is already a beat here")));
                 }
                 let stops = clean_route_stops(tx, &ws, &ps, &b.stops)?;
                 let id = new_id();
@@ -687,7 +687,7 @@ pub async fn update_route(State(state): State<AppState>, ctx: WsCtx, Path((_ws, 
                     let n = text(&Some(n.clone()), 120)?.ok_or_else(|| ApiError::BadRequest("give the route a name".into()))?;
                     if n != r.name {
                         if name_taken(tx, &r.ws, &n, &r.id)? {
-                            return Err(ApiError::Conflict(format!("{n} is already a route here")));
+                            return Err(ApiError::Conflict(format!("{n} is already a beat here")));
                         }
                         changed.push("name");
                         old.insert("name".into(), json!(r.name));
@@ -1453,11 +1453,16 @@ fn check_stop(
         .optional()?;
     let Some((name, archived, in_scope)) = row else { return Err(ApiError::NotFound) };
     if !in_scope {
-        return Err(if plan_person == acc.me {
-            ApiError::NotFound
-        } else {
-            ApiError::BadRequest("that party is not one of this person's parties in that company".into())
-        });
+        if plan_person == acc.me {
+            return Err(ApiError::NotFound);
+        }
+        let who: Option<String> =
+            c.prepare_cached("SELECT display_name FROM app_user WHERE id = ?1")?.query_row([plan_person], |r| r.get(0)).optional()?;
+        let company = acc.co(ws).map(|co| co.name.clone()).unwrap_or_default();
+        return Err(ApiError::BadRequest(format!(
+            "{name} is not one of {}'s parties in {company}",
+            who.unwrap_or_else(|| "this person".into())
+        )));
     }
     Ok((name, archived))
 }
@@ -1609,7 +1614,7 @@ pub async fn load_route_into_plan(State(state): State<AppState>, ctx: WsCtx, Jso
                 let have: HashSet<(String, String)> = plan_stops(tx, &plan.id)?.into_iter().map(|s| (s.ws, s.party_id)).collect();
                 let mut next: i64 =
                     tx.prepare_cached("SELECT IFNULL(MAX(position) + 1, 0) FROM visit_plan_stop WHERE plan_id = ?1")?.query_row([&plan.id], |r| r.get(0))?;
-                let (mut added, mut already, mut out_of_scope, mut archived) = (Vec::new(), 0, 0, 0);
+                let (mut added, mut already, mut out_of_scope, mut archived) = (Vec::new(), 0, Vec::new(), 0);
                 let stops: Vec<(String, bool, bool)> = tx
                     .prepare_cached(&format!(
                         "SELECT s.party_id, p.archived_at IS NOT NULL, IFNULL({cond}, 0) FROM route_stop s JOIN party p ON p.id = s.party_id
@@ -1623,7 +1628,7 @@ pub async fn load_route_into_plan(State(state): State<AppState>, ctx: WsCtx, Jso
                     } else if is_archived {
                         archived += 1;
                     } else if !in_scope {
-                        out_of_scope += 1;
+                        out_of_scope.push(party);
                     } else {
                         tx.prepare_cached(
                             "INSERT INTO visit_plan_stop (id, plan_id, workspace_id, party_id, position, route_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -1639,7 +1644,7 @@ pub async fn load_route_into_plan(State(state): State<AppState>, ctx: WsCtx, Jso
                 // Only this business's parties are named in its audit log.
                 let mut detail = json!({
                     "person_id": person, "date": date, "created": created, "route_id": r.id, "route": r.name, "workspace_id": r.ws,
-                    "added_count": added.len(), "already_planned": already, "not_in_scope": out_of_scope, "archived": archived,
+                    "added_count": added.len(), "already_planned": already, "not_in_scope": out_of_scope.len(), "archived": archived,
                 });
                 if r.ws == acc.anchor {
                     detail["added"] = json!(added);
@@ -1647,7 +1652,19 @@ pub async fn load_route_into_plan(State(state): State<AppState>, ctx: WsCtx, Jso
                 acc.audit(tx, &acc.anchor, "visit_plan.saved", "visit_plan", &plan.id, detail)?;
                 let p = load_plan(tx, &acc.org, &person, &date)?;
                 let mut v = plan_json(tx, &acc, &person, &date, p.as_ref())?;
-                v["loaded"] = json!({ "added": added.len(), "already_planned": already, "not_in_scope": out_of_scope, "archived": archived });
+                // Names of the parties left out for scope, only those this viewer may see.
+                let pairs: Vec<(String, String)> = out_of_scope.iter().map(|p| (r.ws.clone(), p.clone())).collect();
+                let sv = seen(tx, &acc, &pairs, &[("parties", "view"), ("routes", "view")])?;
+                let mut names = Vec::new();
+                for p in out_of_scope.iter().filter(|p| sv.has("parties", "view", p) || sv.has("routes", "view", p)) {
+                    if let Some(n) = party_name(tx, &r.ws, p)? {
+                        names.push(n);
+                    }
+                }
+                v["loaded"] = json!({
+                    "added": added.len(), "already_planned": already, "not_in_scope": out_of_scope.len(), "not_in_scope_names": names,
+                    "archived": archived,
+                });
                 Ok(Json(v))
             })
         })

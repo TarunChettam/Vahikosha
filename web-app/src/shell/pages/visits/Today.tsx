@@ -13,10 +13,10 @@ import { inr, type PartyRef } from "../money/shared";
 import { takeLocationOnce } from "./geo";
 import {
   LOCATION_TEXT, SKIP_REASONS, areaText, checkInInput, isNetwork, lastVisitText, latestVisit, linkPatch, makeVisitId, progressPercent,
-  progressText, stopActions, suggestedOutcome, telHref, timeText, whereText,
+  progressText, stopActions, suggestedOutcome, telHref, whereText,
 } from "./logic";
-import { CompanySelect, FarChip, LoadError, LoadedNote, OutcomeBadge } from "./shared";
-import type { Outcome, Plan, PlanStop, Visit, VisitInput, VisitLink } from "./types";
+import { CompanySelect, FarChip, LateChip, LoadError, LoadedNote, OutcomeBadge, VisitTime } from "./shared";
+import type { Outcome, Plan, PlanStop, Visit, VisitInput, VisitLink, VisitList } from "./types";
 import { OutcomeSheet } from "./VisitSheet";
 
 export const LOCATION_NOTE = "Location is taken only now, once, for this visit.";
@@ -37,13 +37,18 @@ export function Today({ online, onTakeOrder, orderSaved, onOrderLinked, onPlan }
 }) {
   const s = useSession();
   const plan = useLoad<Plan>(s.ws("/visit-plans"));
+  // Visits today that are not on a planned stop (Visit another party), so their outcome can be added.
+  const today = plan.data?.today ?? null;
+  const mine = useLoad<VisitList>(today ? s.ws(`/visits?from=${today}&to=${today}&person_id=${encodeURIComponent(s.me.user.id)}`) : null);
+  const reloadAll = () => (void plan.reload(), void mine.reload());
   const [loadedAt, setLoadedAt] = useState<number | null>(null);
   useEffect(() => {
     if (plan.data) setLoadedAt(Date.now());
   }, [plan.data]);
   const [checking, setChecking] = useState<{ key: string; step: "location" | "saving" } | null>(null);
   const [unsent, setUnsent] = useState<Unsent | null>(null);
-  const [sheet, setSheet] = useState<{ visit: Visit; suggest?: Outcome | "" } | null>(null);
+  /** focus: the id of the heading that takes focus when the sheet closes (never the page body). */
+  const [sheet, setSheet] = useState<{ visit: Visit; suggest?: Outcome | ""; focus?: string } | null>(null);
   const [skipping, setSkipping] = useState<PlanStop | null>(null);
   const [other, setOther] = useState(false);
   const [receiving, setReceiving] = useState<Visit | null>(null);
@@ -65,8 +70,8 @@ export function Today({ online, onTakeOrder, orderSaved, onOrderLinked, onPlan }
     try {
       const v = await bridge.api<Visit>("POST", s.ws("/visits"), body);
       setUnsent(null);
-      setSheet({ visit: v });
-      void plan.reload();
+      setSheet({ visit: v, focus: headingFor(v) });
+      reloadAll();
     } catch (e) {
       setUnsent({ body, name, error: (e as Error).message, network: isNetwork(e, online) });
     } finally {
@@ -91,8 +96,8 @@ export function Today({ online, onTakeOrder, orderSaved, onOrderLinked, onPlan }
       const cur = await bridge.api<Visit>("GET", s.ws(`/visits/${l.visitId}`));
       const v = await bridge.api<Visit>("PATCH", s.ws(`/visits/${l.visitId}`), linkPatch(l.kind, l.targetId, cur.version));
       setLinkNote({ ok: true, text: `${l.label} linked to the visit at ${v.party.name}.` });
-      setSheet({ visit: v, suggest: suggestedOutcome(v.outcome, l.kind) });
-      void plan.reload();
+      setSheet({ visit: v, suggest: suggestedOutcome(v.outcome, l.kind), focus: headingFor(v) });
+      reloadAll();
     } catch (e) {
       const m = (e as Error & { status?: number }).message;
       if (attempt === 0 && (e as { status?: number }).status === 409) return link(l, 1);
@@ -121,6 +126,24 @@ export function Today({ online, onTakeOrder, orderSaved, onOrderLinked, onPlan }
     }
   }
 
+  /** The heading of the card a visit belongs to: its planned stop, else its "other visit" card. */
+  function headingFor(v: Visit): string {
+    return v.plan_stop_id && plan.data?.stops.some((x) => x.id === v.plan_stop_id) ? `stop-${v.plan_stop_id}` : `ov-${v.id}`;
+  }
+  /** Close the sheet and put focus on the card's heading once the dialog has gone. */
+  function closeSheet() {
+    const id = sheet?.focus ?? (sheet ? headingFor(sheet.visit) : null);
+    setSheet(null);
+    if (!id) return;
+    const go = (n: number) => requestAnimationFrame(() => {
+      const el = document.getElementById(id);
+      if (el) el.focus();
+      else if (n < 10) go(n + 1);
+    });
+    // After the dialog's own focus return (one frame), and after the reload has drawn the card.
+    requestAnimationFrame(() => go(0));
+  }
+
   const sheetExtras = (v: Visit) => {
     const elsewhere = v.workspace_id !== s.workspaceId;
     return {
@@ -135,6 +158,8 @@ export function Today({ online, onTakeOrder, orderSaved, onOrderLinked, onPlan }
   const p = plan.data;
   const canEdit = p.can.edit && online;
   const many = new Set(p.stops.map((x) => x.workspace_id)).size > 1 || s.sameOrg.length > 1;
+  const planned = new Set(p.stops.map((x) => x.id));
+  const others = (mine.data?.visits ?? []).filter((v) => !v.plan_stop_id || !planned.has(v.plan_stop_id));
 
   return (
     <div className="form">
@@ -170,6 +195,7 @@ export function Today({ online, onTakeOrder, orderSaved, onOrderLinked, onPlan }
         </div>
       ) : null}
 
+      <h2 className="vs-section-title">Today's stops</h2>
       {!p.stops.length ? (
         <EmptyState icon="route" title="No visits planned for today"
           action={p.can.edit ? <Button variant="primary" icon="route" onClick={onPlan}>Plan today's visits</Button> : undefined}>
@@ -184,10 +210,41 @@ export function Today({ online, onTakeOrder, orderSaved, onOrderLinked, onPlan }
               onCheckIn={() => void checkIn({ workspaceId: stop.workspace_id, partyId: stop.party.id, partyName: stop.party.name, planStopId: stop.id })}
               onSkip={() => setSkipping(stop)}
               onUnskip={() => void stopAction(stop, "unskip").then((m) => m && setError(m))}
-              onOutcome={(v) => setSheet({ visit: v })} />
+              onOutcome={(v) => setSheet({ visit: v, focus: `stop-${stop.id}` })} />
           ))}
         </ol>
       )}
+
+      {others.length ? (
+        <>
+          <h2 className="vs-section-title">Other visits today</h2>
+          <ul className="vs-stops" aria-label="Other visits today">
+            {others.map((v) => (
+              <li key={v.id} className="vs-stop vs-stop-visited" aria-labelledby={`ov-${v.id}`}>
+                <div className="vs-stop-head vs-stop-head-2">
+                  <div>
+                    <h3 className="vs-stop-party" id={`ov-${v.id}`} tabIndex={-1}>{v.party.name}</h3>
+                    <p className="vs-stop-sub">{[many ? v.company.name : null, "Not on the plan"].filter(Boolean).join(" · ")}</p>
+                  </div>
+                  <Badge tone="success">Visited</Badge>
+                </div>
+                <div className="vs-visit-line">
+                  <VisitTime v={v} />
+                  {v.status === "cancelled" ? <Badge>Cancelled</Badge> : <OutcomeBadge o={v.outcome} />}
+                  <FarChip v={v} />
+                  <LateChip v={v} />
+                  {v.location_status !== "ok" ? <span className="cell-sub">{LOCATION_TEXT[v.location_status]}</span> : null}
+                </div>
+                {v.can.edit && v.status === "ok" ? (
+                  <div className="vs-stop-actions">
+                    <Button variant={v.outcome ? "secondary" : "primary"} icon="edit" onClick={() => setSheet({ visit: v, focus: `ov-${v.id}` })}>{v.outcome ? "Change outcome" : "Add outcome"}</Button>
+                  </div>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        </>
+      ) : mine.error && !mine.data ? <p className="cell-sub">Other visits today could not be loaded. <Button size="sm" variant="ghost" onClick={() => void mine.reload()}>Try again</Button></p> : null}
 
       {checking && checking.key && !p.stops.some((x) => x.id === checking.key) ? (
         <p className="vs-checking" role="status"><span className="spinner" aria-hidden />{checking.step === "location" ? "Taking the location once…" : "Saving the check-in…"}</p>
@@ -195,7 +252,7 @@ export function Today({ online, onTakeOrder, orderSaved, onOrderLinked, onPlan }
 
       {sheet ? (
         <OutcomeSheet key={`${sheet.visit.id}:${sheet.visit.version}`} visit={sheet.visit} suggest={sheet.suggest}
-          onClose={() => setSheet(null)} onSaved={() => void plan.reload()} extras={sheetExtras(sheet.visit)} />
+          onClose={closeSheet} onSaved={reloadAll} extras={sheetExtras(sheet.visit)} />
       ) : null}
       {skipping ? <SkipDialog stop={skipping} busy={busy === `skip:${skipping.id}`} onClose={() => setSkipping(null)} onSkip={(r) => stopAction(skipping, "skip", r)} /> : null}
       {other ? <OtherPartyDialog onClose={() => setOther(false)} onCheckIn={(t) => (setOther(false), void checkIn(t))} /> : null}
@@ -223,7 +280,7 @@ function StopCard({ n, stop, many, meId, canEdit, checking, busy, onCheckIn, onS
       <div className="vs-stop-head">
         <span className="vs-stop-n" aria-hidden>{n}</span>
         <div>
-          <h3 className="vs-stop-party" id={headId}>{stop.party.name}</h3>
+          <h3 className="vs-stop-party" id={headId} tabIndex={-1}>{stop.party.name}</h3>
           <p className="vs-stop-sub">{[many ? stop.company.name : null, area, stop.route?.name ? `Beat: ${stop.route.name}` : null].filter(Boolean).join(" · ") || " "}</p>
         </div>
         {stop.status === "visited" ? <Badge tone="success">Visited</Badge> : stop.status === "skipped" ? <Badge tone="neutral">Skipped</Badge> : <Badge tone="info">Planned</Badge>}
@@ -240,9 +297,10 @@ function StopCard({ n, stop, many, meId, canEdit, checking, busy, onCheckIn, onS
         <ul className="vs-visit-lines" aria-label="Visits at this stop">
           {stop.visits.map((v) => (
             <li key={v.id} className="vs-visit-line">
-              <span>{v.status === "cancelled" ? <s>{timeText(v.checked_in_at)}</s> : timeText(v.checked_in_at)}</span>
+              <span>{v.status === "cancelled" ? <s><VisitTime v={v} /></s> : <VisitTime v={v} />}</span>
               {v.status === "cancelled" ? <Badge>Cancelled</Badge> : <OutcomeBadge o={v.outcome} />}
               <FarChip v={v} />
+              <LateChip v={v} />
               {v.location_status !== "ok" ? <span className="cell-sub">{LOCATION_TEXT[v.location_status]}</span> : null}
               {v.person.id !== meId && v.person.name ? <span className="cell-sub">by {v.person.name}</span> : null}
             </li>
