@@ -43,13 +43,19 @@ const MAX_QTY: i64 = 1_000_000_000_000;
 const MAX_FREIGHT: i64 = 10_000_000_000;
 const MAX_LIST: usize = 500;
 const MAX_PICK_IDS: usize = 100;
+/// Ready to dispatch lists at most this many order parts (oldest orders first).
+const MAX_READY: usize = 500;
 /// A planned date may be at most this many days before or after today.
 const MAX_PLAN_DAYS: i64 = 365;
 /// Audit detail keys that are safe to show anyone who can see the dispatch.
 const SAFE_KEYS: &[&str] = &[
-    "label", "order", "status", "reason", "note", "lines", "lines_replaced", "changed", "planned_date", "dispatch_date", "delivered_on", "received_by",
-    "lr_no", "vehicle_no",
+    "label", "order", "status", "reason", "note", "lines", "lines_replaced", "changed", "old", "new", "planned_date", "dispatch_date", "delivered_on",
+    "received_by", "lr_no", "vehicle_no",
 ];
+/// Kept in the audit log but never shown in a dispatch's history.
+const HIDDEN_FIELDS: &[&str] = &["freight_paise", "freight_paid_by"];
+/// Words that are routes under /dispatch/, so never a dispatch's ID.
+const RESERVED_IDS: &[&str] = &["picklist", "transporters", "ready"];
 
 pub fn label(fy: &str, number: i64) -> String {
     format!("DS/{fy}/{number:04}")
@@ -294,18 +300,22 @@ fn line_qtys(c: &Connection, part_id: &str, except: Option<&str>) -> rusqlite::R
         .collect::<rusqlite::Result<_>>()?;
     let mut out: HashMap<String, Qtys> = HashMap::new();
     for (line, status, q) in rows {
-        let e = out.entry(line).or_default();
-        match status.as_str() {
-            "planned" | "packed" => e.planned += q,
-            "dispatched" => e.dispatched += q,
-            "delivered" => {
-                e.dispatched += q;
-                e.delivered += q;
-            }
-            _ => {}
-        }
+        add_held(out.entry(line).or_default(), &status, q);
     }
     Ok(out)
+}
+
+/// Add a dispatch line's quantity to its stage (cancelled and returned hold nothing).
+fn add_held(e: &mut Qtys, status: &str, q: i64) {
+    match status {
+        "planned" | "packed" => e.planned += q,
+        "dispatched" => e.dispatched += q,
+        "delivered" => {
+            e.dispatched += q;
+            e.delivered += q;
+        }
+        _ => {}
+    }
 }
 
 /// Confirmed links to Tally invoices still live in Tally (not cancelled, not deleted): whether
@@ -332,8 +342,12 @@ fn tally_invoice_json(c: &Connection, part_id: &str) -> rusqlite::Result<Value> 
 fn party_address(c: &Connection, party: &str) -> rusqlite::Result<Option<String>> {
     let (a, city, pin): (Option<String>, Option<String>, Option<String>) =
         c.query_row("SELECT address, city, pincode FROM party WHERE id = ?1", [party], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    Ok(join_address(a, city, pin))
+}
+
+fn join_address(a: Option<String>, city: Option<String>, pin: Option<String>) -> Option<String> {
     let bits: Vec<String> = [a, city, pin].into_iter().flatten().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-    Ok((!bits.is_empty()).then(|| bits.join(", ")))
+    (!bits.is_empty()).then(|| bits.join(", "))
 }
 
 // ---------- reading dispatches ----------
@@ -507,7 +521,21 @@ fn history_json(c: &Connection, id: &str) -> rusqlite::Result<Vec<Value>> {
             let mut safe = serde_json::Map::new();
             for k in SAFE_KEYS {
                 if let Some(v) = detail.get(*k) {
-                    safe.insert((*k).to_string(), v.clone());
+                    let mut v = v.clone();
+                    // Old and new values: freight stays in the audit log only.
+                    if let Value::Object(m) = &mut v {
+                        m.retain(|f, _| !HIDDEN_FIELDS.contains(&f.as_str()));
+                    }
+                    if let Value::Array(items) = &mut v {
+                        for it in items.iter_mut() {
+                            if let Value::String(f) = it
+                                && HIDDEN_FIELDS.contains(&f.as_str())
+                            {
+                                *it = Value::String("freight".into());
+                            }
+                        }
+                    }
+                    safe.insert((*k).to_string(), v);
                 }
             }
             json!({ "action": action, "at": at, "by": by, "detail": safe })
@@ -521,7 +549,7 @@ fn can_json(c: &Connection, acc: &Access, d: &Ds) -> rusqlite::Result<Value> {
     let s = d.status.as_str();
     Ok(json!({
         "edit": edit && d.open(),
-        "edit_lines": edit && s == "planned",
+        "edit_lines": edit && s == "planned" && d.part.doc_status == "confirmed",
         "pack": edit && s == "planned" && order_live,
         "dispatch": edit && d.open() && order_live,
         "deliver": edit && s == "dispatched",
@@ -601,7 +629,7 @@ fn full(c: &Connection, acc: &Access, id: &str) -> ApiResult<Value> {
 
 // ---------- for the order page (sales.rs) ----------
 
-fn progress_of(want: i64, got: i64) -> &'static str {
+pub fn progress_of(want: i64, got: i64) -> &'static str {
     if got == 0 {
         "not_dispatched"
     } else if got >= want {
@@ -611,29 +639,23 @@ fn progress_of(want: i64, got: i64) -> &'static str {
     }
 }
 
-/// Dispatch progress of an order over all its parts: not_dispatched, partly_dispatched or
-/// dispatched (dispatched or delivered quantity against ordered plus free quantity).
-pub fn order_progress(c: &Connection, doc_id: &str) -> rusqlite::Result<&'static str> {
-    Ok(progress_for(c, &[doc_id.to_string()])?.get(doc_id).copied().unwrap_or("not_dispatched"))
-}
-
-/// Dispatch progress of many documents in one grouped query (a document with no lines is left
-/// out: not dispatched).
-pub fn progress_for(c: &Connection, doc_ids: &[String]) -> rusqlite::Result<HashMap<String, &'static str>> {
-    if doc_ids.is_empty() {
+/// Ordered (plus free) and dispatched-or-delivered quantity per order part, for many parts in one
+/// grouped query. The order page adds up only the parts its viewer may see, so the progress of
+/// an order (not_dispatched, partly_dispatched, dispatched) never reveals hidden parts. A part
+/// with no lines is left out.
+pub fn part_totals(c: &Connection, part_ids: &[String]) -> rusqlite::Result<HashMap<String, (i64, i64)>> {
+    if part_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let marks = (1..=doc_ids.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",");
+    let marks = (1..=part_ids.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",");
     let sql = format!(
-        "WITH want AS (SELECT doc_id, SUM(qty + free_qty) AS w FROM sales_line WHERE doc_id IN ({marks}) GROUP BY doc_id),
-              got AS (SELECT ds.doc_id, SUM(dl.qty) AS g FROM dispatch_line dl JOIN dispatch ds ON ds.id = dl.dispatch_id
-                      WHERE ds.doc_id IN ({marks}) AND ds.status IN ('dispatched', 'delivered') GROUP BY ds.doc_id)
-         SELECT want.doc_id, want.w, IFNULL(got.g, 0) FROM want LEFT JOIN got ON got.doc_id = want.doc_id"
+        "WITH want AS (SELECT part_id, SUM(qty + free_qty) AS w FROM sales_line WHERE part_id IN ({marks}) GROUP BY part_id),
+              got AS (SELECT ds.part_id, SUM(dl.qty) AS g FROM dispatch_line dl JOIN dispatch ds ON ds.id = dl.dispatch_id
+                      WHERE ds.part_id IN ({marks}) AND ds.status IN ('dispatched', 'delivered') GROUP BY ds.part_id)
+         SELECT want.part_id, want.w, IFNULL(got.g, 0) FROM want LEFT JOIN got ON got.part_id = want.part_id"
     );
     c.prepare(&sql)?
-        .query_map(rusqlite::params_from_iter(doc_ids.iter()), |r| {
-            Ok((r.get::<_, String>(0)?, progress_of(r.get(1)?, r.get(2)?)))
-        })?
+        .query_map(rusqlite::params_from_iter(part_ids.iter()), |r| Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?))))?
         .collect()
 }
 
@@ -876,38 +898,75 @@ pub async fn ready(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<Re
                         continue;
                     }
                     let Some(scope) = co.ctx.perms.scope("dispatch", "view") else { continue };
-                    let ps = PartyScope::new(&co.ctx, scope);
-                    let parts: Vec<PartInfo> = c
+                    let view = PartyScope::new(&co.ctx, scope).sql();
+                    let create = co.ctx.perms.scope("dispatch", "create").map(|s| PartyScope::new(&co.ctx, s).sql()).unwrap_or_else(|| "0".into());
+                    // The parts of confirmed orders this person may see here; ?1 business, ?2 organisation.
+                    let joins = "FROM sales_doc_part pt JOIN party p ON p.id = pt.party_id JOIN sales_doc d ON d.id = pt.doc_id";
+                    let filter = format!("pt.workspace_id = ?1 AND d.organisation_id = ?2 AND d.kind = 'order' AND d.status = 'confirmed' AND {view}");
+                    let parts_where = format!("{joins} WHERE {filter}");
+                    let args = params![ws, acc.org];
+                    let parts: Vec<(PartInfo, Option<String>, Option<String>, bool)> = c
                         .prepare(&format!(
-                            "SELECT pt.id, pt.doc_id, pt.workspace_id, pt.party_id, p.name, d.kind, d.status, d.fy, d.number, d.revision, d.doc_date, d.salesperson_id
-                             FROM sales_doc_part pt JOIN party p ON p.id = pt.party_id JOIN sales_doc d ON d.id = pt.doc_id
-                             WHERE pt.workspace_id = ?1 AND d.organisation_id = ?2 AND d.kind = 'order' AND d.status = 'confirmed' AND {}
-                             ORDER BY d.doc_date, d.fy, d.number",
-                            ps.sql()
+                            "SELECT pt.id, pt.doc_id, pt.workspace_id, pt.party_id, p.name, d.kind, d.status, d.fy, d.number, d.revision, d.doc_date,
+                                    d.salesperson_id, u.display_name, p.address, p.city, p.pincode, {create}
+                             {joins} LEFT JOIN app_user u ON u.id = d.salesperson_id WHERE {filter} ORDER BY d.doc_date, d.fy, d.number"
                         ))?
-                        .query_map(params![ws, acc.org], part_row)?
+                        .query_map(args, |r| Ok((part_row(r)?, r.get(12)?, join_address(r.get(13)?, r.get(14)?, r.get(15)?), r.get(16)?)))?
                         .collect::<rusqlite::Result<_>>()?;
-                    let can_create = co.ctx.perms.allows("dispatch", "create");
-                    for p in parts {
+                    if parts.is_empty() {
+                        continue;
+                    }
+                    // Lines, what dispatches hold, and live invoice links of all those parts: one query each.
+                    let mut lines: HashMap<String, Vec<PLine>> = HashMap::new();
+                    c.prepare(&format!(
+                        "SELECT l.part_id, l.id, l.line_no, l.product_id, pr.name, i.name, i.closing_qty, l.unit, l.qty, l.free_qty
+                         FROM sales_line l JOIN product pr ON pr.id = l.product_id
+                         LEFT JOIN tally_stock_item i ON i.workspace_id = pr.workspace_id AND i.guid = pr.tally_item_guid AND i.deleted_in_tally = 0
+                         WHERE l.part_id IN (SELECT pt.id {parts_where}) ORDER BY l.line_no"
+                    ))?
+                    .query_map(args, |r| {
+                        Ok((r.get::<_, String>(0)?, PLine {
+                            id: r.get(1)?, line_no: r.get(2)?, product_id: r.get(3)?, product_name: r.get(4)?, item: r.get(5)?,
+                            closing: r.get(6)?, unit: r.get(7)?, qty: r.get(8)?, free_qty: r.get(9)?,
+                        }))
+                    })?
+                    .try_for_each(|x| x.map(|(p, l)| lines.entry(p).or_default().push(l)))?;
+                    let mut held: HashMap<String, Qtys> = HashMap::new();
+                    c.prepare(&format!(
+                        "SELECT dl.sales_line_id, ds.status, SUM(dl.qty) FROM dispatch_line dl JOIN dispatch ds ON ds.id = dl.dispatch_id
+                         WHERE ds.part_id IN (SELECT pt.id {parts_where}) GROUP BY dl.sales_line_id, ds.status"
+                    ))?
+                    .query_map(args, |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?
+                    .try_for_each(|x| x.map(|(line, status, n)| add_held(held.entry(line).or_default(), &status, n)))?;
+                    let mut invoices: HashMap<String, Vec<Option<String>>> = HashMap::new();
+                    c.prepare(&format!(
+                        "SELECT k.part_id, v.number FROM sales_voucher_link k
+                         JOIN tally_voucher v ON v.workspace_id = k.workspace_id AND v.guid = k.voucher_guid AND v.deleted_in_tally = 0 AND v.is_cancelled = 0
+                         WHERE k.status = 'confirmed' AND k.part_id IN (SELECT pt.id {parts_where}) ORDER BY v.vdate, k.decided_at"
+                    ))?
+                    .query_map(args, |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?
+                    .try_for_each(|x| x.map(|(p, n)| invoices.entry(p).or_default().push(n)))?;
+
+                    for (p, sp_name, ship_to, can_create) in parts {
                         if let Some(t) = &needle
                             && !p.party_name.to_lowercase().contains(t.as_str())
                             && !p.doc_label.to_lowercase().contains(t.as_str())
                         {
                             continue;
                         }
-                        let (made, numbers) = tally_invoice(c, &p.id)?;
+                        let inv = invoices.remove(&p.id);
+                        let made = inv.is_some();
                         if invoiced.is_some_and(|want| want != made) {
                             continue;
                         }
-                        let held = line_qtys(c, &p.id, None)?;
-                        let mut lines = Vec::new();
-                        for l in part_lines(c, &p.id)? {
+                        let mut rows = Vec::new();
+                        for l in lines.remove(&p.id).unwrap_or_default() {
                             let x = held.get(&l.id).copied().unwrap_or_default();
                             let left = l.ordered() - x.held();
                             if left <= 0 {
                                 continue;
                             }
-                            lines.push(json!({
+                            rows.push(json!({
                                 "sales_line_id": l.id,
                                 "line_no": l.line_no,
                                 "product": l.product(),
@@ -921,7 +980,7 @@ pub async fn ready(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<Re
                                 "free_stock": stock.free(c, ws, &l.product_id, l.closing)?,
                             }));
                         }
-                        if lines.is_empty() {
+                        if rows.is_empty() {
                             continue;
                         }
                         out.push(json!({
@@ -929,20 +988,22 @@ pub async fn ready(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<Re
                             "order": { "id": p.doc_id, "label": p.doc_label, "doc_date": p.doc_date },
                             "company": { "id": ws, "name": co.name },
                             "party": { "id": p.party_id, "name": p.party_name },
-                            "salesperson": person(c, p.salesperson_id.as_deref())?,
-                            "ship_to": party_address(c, &p.party_id)?,
+                            "salesperson": p.salesperson_id.as_ref().map(|id| json!({ "id": id, "name": sp_name })),
+                            "ship_to": ship_to,
                             "tally_invoice_made": made,
-                            "tally_invoice_numbers": numbers,
-                            "can_create": can_create && acc.allows(c, ws, &p.party_id, "dispatch", "create")?,
-                            "lines": lines,
+                            "tally_invoice_numbers": inv.unwrap_or_default().into_iter().flatten().collect::<Vec<_>>(),
+                            "can_create": can_create,
+                            "lines": rows,
                         }));
                     }
                 }
                 out.sort_by(|a, b| {
                     a["order"]["doc_date"].as_str().cmp(&b["order"]["doc_date"].as_str()).then(a["order"]["label"].as_str().cmp(&b["order"]["label"].as_str()))
                 });
+                let truncated = out.len() > MAX_READY;
+                out.truncate(MAX_READY);
                 let can_create = acc.cos.iter().any(|co| co.ctx.perms.allows("dispatch", "create"));
-                Ok(Json(json!({ "parts": out, "can_create": can_create })))
+                Ok(Json(json!({ "parts": out, "truncated": truncated, "can_create": can_create })))
             })
         })
         .await
@@ -957,6 +1018,46 @@ pub struct ListQuery {
     to: Option<String>,
     q: Option<String>,
     workspace_id: Option<String>,
+}
+
+/// What a search on the dispatch list means.
+#[derive(Debug, PartialEq)]
+enum Search {
+    /// DS/26-27/0012: that dispatch.
+    Dispatch(String, i64),
+    /// SO/26-27/0012: dispatches of that order.
+    Order(String, i64),
+    /// 12: a dispatch or order with that number, or text containing it (LIKE pattern).
+    Number(i64, String),
+    /// Party name, LR or vehicle number containing it (LIKE pattern, escaped).
+    Text(String),
+}
+
+fn like_pattern(t: &str) -> String {
+    let esc = t.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+    format!("%{esc}%")
+}
+
+fn parse_search(q: &str) -> Search {
+    let t = q.trim();
+    let number = |s: &str| (!s.is_empty() && s.len() <= 9 && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<i64>().ok()).flatten();
+    let fy = |s: &str| s.len() == 5 && s.as_bytes()[2] == b'-' && s.bytes().enumerate().all(|(i, b)| i == 2 || b.is_ascii_digit());
+    let bits: Vec<&str> = t.split('/').collect();
+    if let [kind, y, n] = bits.as_slice()
+        && fy(y)
+        && let Some(n) = number(n)
+    {
+        if kind.eq_ignore_ascii_case("DS") {
+            return Search::Dispatch(y.to_string(), n);
+        }
+        if kind.eq_ignore_ascii_case("SO") {
+            return Search::Order(y.to_string(), n);
+        }
+    }
+    match number(t) {
+        Some(n) => Search::Number(n, like_pattern(t)),
+        None => Search::Text(like_pattern(t)),
+    }
 }
 
 pub async fn list(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<ListQuery>) -> ApiResult<Json<Value>> {
@@ -990,12 +1091,14 @@ pub async fn list(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<Lis
                 if let Some(w) = q.workspace_id.clone().filter(|w| !w.is_empty()) {
                     arg(w, &mut cond, "ds.workspace_id = ?");
                 }
-                if let Some(t) = q.q.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-                    let digits: String = t.rsplit('/').next().unwrap_or("").chars().take_while(char::is_ascii_digit).collect();
-                    let n = digits.parse::<i64>().unwrap_or(-1);
-                    let t = t.replace(['%', '_'], "");
-                    // Every `?` here becomes the same parameter.
-                    arg(format!("%{t}%"), &mut cond, &format!("(ds.number = {n} OR d.number = {n} OR p.name LIKE ? OR ds.lr_no LIKE ? OR ds.vehicle_no LIKE ?)"));
+                // Every `?` in one call becomes the same parameter.
+                const TEXT: &str = "p.name LIKE ? ESCAPE '\\' OR ds.lr_no LIKE ? ESCAPE '\\' OR ds.vehicle_no LIKE ? ESCAPE '\\'";
+                match q.q.as_deref().map(parse_search) {
+                    None => {}
+                    Some(Search::Dispatch(fy, n)) => arg(fy, &mut cond, &format!("(ds.fy = ? AND ds.number = {n})")),
+                    Some(Search::Order(fy, n)) => arg(fy, &mut cond, &format!("(d.kind = 'order' AND d.fy = ? AND d.number = {n})")),
+                    Some(Search::Number(n, like)) => arg(like, &mut cond, &format!("(ds.number = {n} OR d.number = {n} OR {TEXT})")),
+                    Some(Search::Text(like)) => arg(like, &mut cond, &format!("({TEXT})")),
                 }
                 let sql = format!(
                     "{DS_SELECT} WHERE {} ORDER BY COALESCE(ds.dispatch_date, ds.planned_date) DESC, ds.created_at DESC LIMIT {MAX_LIST}",
@@ -1093,8 +1196,35 @@ pub struct CreateInput {
     notes: Option<String>,
 }
 
+/// The lines a dispatch was created with, from its audit entry, sorted.
+fn created_lines(c: &Connection, id: &str) -> rusqlite::Result<Vec<(String, i64)>> {
+    let detail: Option<String> = c
+        .query_row(
+            "SELECT detail FROM audit_log WHERE entity_type = 'dispatch' AND entity_id = ?1 AND action = 'dispatch.created' ORDER BY seq LIMIT 1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let v: Value = detail.and_then(|d| serde_json::from_str(&d).ok()).unwrap_or(Value::Null);
+    let mut out: Vec<(String, i64)> = v["lines"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|l| Some((l["sales_line_id"].as_str()?.to_string(), l["qty"].as_i64()?))).collect())
+        .unwrap_or_default();
+    out.sort();
+    Ok(out)
+}
+
+fn sorted_lines(lines: &[LineIn]) -> Vec<(String, i64)> {
+    let mut out: Vec<(String, i64)> = lines.iter().map(|l| (l.sales_line_id.clone(), l.qty)).collect();
+    out.sort();
+    out
+}
+
 pub async fn create(State(state): State<AppState>, ctx: WsCtx, Json(b): Json<CreateInput>) -> ApiResult<Json<Value>> {
     let id = client_id(&b.id)?;
+    if RESERVED_IDS.iter().any(|w| id.eq_ignore_ascii_case(w)) {
+        return Err(ApiError::BadRequest("the ID made on this device is not valid".into()));
+    }
     let planned = date_opt(&b.planned_date)?;
     let vehicle = text(&b.vehicle_no, 30)?;
     let ship_to = text(&b.ship_to, 500)?;
@@ -1106,23 +1236,27 @@ pub async fn create(State(state): State<AppState>, ctx: WsCtx, Json(b): Json<Cre
         .db(move |s| {
             s.store.write(|tx| {
                 let acc = Access::load(tx, &ctx)?;
-                // Sent again by a device that did not hear the answer: the same dispatch, once.
-                let found: Option<(String, String)> =
-                    tx.query_row("SELECT created_by, organisation_id FROM dispatch WHERE id = ?1", [&id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-                if let Some((owner, org)) = found {
-                    if owner == acc.me && org == acc.org
-                        && let Ok(v) = full(tx, &acc, &id)
-                    {
-                        return Ok(Json(v));
-                    }
-                    return Err(ApiError::Conflict("this ID is already used".into()));
-                }
+                // The part and the right to dispatch it come first, so an ID says nothing to
+                // someone who could not create this dispatch anyway.
                 let p = load_part(tx, &acc.org, &b.part_id)?.ok_or(ApiError::NotFound)?;
                 if !acc.allows(tx, &p.ws, &p.party_id, "dispatch", "view")? {
                     return Err(ApiError::NotFound);
                 }
                 if !acc.allows(tx, &p.ws, &p.party_id, "dispatch", "create")? {
                     return Err(ApiError::Forbidden);
+                }
+                // Sent again by a device that did not hear the answer: the same dispatch, once,
+                // to the person who made it, for the same part and lines. Anything else is refused.
+                let found: Option<(String, String, String)> = tx
+                    .query_row("SELECT created_by, organisation_id, part_id FROM dispatch WHERE id = ?1", [&id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .optional()?;
+                if let Some((owner, org, part)) = found {
+                    if owner == acc.me && org == acc.org && part == p.id && created_lines(tx, &id)? == sorted_lines(&b.lines)
+                        && let Ok(v) = full(tx, &acc, &id)
+                    {
+                        return Ok(Json(v));
+                    }
+                    return Err(ApiError::Conflict("this ID is already used".into()));
                 }
                 if p.doc_kind != "order" || p.doc_status != "confirmed" {
                     return Err(ApiError::Conflict(format!("only a confirmed order can be dispatched; this {} is {}", p.doc_kind, p.doc_status)));
@@ -1151,7 +1285,8 @@ pub async fn create(State(state): State<AppState>, ctx: WsCtx, Json(b): Json<Cre
                 insert_lines(tx, &id, &lines)?;
                 acc.audit(tx, &p.ws, "dispatch.created", "dispatch", &id, json!({
                     "label": label(&fy, number), "order": p.doc_label, "doc_id": p.doc_id, "part_id": p.id, "status": "planned",
-                    "planned_date": planned, "lines": lines.len(),
+                    "planned_date": planned, "ship_to": ship_to, "transporter_id": transporter, "vehicle_no": vehicle,
+                    "lines": lines.iter().map(|(l, q)| json!({ "sales_line_id": l, "qty": q })).collect::<Vec<_>>(),
                 }))?;
                 Ok(Json(full(tx, &acc, &id)?))
             })
@@ -1234,6 +1369,28 @@ impl Shipping {
         out
     }
 
+    /// Old and new values of the fields that differ, for the audit log. Freight is recorded here
+    /// too; the history shown to viewers leaves it out.
+    fn diff(&self, old: &Shipping) -> (Value, Value) {
+        let (mut was, mut now) = (serde_json::Map::new(), serde_json::Map::new());
+        macro_rules! cmp {
+            ($($f:ident),*) => { $( if self.$f != old.$f {
+                was.insert(stringify!($f).into(), json!(old.$f));
+                now.insert(stringify!($f).into(), json!(self.$f));
+            } )* };
+        }
+        cmp!(planned_date, dispatch_date, transporter_id, vehicle_no, lr_no, lr_date, freight_paise, freight_paid_by, packages, weight_note, ship_to, notes);
+        (Value::Object(was), Value::Object(now))
+    }
+
+    /// Put the changes (names, old and new values) into an audit detail.
+    fn record(&self, old: &Shipping, detail: &mut Value) {
+        let (was, now) = self.diff(old);
+        detail["changed"] = json!(self.changed(old));
+        detail["old"] = was;
+        detail["new"] = now;
+    }
+
     fn validate(&self, c: &Connection, ws: &str, old_transporter: Option<&str>) -> ApiResult<()> {
         if let Some(f) = self.freight_paise
             && !(0..=MAX_FREIGHT).contains(&f)
@@ -1312,10 +1469,13 @@ pub async fn update(State(state): State<AppState>, ctx: WsCtx, Path((_ws, id)): 
                 if !d.open() {
                     return Err(ApiError::Conflict(format!("this dispatch is {} and can no longer be changed", d.status)));
                 }
+                // Only the "dispatch" action sets the dispatch date.
+                if b.dispatch_date.is_some() {
+                    return Err(ApiError::BadRequest("the dispatch date is set when the goods go out".into()));
+                }
                 let old = Shipping::of(&d);
                 let mut new = old.clone();
                 set_date(&mut new.planned_date, &b.planned_date)?;
-                set_date(&mut new.dispatch_date, &b.dispatch_date)?;
                 if let Some(t) = &b.transporter_id {
                     new.transporter_id = t.clone().filter(|t| !t.is_empty());
                 }
@@ -1341,10 +1501,14 @@ pub async fn update(State(state): State<AppState>, ctx: WsCtx, Path((_ws, id)): 
                     planned_window(p)?;
                 }
                 let now = now_ms();
-                let mut detail = json!({ "changed": new.changed(&old), "lines_replaced": b.lines.is_some() });
+                let mut detail = json!({ "label": d.label(), "lines_replaced": b.lines.is_some() });
+                new.record(&old, &mut detail);
                 if let Some(lines_in) = &b.lines {
                     if d.status != "planned" {
                         return Err(ApiError::Conflict("lines can change only while the dispatch is planned".into()));
+                    }
+                    if d.part.doc_status != "confirmed" {
+                        return Err(ApiError::Conflict(format!("the order is {}; its dispatch lines can no longer change", d.part.doc_status)));
                     }
                     let lines = clean_lines(tx, &d.part_id, Some(&d.id), lines_in)?;
                     // The lines being replaced, kept in the audit log (not shown to viewers).
@@ -1353,6 +1517,7 @@ pub async fn update(State(state): State<AppState>, ctx: WsCtx, Path((_ws, id)): 
                         .query_map([&d.id], |r| Ok(json!({ "id": r.get::<_, String>(0)?, "sales_line_id": r.get::<_, String>(1)?, "qty": r.get::<_, i64>(2)? })))?
                         .collect::<rusqlite::Result<_>>()?;
                     detail["old_lines"] = json!(old_lines);
+                    detail["new_lines"] = json!(lines.iter().map(|(l, q)| json!({ "sales_line_id": l, "qty": q })).collect::<Vec<_>>());
                     tx.execute("DELETE FROM dispatch_line WHERE dispatch_id = ?1", [&d.id])?;
                     insert_lines(tx, &d.id, &lines)?;
                 }
@@ -1474,7 +1639,7 @@ pub async fn action(
                         detail["lr_no"] = json!(new.lr_no);
                         detail["vehicle_no"] = json!(new.vehicle_no);
                         detail["note"] = json!(note);
-                        detail["changed"] = json!(new.changed(&old));
+                        new.record(&old, &mut detail);
                         "dispatched"
                     }
                     "deliver" => {
@@ -1538,7 +1703,9 @@ pub struct PickQuery {
 /// day) or for chosen dispatches.
 pub async fn picklist(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<PickQuery>) -> ApiResult<Json<Value>> {
     let date = date_opt(&q.date)?;
-    let ids: Vec<String> = q.ids.as_deref().unwrap_or("").split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect();
+    let mut seen = HashSet::new();
+    let ids: Vec<String> =
+        q.ids.as_deref().unwrap_or("").split(',').map(str::trim).filter(|s| !s.is_empty() && seen.insert(*s)).map(String::from).collect();
     if date.is_none() && ids.is_empty() {
         return Err(ApiError::BadRequest("choose a date or the dispatches".into()));
     }
@@ -1628,6 +1795,16 @@ pub async fn picklist(State(state): State<AppState>, ctx: WsCtx, Query(q): Query
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn searches_read_labels_numbers_and_text() {
+        assert_eq!(parse_search("DS/26-27/0012"), Search::Dispatch("26-27".into(), 12));
+        assert_eq!(parse_search(" so/26-27/7 "), Search::Order("26-27".into(), 7));
+        assert_eq!(parse_search("12"), Search::Number(12, "%12%".into()));
+        assert_eq!(parse_search("50%_off"), Search::Text("%50\\%\\_off%".into()));
+        assert_eq!(parse_search("DS/2627/1"), Search::Text("%DS/2627/1%".into()));
+        assert_eq!(parse_search("XX/26-27/1"), Search::Text("%XX/26-27/1%".into()));
+    }
 
     #[test]
     fn labels_and_quantities_read_plainly() {

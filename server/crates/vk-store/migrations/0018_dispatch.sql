@@ -82,6 +82,7 @@ CREATE TABLE dispatch (
 );
 CREATE INDEX ix_dispatch_ws ON dispatch(workspace_id, status, planned_date);
 CREATE INDEX ix_dispatch_part ON dispatch(part_id);
+CREATE INDEX ix_dispatch_doc ON dispatch(doc_id);
 CREATE INDEX ix_dispatch_org ON dispatch(organisation_id, status);
 
 -- What a dispatch carries: lines of its part, in thousandths of the unit. The server checks the

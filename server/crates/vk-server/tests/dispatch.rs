@@ -821,3 +821,262 @@ async fn the_order_list_shows_each_orders_own_dispatch_progress() {
     assert_eq!(row["dispatch_progress"], "dispatched");
     nothing_pushed(b, &[&b.tally]);
 }
+
+#[tokio::test]
+async fn lines_freeze_once_the_order_is_closed() {
+    let s = shop().await;
+    let b = &s.b;
+    let (o, part) = confirmed(b, &s.lakshmi, vec![ln(&s.fan, 3000)]).await;
+    let fan = line_id(&o, 0);
+    let a = ok_plan(b, &b.owner, &part, vec![dl(&fan, 1000)]).await;
+    assert_eq!(a["can"]["edit_lines"], true);
+    let (_, od) = b.get(&format!("/sales/docs/{}", id(&o)), &b.owner).await;
+    let (st, v) = b.post(&format!("/sales/docs/{}/close", id(&o)), &b.owner, json!({ "version": od["version"] })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (_, a) = b.get(&format!("/dispatch/{}", id(&a)), &b.owner).await;
+    assert_eq!((a["status"].as_str(), a["can"]["edit_lines"].as_bool(), a["can"]["edit"].as_bool()), (Some("planned"), Some(false), Some(true)), "{a}");
+    let (st, v) = b.patch(&format!("/dispatch/{}", id(&a)), &b.owner, json!({ "version": a["version"], "lines": [dl(&fan, 500)] })).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    // Other details still change, and the dispatch can still go out.
+    let (st, a2) = b.patch(&format!("/dispatch/{}", id(&a)), &b.owner, json!({ "version": a["version"], "lr_no": "LR-1" })).await;
+    assert_eq!(st, StatusCode::OK, "{a2}");
+    assert_eq!(a2["lines"][0]["this_qty"], 1000);
+    ok_act(b, &b.owner, &id(&a), "dispatch", json!({ "dispatch_date": today() })).await;
+    nothing_pushed(b, &[&b.tally]);
+}
+
+#[tokio::test]
+async fn order_progress_counts_only_the_parts_a_viewer_sees() {
+    let s = shop().await;
+    let b = &s.b;
+    let (vam, bolt, shree, t2, _pc2) = two_companies(&s).await;
+    let (st, o) = b
+        .post("/sales/docs", &b.owner, json!({ "kind": "order", "submit": true, "parts": [
+            { "workspace_id": b.ws, "party_id": s.lakshmi, "lines": [ln(&s.fan, 1000)] },
+            { "workspace_id": vam, "party_id": shree, "lines": [ln(&bolt, 6000)] },
+        ] }))
+        .await;
+    assert_eq!((st, o["status"].as_str()), (StatusCode::OK, Some("confirmed")), "{o}");
+    let oid = id(&o);
+    let (demo_part, vam_part) = (o["parts"][0]["id"].as_str().unwrap().to_string(), o["parts"][1]["id"].as_str().unwrap().to_string());
+    let (fan_line, bolt_line) = (o["parts"][0]["lines"][0]["id"].as_str().unwrap().to_string(), o["parts"][1]["lines"][0]["id"].as_str().unwrap().to_string());
+    let (_, acct) = b.member("acct", "Ravi Accountant", "accountant").await;
+    let progress = |token: String| {
+        let oid = oid.clone();
+        async move {
+            let (_, d) = b.get(&format!("/sales/docs/{oid}"), &token).await;
+            let (_, l) = b.get("/sales/docs?kind=order", &token).await;
+            let row = l["docs"].as_array().unwrap().iter().find(|r| r["id"] == oid.as_str()).unwrap().clone();
+            assert_eq!(row["dispatch_progress"], d["dispatch_progress"], "list and detail agree");
+            (d["hidden_parts"].as_i64().unwrap(), d["dispatch_progress"].as_str().unwrap().to_string())
+        }
+    };
+    // Vamana's part fully out, Demo's not: the owner sees part of the order out; a Demo
+    // accountant, who sees only the Demo part, sees nothing out (and learns nothing of Vamana).
+    let v = ok_plan(b, &b.owner, &vam_part, vec![dl(&bolt_line, 6000)]).await;
+    ok_act(b, &b.owner, &id(&v), "dispatch", json!({ "dispatch_date": today() })).await;
+    assert_eq!(progress(b.owner.clone()).await, (0, "partly_dispatched".into()));
+    assert_eq!(progress(acct.clone()).await, (1, "not_dispatched".into()));
+    // Demo's part out too, Vamana's brought back: the accountant now sees it all out.
+    let d = ok_plan(b, &b.owner, &demo_part, vec![dl(&fan_line, 1000)]).await;
+    ok_act(b, &b.owner, &id(&d), "dispatch", json!({ "dispatch_date": today() })).await;
+    ok_act(b, &b.owner, &id(&v), "return", json!({ "reason": "Wrong address" })).await;
+    assert_eq!(progress(b.owner.clone()).await, (0, "partly_dispatched".into()));
+    assert_eq!(progress(acct.clone()).await, (1, "dispatched".into()));
+    nothing_pushed(b, &[&b.tally, &t2]);
+}
+
+#[tokio::test]
+async fn cancelling_an_order_checks_the_right_first() {
+    let s = shop().await;
+    let b = &s.b;
+    let (spid, sp) = b.member("sunil", "Sunil Sales", "salesperson").await;
+    b.patch(&format!("/parties/{}", s.lakshmi), &b.owner, json!({ "salesperson_id": spid })).await;
+    let (o, part) = confirmed(b, &s.lakshmi, vec![ln(&s.fan, 1000)]).await;
+    ok_plan(b, &b.owner, &part, vec![dl(&line_id(&o, 0), 1000)]).await;
+    // Sunil sees the confirmed order but may not cancel it: 403, not the dispatches refusal.
+    let (st, v) = b.post(&format!("/sales/docs/{}/cancel", id(&o)), &sp, json!({ "reason": "x" })).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+    assert_ne!(v["error"], "dispatches_active");
+    let (st, v) = b.post(&format!("/sales/docs/{}/cancel", id(&o)), &b.owner, json!({ "reason": "x" })).await;
+    assert_eq!((st, v["error"].as_str()), (StatusCode::CONFLICT, Some("dispatches_active")));
+}
+
+#[tokio::test]
+async fn client_ids_are_kept_once_for_the_same_person_part_and_lines() {
+    let s = shop().await;
+    let b = &s.b;
+    let (_, store) = b.member("gopal", "Gopal Stores", "warehouse_staff").await;
+    let (_, store2) = b.member("hari", "Hari Stores", "warehouse_staff").await;
+    let (_, acct) = b.member("acct", "Ravi Accountant", "accountant").await;
+    let (o, part) = confirmed(b, &s.lakshmi, vec![ln(&s.fan, 3000), ln(&s.bulb, 10_000)]).await;
+    let (o2, part2) = confirmed(b, &s.lakshmi, vec![ln(&s.fan, 1000)]).await;
+    let (fan, bulb) = (line_id(&o, 0), line_id(&o, 1));
+    for word in ["picklist", "transporters", "Transporters"] {
+        let (st, v) = b.post("/dispatch", &store, json!({ "id": word, "part_id": part, "lines": [dl(&fan, 1000)] })).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{word}: {v}");
+    }
+    let body = json!({ "id": "gopal-phone-00001", "part_id": part, "lines": [dl(&fan, 1000), dl(&bulb, 2000)] });
+    let first = b.post("/dispatch", &store, body.clone()).await.1;
+    assert!(first["id"].is_string(), "{first}");
+    // The same lines in another order: still the same dispatch.
+    let (st, again) = b.post("/dispatch", &store, json!({ "id": "gopal-phone-00001", "part_id": part, "lines": [dl(&bulb, 2000), dl(&fan, 1000)] })).await;
+    assert_eq!((st, again["id"].clone()), (StatusCode::OK, first["id"].clone()));
+    // Different lines, a different part, or someone else: refused.
+    let (st, _) = b.post("/dispatch", &store, json!({ "id": "gopal-phone-00001", "part_id": part, "lines": [dl(&fan, 1000)] })).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let (st, _) = b.post("/dispatch", &store, json!({ "id": "gopal-phone-00001", "part_id": part2, "lines": [dl(&line_id(&o2, 0), 1000)] })).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let (st, _) = b.post("/dispatch", &store2, body.clone()).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    // Without the right to create, the ID is not even looked at.
+    let (st, _) = b.post("/dispatch", &acct, body).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    // Changing the lines later does not change what a resend is compared with.
+    let (st, _) = b.patch(&format!("/dispatch/{}", id(&first)), &store, json!({ "version": first["version"], "lines": [dl(&fan, 500)] })).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, again) = b.post("/dispatch", &store, json!({ "id": "gopal-phone-00001", "part_id": part, "lines": [dl(&fan, 1000), dl(&bulb, 2000)] })).await;
+    assert_eq!((st, again["lines"][0]["this_qty"].clone()), (StatusCode::OK, json!(500)));
+    let n: i64 = b.h.state.0.store.read(|c| c.query_row("SELECT COUNT(*) FROM dispatch", [], |r| r.get(0))).unwrap();
+    assert_eq!(n, 1);
+}
+
+#[tokio::test]
+async fn the_audit_keeps_old_and_new_values_and_the_history_leaves_freight_out() {
+    let s = shop().await;
+    let b = &s.b;
+    let (o, part) = confirmed(b, &s.lakshmi, vec![ln(&s.fan, 3000)]).await;
+    let fan = line_id(&o, 0);
+    let (_, t1) = b.post("/dispatch/transporters", &b.owner, json!({ "name": "VRL" })).await;
+    let (_, t2) = b.post("/dispatch/transporters", &b.owner, json!({ "name": "SRS" })).await;
+    let a = ok_plan(b, &b.owner, &part, vec![dl(&fan, 1000)]).await;
+    let aid = id(&a);
+    let (st, a) = b.patch(&format!("/dispatch/{aid}"), &b.owner, json!({ "version": a["version"], "ship_to": "Godown 2", "transporter_id": t1["id"],
+        "vehicle_no": "KA-1", "lr_no": "L-1", "lr_date": today(), "planned_date": days_ago(1), "packages": 4, "freight_paise": 90_000, "freight_paid_by": "us" })).await;
+    assert_eq!(st, StatusCode::OK, "{a}");
+    ok_act(b, &b.owner, &aid, "dispatch", json!({ "dispatch_date": today(), "transporter_id": t2["id"], "freight_paise": 95_000 })).await;
+    let audit: Vec<(String, Value)> = b.h.state.0.store.read(|c| {
+        let mut st = c.prepare("SELECT action, detail FROM audit_log WHERE entity_type = 'dispatch' AND entity_id = ?1 ORDER BY seq")?;
+        st.query_map([&aid], |r| Ok((r.get::<_, String>(0)?, serde_json::from_str::<Value>(&r.get::<_, String>(1)?).unwrap())))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+    }).unwrap();
+    let get = |a: &str| audit.iter().find(|x| x.0 == a).unwrap().1.clone();
+    assert_eq!(get("dispatch.created")["lines"], json!([{ "sales_line_id": fan, "qty": 1000 }]));
+    let ch = get("dispatch.changed");
+    assert_eq!(ch["old"]["ship_to"], Value::Null);
+    assert_eq!(ch["new"]["ship_to"], "Godown 2");
+    assert_eq!((ch["old"]["planned_date"].as_str(), ch["new"]["planned_date"].as_str()), (Some(today().as_str()), Some(days_ago(1).as_str())));
+    assert_eq!((ch["new"]["transporter_id"].clone(), ch["new"]["packages"].clone()), (t1["id"].clone(), json!(4)));
+    assert_eq!((ch["new"]["vehicle_no"].as_str(), ch["new"]["lr_no"].as_str(), ch["new"]["lr_date"].as_str()), (Some("KA-1"), Some("L-1"), Some(today().as_str())));
+    assert_eq!((ch["old"]["freight_paise"].clone(), ch["new"]["freight_paise"].clone()), (Value::Null, json!(90_000)), "freight is in the audit log");
+    let dp = get("dispatch.dispatched");
+    assert_eq!((dp["old"]["transporter_id"].clone(), dp["new"]["transporter_id"].clone()), (t1["id"].clone(), t2["id"].clone()));
+    assert_eq!((dp["old"]["dispatch_date"].clone(), dp["new"]["dispatch_date"].as_str()), (Value::Null, Some(today().as_str())));
+    assert_eq!((dp["old"]["freight_paise"].clone(), dp["new"]["freight_paise"].clone()), (json!(90_000), json!(95_000)));
+    // The history shown on the dispatch has the values but not freight.
+    let (_, d) = b.get(&format!("/dispatch/{aid}"), &b.owner).await;
+    let shown = serde_json::to_string(&d["history"]).unwrap();
+    assert!(!shown.contains("freight_paise") && !shown.contains("90000") && !shown.contains("95000"), "{shown}");
+    let h = d["history"].as_array().unwrap().iter().find(|h| h["action"] == "dispatch.changed").unwrap();
+    assert_eq!(h["detail"]["new"]["ship_to"], "Godown 2");
+    assert!(h["detail"]["changed"].as_array().unwrap().contains(&json!("freight")), "{h}");
+}
+
+#[tokio::test]
+async fn patch_never_sets_the_dispatch_date_and_searches_and_pick_ids_behave() {
+    let s = shop().await;
+    let b = &s.b;
+    let (o, part) = confirmed(b, &s.lakshmi, vec![ln(&s.fan, 3000)]).await;
+    let (o2, part2) = confirmed(b, &s.ganesh, vec![ln(&s.fan, 1000)]).await;
+    let a = ok_plan(b, &b.owner, &part, vec![dl(&line_id(&o, 0), 1000)]).await;
+    let (st, v) = b.patch(&format!("/dispatch/{}", id(&a)), &b.owner, json!({ "version": a["version"], "dispatch_date": today() })).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    let (_, a) = b.get(&format!("/dispatch/{}", id(&a)), &b.owner).await;
+    assert_eq!(a["dispatch_date"], Value::Null);
+    let (st, _) = b.patch(&format!("/dispatch/{}", id(&a)), &b.owner, json!({ "version": a["version"], "dispatch_date": null })).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    // DS/... finds that dispatch; SO/... the order's dispatches; a bare number either.
+    let bb = ok_plan(b, &b.owner, &part2, vec![dl(&line_id(&o2, 0), 1000)]).await;
+    let (_, by_ds) = b.get(&format!("/dispatch?q=DS/{}/0002", fy()), &b.owner).await;
+    let ids = |v: &Value| v["dispatches"].as_array().unwrap().iter().map(|d| d["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(ids(&by_ds), vec![id(&bb)]);
+    let (_, by_so) = b.get(&format!("/dispatch?q=SO/{}/0001", fy()), &b.owner).await;
+    assert_eq!(ids(&by_so), vec![id(&a)]);
+    let (_, wrong_year) = b.get("/dispatch?q=DS/19-20/0002", &b.owner).await;
+    assert!(ids(&wrong_year).is_empty());
+    // DS/../0003 is on SO/../0001: "1" finds it by its order, "3" by its own number.
+    let c = ok_plan(b, &b.owner, &part, vec![dl(&line_id(&o, 0), 500)]).await;
+    let sorted = |mut v: Vec<String>| {
+        v.sort();
+        v
+    };
+    let (_, bare) = b.get("/dispatch?q=1", &b.owner).await;
+    assert_eq!(sorted(ids(&bare)), sorted(vec![id(&a), id(&c)]));
+    let (_, bare) = b.get("/dispatch?q=3", &b.owner).await;
+    assert_eq!(ids(&bare), vec![id(&c)]);
+    let (_, pct) = b.get("/dispatch?q=%25", &b.owner).await;
+    assert!(ids(&pct).is_empty(), "a % is a literal");
+    let (_, name) = b.get("/dispatch?q=ganesh", &b.owner).await;
+    assert_eq!(ids(&name), vec![id(&bb)]);
+    // The same dispatch twice in a pick list is listed once.
+    let (st, pick) = b.get(&format!("/dispatch/picklist?ids={0},{0},{1}", id(&a), id(&bb)), &b.owner).await;
+    assert_eq!(st, StatusCode::OK, "{pick}");
+    assert_eq!(pick["dispatches"].as_array().unwrap().len(), 2, "{pick}");
+    let fan = pick["totals"].as_array().unwrap().iter().find(|t| t["product"]["name"] == "Ceiling Fan").unwrap();
+    assert_eq!(fan["qty"], 2000);
+    let (_, r) = b.get("/dispatch/ready", &b.owner).await;
+    assert_eq!(r["truncated"], false);
+}
+
+#[tokio::test]
+async fn another_companys_transporter_and_another_organisation_are_refused() {
+    let s = shop().await;
+    let b = &s.b;
+    let (o, part) = confirmed(b, &s.lakshmi, vec![ln(&s.fan, 2000)]).await;
+    let a = ok_plan(b, &b.owner, &part, vec![dl(&line_id(&o, 0), 1000)]).await;
+    let (_, mine) = b.post("/dispatch/transporters", &b.owner, json!({ "name": "VRL" })).await;
+    // A second business in the same organisation, with its own transporter.
+    let (st, w) = b.h.post("/workspaces", Some(&b.owner), json!({ "name": "Other Business" })).await;
+    assert_eq!(st, StatusCode::OK, "{w}");
+    let other = w["id"].as_str().unwrap().to_string();
+    let (st, theirs) = b.post("/dispatch/transporters", &b.owner, json!({ "workspace_id": other, "name": "Far Away Roadways" })).await;
+    assert_eq!(st, StatusCode::OK, "{theirs}");
+    let (st, v) = act(b, &b.owner, &id(&a), "dispatch", json!({ "dispatch_date": today(), "transporter_id": theirs["id"] })).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    let (_, still) = b.get(&format!("/dispatch/{}", id(&a)), &b.owner).await;
+    assert_eq!(still["status"], "planned");
+
+    // Now that business moves to an organisation of its own: from there, nothing of Demo
+    // Traders can be reached, even by the same person.
+    b.h.state.0.store.write(|tx| -> Result<(), vk_store::Error> {
+        tx.execute("INSERT INTO organisation (id, name, created_at, updated_at) VALUES ('org-elsewhere', 'Elsewhere', 0, 0)", [])?;
+        tx.execute("UPDATE workspace SET organisation_id = 'org-elsewhere' WHERE id = ?1", [&other])?;
+        Ok(())
+    }).unwrap();
+    let w = |path: String| format!("/w/{other}{path}");
+    let (st, _) = b.h.get(&w(format!("/dispatch/{}", id(&a))), &b.owner).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _) = b.h.call(axum::http::Method::PATCH, &w(format!("/dispatch/{}", id(&a))), Some(&b.owner), Some(json!({ "version": still["version"], "notes": "x" }))).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _) = b.h.post(&w(format!("/dispatch/{}/pack", id(&a))), Some(&b.owner), json!({ "version": still["version"] })).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _) = b.h.post(&w("/dispatch".into()), Some(&b.owner), json!({ "part_id": part, "lines": [dl(&line_id(&o, 0), 500)] })).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _) = b.h.post(&w(format!("/dispatch/transporters/{}/archive", id(&mine))), Some(&b.owner), json!({})).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _) = b.h.get(&w(format!("/dispatch/transporters?workspace_id={}", b.ws)), &b.owner).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _) = b.h.get(&w(format!("/dispatch/picklist?ids={}", id(&a))), &b.owner).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, l) = b.h.get(&w("/dispatch".into()), &b.owner).await;
+    assert_eq!(st, StatusCode::OK, "{l}");
+    assert!(l["dispatches"].as_array().unwrap().is_empty());
+    let (_, r) = b.h.get(&w("/dispatch/ready".into()), &b.owner).await;
+    assert!(r["parts"].as_array().unwrap().is_empty(), "{r}");
+    let (_, p) = b.h.get(&w(format!("/dispatch/picklist?date={}", today())), &b.owner).await;
+    assert!(p["dispatches"].as_array().unwrap().is_empty());
+    // The dispatch is untouched.
+    let (_, d) = b.get(&format!("/dispatch/{}", id(&a)), &b.owner).await;
+    assert_eq!((d["status"].as_str(), d["version"].clone()), (Some("planned"), still["version"].clone()));
+    nothing_pushed(b, &[&b.tally]);
+}
