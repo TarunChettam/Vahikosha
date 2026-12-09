@@ -76,7 +76,7 @@ pub fn fy_of(date: &str) -> Option<String> {
     Some(format!("{:02}-{:02}", start.rem_euclid(100), (start + 1).rem_euclid(100)))
 }
 
-fn label(kind: &str, fy: &str, number: i64, revision: i64) -> String {
+pub(crate) fn label(kind: &str, fy: &str, number: i64, revision: i64) -> String {
     let rev = if revision > 0 { format!("-R{revision}") } else { String::new() };
     format!("{}/{fy}/{number:04}{rev}", prefix(kind))
 }
@@ -518,14 +518,14 @@ fn any_confirmed_link(c: &Connection, d: &Doc) -> rusqlite::Result<bool> {
 }
 
 /// Free stock per business, worked out once per request.
-struct Stock {
+pub(crate) struct Stock {
     org: String,
     reserved: HashMap<String, HashMap<String, i64>>,
     fresh: HashMap<String, Value>,
 }
 
 impl Stock {
-    fn new(org: &str) -> Stock {
+    pub(crate) fn new(org: &str) -> Stock {
         Stock { org: org.to_string(), reserved: HashMap::new(), fresh: HashMap::new() }
     }
 
@@ -559,7 +559,7 @@ impl Stock {
     }
 
     /// Tally's closing quantity less what confirmed orders still have to deliver.
-    fn free(&mut self, c: &Connection, ws: &str, product: &str, closing: Option<i64>) -> ApiResult<Value> {
+    pub(crate) fn free(&mut self, c: &Connection, ws: &str, product: &str, closing: Option<i64>) -> ApiResult<Value> {
         let on_orders = self.reserved_in(c, ws)?.get(product).copied().unwrap_or(0);
         Ok(json!({
             "tally_qty": closing,
@@ -714,6 +714,7 @@ fn summary(c: &Connection, acc: &Access, d: &Doc, today: &str) -> ApiResult<Valu
         "revision": d.revision,
         "status": d.status,
         "progress": progress(c, d)?,
+        "dispatch_progress": if d.kind == "order" { json!(super::dispatch::order_progress(c, &d.id)?) } else { Value::Null },
         "doc_date": d.doc_date,
         "valid_until": d.valid_until,
         "expired": d.expired(today),
@@ -887,6 +888,7 @@ fn doc_json(c: &Connection, acc: &Access, d: &Doc) -> ApiResult<Value> {
             "totals": if priced { totals_json(b, g) } else { Value::Null },
             "tally_invoice_made": links.iter().any(|l| l["removed_in_tally"] == false),
             "links": links,
+            "dispatch": dispatch_json(c, acc, d, p, priced)?,
         }));
     }
     v["parts"] = json!(parts);
@@ -909,6 +911,17 @@ fn doc_json(c: &Connection, acc: &Access, d: &Doc) -> ApiResult<Value> {
     v["history"] = json!(history_json(c, acc, d)?);
     v["can"] = can_json(c, acc, d)?;
     Ok(v)
+}
+
+/// Phase 5b: what has been dispatched of an order's part, for anyone who sees the part (freight
+/// only with prices.view). "Plan dispatch" needs dispatch.create for the party in that business.
+fn dispatch_json(c: &Connection, acc: &Access, d: &Doc, p: &Part, priced: bool) -> ApiResult<Value> {
+    if d.kind != "order" {
+        return Ok(Value::Null);
+    }
+    let ordered: Vec<(String, i64)> = p.lines.iter().map(|l| (l.id.clone(), l.qty + l.free_qty)).collect();
+    let can_plan = d.status == "confirmed" && acc.allows(c, &p.ws, &p.party_id, "dispatch", "create")?;
+    Ok(super::dispatch::part_json(c, &p.id, &ordered, priced, can_plan)?)
 }
 
 fn can_json(c: &Connection, acc: &Access, d: &Doc) -> ApiResult<Value> {
