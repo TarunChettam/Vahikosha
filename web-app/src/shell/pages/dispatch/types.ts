@@ -24,7 +24,7 @@ export type ReadyPart = {
   salesperson: Person; ship_to: string | null; tally_invoice_made: boolean; tally_invoice_numbers: string[]; can_create: boolean;
   lines: ReadyLine[];
 };
-export type ReadyList = { parts: ReadyPart[]; can_create: boolean };
+export type ReadyList = { parts: ReadyPart[]; can_create: boolean; /** More than 500 parts: the oldest 500 are sent. */ truncated?: boolean };
 
 export type DispatchRow = {
   id: string; label: string; status: DispatchStatus; planned_date: string | null; dispatch_date: string | null; delivered_on: string | null;

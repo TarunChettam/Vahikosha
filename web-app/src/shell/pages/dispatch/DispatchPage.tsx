@@ -13,7 +13,7 @@ import { inr, toPaise, todayIso } from "../money/shared";
 import { qtyText } from "../sales/logic";
 import { FreeStock } from "../sales/shared";
 import {
-  deliveryDateProblem, dsHistoryText, editInput, editLineProblems, editProblems, editedLines, freightText, shipInput, shipProblems,
+  deliveryDateProblem, dsHistoryText, isClash, editInput, editLineProblems, editProblems, editedLines, freightText, shipInput, shipProblems,
   type EditForm, type Selection, type ShipForm,
 } from "./logic";
 import { DsStatusBadge, LoadError, OfflineNote, TallyInvoiceChip, TransporterSelect } from "./shared";
@@ -27,6 +27,13 @@ export function DispatchPage({ id, onBack, onPrint, online }: { id: string; onBa
   const [asking, setAsking] = useState<Ask | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [opened, setOpened] = useState(0);
+  /** After a clash: fetch the latest, then open the same dialog again with it. */
+  const reopen = () => {
+    const a = asking;
+    setAsking(null);
+    void ds.reload().then(() => (setAsking(a), setOpened((n) => n + 1)));
+  };
 
   if (ds.error && !ds.data) {
     return (
@@ -67,7 +74,7 @@ export function DispatchPage({ id, onBack, onPrint, online }: { id: string; onBa
         subtitle={[d.party.name, d.company.name, `Order ${d.order.label}`].filter(Boolean).join(" · ")}
         actions={
           <>
-            <Button icon="print" onClick={() => onPrint(d.id)}>Pick list</Button>
+            {d.status === "planned" || d.status === "packed" ? <Button icon="print" onClick={() => onPrint(d.id)}>Pick list</Button> : <Button icon="print" variant="ghost" onClick={() => window.print()}>Print</Button>}
             {c.edit ? <Button icon="edit" disabled={!online} onClick={() => setAsking("edit")}>Edit</Button> : null}
             {c.cancel ? <Button variant="ghost" disabled={!online} onClick={() => setAsking("cancel")}>Cancel dispatch</Button> : null}
             {c.return ? <Button disabled={!online} onClick={() => setAsking("return")}>Returned undelivered</Button> : null}
@@ -133,7 +140,7 @@ export function DispatchPage({ id, onBack, onPrint, online }: { id: string; onBa
               {d.lines.length === 0 ? <tr><td colSpan={5} className="muted">No lines.</td></tr> : d.lines.map((l) => (
                 <tr key={l.sales_line_id}>
                   <td className="line-cell-product"><div className="cell-main">{l.product.name}</div>{l.product.tally_item && l.product.tally_item !== l.product.name ? <div className="cell-sub">Tally: {l.product.tally_item}</div> : null}</td>
-                  <td className="num num-col" data-label="Ordered">{qty(l.qty, l.unit)}{l.free_qty ? <div className="cell-sub">+{qty(l.free_qty)} free</div> : null}</td>
+                  <td className="num num-col" data-label="Ordered"><span className="qty-free">{qty(l.qty, l.unit)}{l.free_qty ? <span className="cell-sub"> +{qty(l.free_qty)} free</span> : null}</span></td>
                   <td className="num num-col" data-label="On other dispatches">{l.elsewhere_qty ? qty(l.elsewhere_qty) : "—"}</td>
                   <td className="num num-col cell-main" data-label="This dispatch">{qty(l.this_qty, l.unit)}</td>
                   <td className="col-stock" data-label="Free stock"><FreeStock f={l.free_stock} unit={l.unit} /></td>
@@ -162,39 +169,67 @@ export function DispatchPage({ id, onBack, onPrint, online }: { id: string; onBa
         ) : <p className="muted">No history yet.</p>}
       </Card>
 
-      {asking === "dispatch" ? <ShipDialog d={d} busy={busy === "/dispatch"} onClose={() => setAsking(null)} onSend={(b) => send("/dispatch", b)} /> : null}
-      {asking === "deliver" ? <DeliverDialog d={d} busy={busy === "/deliver"} onClose={() => setAsking(null)} onSend={(b) => send("/deliver", b)} /> : null}
+      {asking === "dispatch" ? <ShipDialog key={opened} d={d} onReopen={reopen} busy={busy === "/dispatch"} onClose={() => setAsking(null)} onSend={(b) => send("/dispatch", b)} /> : null}
+      {asking === "deliver" ? <DeliverDialog key={opened} d={d} onReopen={reopen} busy={busy === "/deliver"} onClose={() => setAsking(null)} onSend={(b) => send("/deliver", b)} /> : null}
       {asking === "cancel" || asking === "return" ? (
-        <ReasonDialog kind={asking} d={d} busy={busy === `/${asking}`} onClose={() => setAsking(null)} onSend={(b) => send(`/${asking}`, b)} />
+        <ReasonDialog key={opened} kind={asking} d={d} onReopen={reopen} busy={busy === `/${asking}`} onClose={() => setAsking(null)} onSend={(b) => send(`/${asking}`, b)} />
       ) : null}
-      {asking === "edit" ? <EditDialog d={d} busy={busy === ""} onClose={() => setAsking(null)} onSend={(b) => send("", b, "PATCH")} /> : null}
+      {asking === "edit" ? <EditDialog key={opened} d={d} onReopen={reopen} busy={busy === ""} onClose={() => setAsking(null)} onSend={(b) => send("", b, "PATCH")} /> : null}
     </div>
   );
 }
 
 type Send = (body: Record<string, unknown>) => Promise<string | null>;
+type DialogProps = { d: Dispatch; busy: boolean; onClose: () => void; onSend: Send; onReopen: () => void };
 
-function ShipDialog({ d, busy, onClose, onSend }: { d: Dispatch; busy: boolean; onClose: () => void; onSend: Send }) {
+/** The last error of a dialog, and whether it was a clash with someone else's change. After a
+ *  clash the dialog refuses to save again until it is reopened with the latest values. */
+function useGuard() {
+  const [error, setError] = useState<string | null>(null);
+  const [clash, setClash] = useState(false);
+  const run = async (p: Promise<string | null>) => {
+    const m = await p;
+    setError(m);
+    if (isClash(m)) setClash(true);
+  };
+  return { error, clash, run };
+}
+
+function GuardBanner({ g, onReopen }: { g: ReturnType<typeof useGuard>; onReopen: () => void }) {
+  if (g.clash) {
+    return (
+      <Banner tone="warning" title="Someone else changed this dispatch" action={<Button size="sm" icon="refresh" onClick={onReopen}>Reopen to see the latest</Button>}>
+        Nothing was saved. Reopen the dialog to see their change, then make yours again.
+      </Banner>
+    );
+  }
+  return g.error ? <Banner tone="danger" title="Not saved">{g.error}</Banner> : null;
+}
+
+function ShipDialog({ d: live, busy, onClose, onSend, onReopen }: DialogProps) {
+  // Everything as it was when the dialog opened, the version above all: a save never goes out
+  // with a newer version than the values the person saw.
+  const [d] = useState(live);
+  const guard = useGuard();
   const today = todayIso();
   const [f, setF] = useState<ShipForm>({
     dispatch_date: today, transporter_id: d.transporter?.id ?? "", vehicle_no: d.vehicle_no ?? "", lr_no: d.lr_no ?? "", lr_date: d.lr_date ?? "",
     freight: freightText(d.freight_paise), freight_paid_by: d.freight_paid_by ?? "", packages: d.packages ? String(d.packages) : "", weight_note: d.weight_note ?? "", note: "",
   });
   const [tried, setTried] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const problems = shipProblems(f, today, toPaise);
   const set = (k: keyof ShipForm) => (e: { target: { value: string } }) => setF((x) => ({ ...x, [k]: e.target.value }));
   async function go() {
     setTried(true);
     if (Object.keys(problems).length) return;
-    setError(await onSend(shipInput(f, d.version, toPaise)));
+    await guard.run(onSend(shipInput(f, d.version, toPaise)));
   }
   const err = (k: string) => (tried ? problems[k] ?? null : null);
   return (
     <Dialog open title={`Dispatched · ${d.label}`} onClose={onClose} size="lg"
-      footer={<><Button variant="ghost" onClick={onClose}>Back</Button><Button variant="primary" icon="dispatch" busy={busy} onClick={() => void go()}>Mark dispatched</Button></>}>
+      footer={<><Button variant="ghost" onClick={onClose}>Back</Button><Button variant="primary" icon="dispatch" busy={busy} disabled={guard.clash} onClick={() => void go()}>Mark dispatched</Button></>}>
       <div className="form">
-        {error ? <Banner tone="danger" title="Not saved">{error}</Banner> : null}
+        <GuardBanner g={guard} onReopen={onReopen} />
         <p>The goods have left. {d.status === "planned" ? "Packing is optional; this marks it dispatched straight away." : ""}</p>
         <div className="form-row">
           <Field label="Dispatch date" required error={err("dispatch_date")}>{(p) => <TextInput {...p} type="date" max={today} value={f.dispatch_date} onChange={set("dispatch_date")} />}</Field>
@@ -225,24 +260,27 @@ function ShipDialog({ d, busy, onClose, onSend }: { d: Dispatch; busy: boolean; 
   );
 }
 
-function DeliverDialog({ d, busy, onClose, onSend }: { d: Dispatch; busy: boolean; onClose: () => void; onSend: Send }) {
+function DeliverDialog({ d: live, busy, onClose, onSend, onReopen }: DialogProps) {
+  // Everything as it was when the dialog opened, the version above all: a save never goes out
+  // with a newer version than the values the person saw.
+  const [d] = useState(live);
+  const guard = useGuard();
   const today = todayIso();
   const [on, setOn] = useState(today);
   const [by, setBy] = useState("");
   const [note, setNote] = useState("");
   const [tried, setTried] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const problem = deliveryDateProblem(on, d.dispatch_date, today);
   async function go() {
     setTried(true);
     if (problem) return;
-    setError(await onSend({ version: d.version, delivered_on: on, received_by: by.trim() || null, note: note.trim() || null }));
+    await guard.run(onSend({ version: d.version, delivered_on: on, received_by: by.trim() || null, note: note.trim() || null }));
   }
   return (
     <Dialog open title={`Delivered · ${d.label}`} onClose={onClose}
-      footer={<><Button variant="ghost" onClick={onClose}>Back</Button><Button variant="primary" icon="approve" busy={busy} onClick={() => void go()}>Mark delivered</Button></>}>
+      footer={<><Button variant="ghost" onClick={onClose}>Back</Button><Button variant="primary" icon="approve" busy={busy} disabled={guard.clash} onClick={() => void go()}>Mark delivered</Button></>}>
       <div className="form">
-        {error ? <Banner tone="danger" title="Not saved">{error}</Banner> : null}
+        <GuardBanner g={guard} onReopen={onReopen} />
         <p>Record that the party received the goods. Delivered is final.</p>
         <Field label="Delivered on" required error={tried ? problem : null}>{(p) => <TextInput {...p} type="date" min={d.dispatch_date ?? undefined} max={today} value={on} onChange={(e) => setOn(e.target.value)} />}</Field>
         <Field label="Received by (optional)">{(p) => <TextInput {...p} maxLength={120} value={by} onChange={(e) => setBy(e.target.value)} />}</Field>
@@ -252,18 +290,19 @@ function DeliverDialog({ d, busy, onClose, onSend }: { d: Dispatch; busy: boolea
   );
 }
 
-function ReasonDialog({ kind, d, busy, onClose, onSend }: { kind: "cancel" | "return"; d: Dispatch; busy: boolean; onClose: () => void; onSend: Send }) {
+function ReasonDialog({ kind, d: live, busy, onClose, onSend, onReopen }: DialogProps & { kind: "cancel" | "return" }) {
+  const [d] = useState(live);
+  const guard = useGuard();
   const [reason, setReason] = useState("");
-  const [error, setError] = useState<string | null>(null);
   const cancel = kind === "cancel";
   return (
     <Dialog open title={cancel ? `Cancel ${d.label}` : `Returned undelivered · ${d.label}`} onClose={onClose} size="sm"
       footer={<>
         <Button variant="ghost" onClick={onClose}>Back</Button>
-        <Button variant="danger" busy={busy} disabled={!reason.trim()} onClick={() => void onSend({ version: d.version, reason: reason.trim() }).then(setError)}>{cancel ? "Cancel dispatch" : "Mark returned"}</Button>
+        <Button variant="danger" busy={busy} disabled={!reason.trim() || guard.clash} onClick={() => void guard.run(onSend({ version: d.version, reason: reason.trim() }))}>{cancel ? "Cancel dispatch" : "Mark returned"}</Button>
       </>}>
       <div className="form">
-        {error ? <Banner tone="danger" title="Not saved">{error}</Banner> : null}
+        <GuardBanner g={guard} onReopen={onReopen} />
         <p>{cancel ? "The dispatch stays in the list as cancelled, with your reason. Its quantity is free to dispatch again." : "The goods came back without being delivered. The quantity is free to dispatch again. This is final."}</p>
         <Field label="Why" required>{(p) => <TextInput {...p} maxLength={300} autoFocus value={reason} onChange={(e) => setReason(e.target.value)} />}</Field>
       </div>
@@ -271,16 +310,20 @@ function ReasonDialog({ kind, d, busy, onClose, onSend }: { kind: "cancel" | "re
   );
 }
 
-function EditDialog({ d, busy, onClose, onSend }: { d: Dispatch; busy: boolean; onClose: () => void; onSend: Send }) {
+function EditDialog({ d: live, busy, onClose, onSend, onReopen }: DialogProps) {
+  // Everything as it was when the dialog opened, the version above all: a save never goes out
+  // with a newer version than the values the person saw.
+  const [d] = useState(live);
+  const guard = useGuard();
   const today = todayIso();
-  const [f, setF] = useState<EditForm>({
+  const [initial] = useState<EditForm>(() => ({
     planned_date: d.planned_date ?? "", transporter_id: d.transporter?.id ?? "", vehicle_no: d.vehicle_no ?? "", lr_no: d.lr_no ?? "", lr_date: d.lr_date ?? "",
     freight: freightText(d.freight_paise), freight_paid_by: d.freight_paid_by ?? "", packages: d.packages ? String(d.packages) : "",
     weight_note: d.weight_note ?? "", ship_to: d.ship_to ?? "", notes: d.notes ?? "",
-  });
+  }));
+  const [f, setF] = useState<EditForm>(initial);
   const [sel, setSel] = useState<Selection>(() => Object.fromEntries(d.part_lines.map((l) => [l.sales_line_id, l.this_qty ? qtyText(l.this_qty) : ""])));
   const [tried, setTried] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const problems = editProblems(f, d.planned_date, today, toPaise);
   const lineProblems = d.can.edit_lines ? editLineProblems(d.part_lines, sel) : {};
   const set = (k: keyof EditForm) => (e: { target: { value: string } }) => setF((x) => ({ ...x, [k]: e.target.value }));
@@ -288,14 +331,17 @@ function EditDialog({ d, busy, onClose, onSend }: { d: Dispatch; busy: boolean; 
     setTried(true);
     if (Object.keys(problems).length || Object.keys(lineProblems).length) return;
     const ed = d.can.edit_lines ? editedLines(sel, d.part_lines) : null;
-    setError(await onSend(editInput(f, d.version, toPaise, ed?.changed ? ed.lines : undefined)));
+    const body = editInput(initial, f, d.version, toPaise, ed?.changed ? ed.lines : undefined);
+    // Nothing changed: nothing to send (and no empty "Changed" in the history).
+    if (Object.keys(body).length === 1) return onClose();
+    await guard.run(onSend(body));
   }
   const err = (k: string) => (tried ? problems[k] ?? null : null);
   return (
     <Dialog open title={`Edit ${d.label}`} onClose={onClose} size="lg"
-      footer={<><Button variant="ghost" onClick={onClose}>Back</Button><Button variant="primary" busy={busy} onClick={() => void go()}>Save</Button></>}>
+      footer={<><Button variant="ghost" onClick={onClose}>Back</Button><Button variant="primary" busy={busy} disabled={guard.clash} onClick={() => void go()}>Save</Button></>}>
       <div className="form">
-        {error ? <Banner tone="danger" title="Not saved">{error}</Banner> : null}
+        <GuardBanner g={guard} onReopen={onReopen} />
         {d.can.edit_lines ? (
           <section className="stack-sm">
             <h3 className="section-title">Lines</h3>

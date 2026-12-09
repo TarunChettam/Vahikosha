@@ -41,6 +41,7 @@ export function Ready({ focusPart, onOpen, online }: { focusPart?: string; onOpe
   }, [focusPart, list.data]);
 
   const parts = (list.data?.parts ?? []).filter((p) => !only || p.part_id === only);
+  const viewOnly = parts.filter((p) => !p.can_create).length;
   const filtered = !!dq || !!invoiced || !!company;
   return (
     <div className="form">
@@ -79,6 +80,12 @@ export function Ready({ focusPart, onOpen, online }: { focusPart?: string; onOpe
         ) : (
           <>
             {list.error ? <Banner tone="warning" title="Could not refresh">{list.error}</Banner> : list.loading ? <p className="cell-sub" role="status">Refreshing…</p> : null}
+            {list.data.truncated ? <Banner tone="info">Showing the oldest 500 order parts. Search or filter by company to see the rest.</Banner> : null}
+            {viewOnly ? (
+              <p className="cell-sub">
+                {viewOnly === parts.length ? "Your role can see these lines but not plan dispatches." : `Your role can see but not plan dispatches for ${viewOnly} of these order parts.`}
+              </p>
+            ) : null}
             {parts.map((p) => (
               <ReadyCard key={p.part_id} p={p} sel={sel[p.part_id] ?? {}} focused={p.part_id === focusPart}
                 onSel={(next) => setSel((m) => ({ ...m, [p.part_id]: next }))} onPlan={() => setPlanning(p)} online={online} />
@@ -123,23 +130,28 @@ function ReadyCard({ p, sel, onSel, onPlan, focused, online }: { p: ReadyPart; s
           {p.company.name ? <span>{p.company.name}</span> : null}
           {p.salesperson?.name ? <span>Salesperson {p.salesperson.name}</span> : null}
         </p>
+        {p.can_create ? (
+          <div className="ready-all-phone">
+            <Button size="sm" onClick={() => onSel(all ? {} : selectAll(p.lines))}>{all ? "Clear all lines" : "Choose all lines"}</Button>
+          </div>
+        ) : null}
         <div className="table-wrap doc-lines ready-lines">
           <table className="table table-compact">
             <thead>
               <tr>
-                <th className="col-pick">
+                {p.can_create ? <th className="col-pick">
                   {p.can_create ? (
                     <label className="check"><input type="checkbox" checked={all} aria-label={`Choose every line of ${p.order.label}`}
                       ref={(el) => { if (el) el.indeterminate = chosen > 0 && !all; }}
                       onChange={() => onSel(all ? {} : selectAll(p.lines))} /><span className="sr-only">All</span></label>
-                  ) : <span className="sr-only">Choose</span>}
-                </th>
+                  ) : null}
+                </th> : null}
                 <th>Product</th>
                 <th className="num-col">Ordered</th>
                 <th className="num-col">On dispatches</th>
                 <th className="num-col">Left</th>
                 <th className="col-stock">Free stock</th>
-                <th className="num-col">Dispatch now</th>
+                {p.can_create ? <th className="num-col">Dispatch now</th> : null}
               </tr>
             </thead>
             <tbody>
@@ -149,23 +161,23 @@ function ReadyCard({ p, sel, onSel, onPlan, focused, online }: { p: ReadyPart; s
                 const inputId = `rq-${l.sales_line_id}`;
                 return (
                   <tr key={l.sales_line_id} className={on ? "row-on" : undefined}>
-                    <td className="col-pick">
-                      {p.can_create ? (
+                    {p.can_create ? (
+                      <td className="col-pick">
                         <label className="check"><input type="checkbox" checked={on} onChange={() => toggle(l.sales_line_id, l.remaining_qty)} aria-label={`Choose ${l.product.name}`} /><span className="ready-pick-text">Choose</span></label>
-                      ) : null}
-                    </td>
+                      </td>
+                    ) : null}
                     <td className="line-cell-product">
                       <div className="cell-main">{l.product.name}</div>
                       {l.product.tally_item && l.product.tally_item !== l.product.name ? <div className="cell-sub">Tally: {l.product.tally_item}</div> : null}
                     </td>
-                    <td className="num num-col" data-label="Ordered">{qty(l.qty, l.unit)}{l.free_qty ? <div className="cell-sub">+{qty(l.free_qty)} free</div> : null}</td>
+                    <td className="num num-col" data-label="Ordered"><span className="qty-free">{qty(l.qty, l.unit)}{l.free_qty ? <span className="cell-sub"> +{qty(l.free_qty)} free</span> : null}</span></td>
                     <td className="num num-col" data-label="On dispatches">
                       {l.planned_qty + l.dispatched_qty ? qty(l.planned_qty + l.dispatched_qty) : "—"}
                       {l.dispatched_qty ? <div className="cell-sub">{qty(l.dispatched_qty)} sent</div> : null}
                     </td>
                     <td className="num num-col cell-main" data-label="Left">{qty(l.remaining_qty, l.unit)}</td>
                     <td className="col-stock" data-label="Free stock"><FreeStock f={l.free_stock} unit={l.unit} want={l.remaining_qty} /></td>
-                    <td className="num-col" data-label="Dispatch now">
+                    {p.can_create ? <td className="num-col" data-label="Dispatch now">
                       {on ? (
                         <span className="ready-qty">
                           <label className="sr-only" htmlFor={inputId}>Quantity of {l.product.name} to dispatch</label>
@@ -174,7 +186,7 @@ function ReadyCard({ p, sel, onSel, onPlan, focused, online }: { p: ReadyPart; s
                           {err ? <span id={`${inputId}-err`} className="field-error">{err}</span> : null}
                         </span>
                       ) : <span className="muted">—</span>}
-                    </td>
+                    </td> : null}
                   </tr>
                 );
               })}
@@ -186,7 +198,7 @@ function ReadyCard({ p, sel, onSel, onPlan, focused, online }: { p: ReadyPart; s
             <span className="cell-sub" role="status">{chosen ? `${chosen} of ${p.lines.length} line${p.lines.length === 1 ? "" : "s"} chosen` : "Tick the lines going on one dispatch."}</span>
             <Button variant="primary" icon="dispatch" disabled={!chosen || Object.keys(problems).length > 0 || !online} onClick={onPlan}>Plan dispatch</Button>
           </div>
-        ) : <p className="cell-sub">Your role can see these lines but not plan dispatches for this party.</p>}
+        ) : null}
       </Card>
     </div>
   );

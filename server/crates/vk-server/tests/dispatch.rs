@@ -672,13 +672,27 @@ async fn pick_lists_for_a_day_or_chosen_dispatches() {
     let fan_total = pick["totals"].as_array().unwrap().iter().find(|t| t["product"]["name"] == "Ceiling Fan").unwrap();
     assert_eq!((fan_total["qty"].as_i64(), fan_total["product"]["tally_item"].as_str()), (Some(5000), Some("Ceiling Fan")));
     assert_eq!(fan_total["free_stock"]["tally_qty"], 12_000);
-    // Dispatched ones leave the day's pick list; chosen ones are listed whatever their status.
+    // Dispatched ones leave the day's pick list, and cannot be chosen for one either: only
+    // planned or packed goods go on a sheet the warehouse picks from.
     ok_act(b, &b.owner, &id(&bb), "pack", json!({})).await;
+    let (_, pick) = b.get(&format!("/dispatch/picklist?ids={},{}", id(&a), id(&bb)), &b.owner).await;
+    assert_eq!(pick["dispatches"].as_array().unwrap().len(), 2, "planned and packed: {pick}");
     ok_act(b, &b.owner, &id(&bb), "dispatch", json!({ "dispatch_date": today() })).await;
     let (_, pick) = b.get(&format!("/dispatch/picklist?date={}", today()), &b.owner).await;
     assert_eq!(pick["dispatches"].as_array().unwrap().len(), 1);
-    let (_, pick) = b.get(&format!("/dispatch/picklist?ids={},{}", id(&a), id(&bb)), &b.owner).await;
-    assert_eq!(pick["dispatches"].as_array().unwrap().len(), 2);
+    let refused = |what: &Value, status: &str| json!(format!("{} is {status}; pick lists are for planned or packed dispatches", what["label"].as_str().unwrap()));
+    let (st, v) = b.get(&format!("/dispatch/picklist?ids={},{}", id(&a), id(&bb)), &b.owner).await;
+    assert_eq!((st, v["message"].clone()), (StatusCode::CONFLICT, refused(&bb, "dispatched")), "{v}");
+    ok_act(b, &b.owner, &id(&bb), "deliver", json!({ "delivered_on": today() })).await;
+    let (st, v) = b.get(&format!("/dispatch/picklist?ids={}", id(&bb)), &b.owner).await;
+    assert_eq!((st, v["message"].clone()), (StatusCode::CONFLICT, refused(&bb, "delivered")));
+    let (o3, p3) = confirmed(b, &s.lakshmi, vec![ln(&s.fan, 1000)]).await;
+    let c3 = ok_plan(b, &b.owner, &p3, vec![dl(&line_id(&o3, 0), 1000)]).await;
+    ok_act(b, &b.owner, &id(&c3), "cancel", json!({ "reason": "Not needed" })).await;
+    let (st, v) = b.get(&format!("/dispatch/picklist?ids={},{}", id(&a), id(&c3)), &b.owner).await;
+    assert_eq!((st, v["message"].clone()), (StatusCode::CONFLICT, refused(&c3, "cancelled")));
+    let (st, pick) = b.get(&format!("/dispatch/picklist?ids={}", id(&a)), &b.owner).await;
+    assert_eq!((st, pick["dispatches"].as_array().unwrap().len()), (StatusCode::OK, 1));
     let (st, _) = b.get("/dispatch/picklist", &b.owner).await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
     let (st, _) = b.get("/dispatch/picklist?ids=nope", &b.owner).await;

@@ -261,7 +261,7 @@ button.chip:hover { filter: brightness(0.97); }
 .page-header { display: flex; justify-content: space-between; align-items: flex-end; gap: var(--vk-space-4); }
 .page-title { font: var(--vk-type-page-title); }
 .page-subtitle { color: var(--vk-color-text-muted); margin-top: 2px; }
-.page-actions { display: flex; gap: var(--vk-space-2); }
+.page-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--vk-space-2); min-width: 0; }
 .grid-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: var(--vk-space-4); }
 .stat { display: grid; gap: var(--vk-space-2); }
 .stat-head { display: flex; gap: var(--vk-space-2); align-items: center; color: var(--vk-color-text-muted); font: var(--vk-type-label); }
@@ -749,3 +749,24 @@ a.btn { text-decoration: none; }
 }
 .ds-card-row .sales-card-top { flex-wrap: wrap; }
 .ds-card-row .sales-card-top > * { white-space: nowrap; }
+
+/* Phase 5b QA fixes */
+.qty-free { white-space: nowrap; }
+.ready-all-phone { display: none; }
+.inline-field { display: inline-flex; align-items: center; gap: var(--vk-space-2); font: var(--vk-type-label); color: var(--vk-color-text-muted); white-space: nowrap; }
+.inline-field .input { width: 150px; }
+.toolbar .filters { align-items: center; }
+@media (max-width: 900px) {
+  /* Header buttons wrap onto as many rows as they need and share the width; never off-screen. */
+  .page-header .page-actions { width: 100%; justify-content: stretch; }
+  .page-actions > * { flex: 1 1 calc(50% - var(--vk-space-2)); min-width: 0; }
+  .page-actions > .btn { white-space: normal; }
+  /* Tabs wrap instead of hiding the last ones off the edge. */
+  .tabs { flex-wrap: wrap; overflow-x: visible; }
+  /* The table header is hidden on a phone: its checkbox must not take focus there. */
+  .ready-lines thead .check { display: none; }
+  .ready-all-phone { display: flex; margin-bottom: var(--vk-space-2); }
+  .ready-all-phone .btn { flex: 1; }
+  .inline-field { flex: 1 1 100%; }
+  .inline-field .input { flex: 1; width: auto; }
+}

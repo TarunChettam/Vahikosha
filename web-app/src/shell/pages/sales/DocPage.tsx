@@ -12,7 +12,7 @@ import { inr } from "../money/shared";
 import { KIND, historyText, reasonText, replacedLabel } from "./logic";
 import { FreeStock, Money, ProgressBadge, StatusBadge } from "./shared";
 import type { Doc, DocPart, Invoices } from "./types";
-import { lineDispatch, undeliveredCount } from "../dispatch/logic";
+import { cancelBlockedBy, lineDispatch, liveInvoiceNumbers, undeliveredCount } from "../dispatch/logic";
 import { DispatchProgressBadge, DsStatusBadge, TallyInvoiceChip } from "../dispatch/shared";
 
 type Act = "submit" | "approve" | "convert_quotation" | "convert_order" | "revise" | "lose" | "cancel" | "receive" | "close";
@@ -60,8 +60,8 @@ export function DocPage({ id, onBack, onOpen, onEdit }: { id: string; onBack: ()
       else doc.setData(out);
     } catch (e) {
       setError((e as Error).message);
-      // Someone else changed it: show the latest.
-      if (/changed this document/i.test((e as Error).message)) void doc.reload();
+      // Refused (someone else changed it, or its dispatches block it): show the latest.
+      void doc.reload();
     } finally {
       setBusy(null);
     }
@@ -103,6 +103,9 @@ export function DocPage({ id, onBack, onOpen, onEdit }: { id: string; onBack: ()
         {d.offline ? <Badge tone="info">Made on a phone offline</Badge> : null}
         {d.parts.length > 1 ? <Badge>{d.parts.length} companies</Badge> : null}
       </div>
+      {d.kind === "order" && d.status === "confirmed" && !c.cancel && s.can("sales", "approve") && cancelBlockedBy(d.parts) ? (
+        <p className="cell-sub info-note"><Icon name="status-info" size={16} /> Cannot be cancelled: {cancelBlockedBy(d.parts)}</p>
+      ) : null}
       {error ? <Banner tone="danger">{error}</Banner> : null}
       {doc.error ? <Banner tone="warning" title="Could not refresh">{doc.error}</Banner> : null}
       {d.status === "waiting_approval" ? (
@@ -236,7 +239,7 @@ function PartCard({ p, d }: { p: DocPart; d: Doc }) {
                   ) : null}
                   {l.note ? <div className="cell-sub">{l.note}</div> : null}
                 </td>
-                <td className="num num-col" data-label="Quantity">{qty(l.qty, l.unit)}{l.free_qty ? <div className="cell-sub">+{qty(l.free_qty)} free</div> : null}</td>
+                <td className="num num-col" data-label="Quantity"><span className="qty-free">{qty(l.qty, l.unit)}{l.free_qty ? <span className="cell-sub"> +{qty(l.free_qty)} free</span> : null}</span></td>
                 {p.sees_prices ? (
                   <>
                     <td className="num num-col" data-label="Rate">
@@ -285,7 +288,7 @@ function PartDispatchSection({ p, pd }: { p: DocPart; pd: NonNullable<DocPart["d
     <section className="part-dispatch stack-sm" aria-label={`Dispatch for ${p.party.name}`}>
       <div className="part-dispatch-head">
         <h3 className="section-title"><Icon name="dispatch" size={20} /> Dispatch</h3>
-        {!p.tally_invoice_made ? <TallyInvoiceChip made={false} /> : null}
+        <TallyInvoiceChip made={p.tally_invoice_made} numbers={liveInvoiceNumbers(p.links)} />
         <span className="topbar-spacer" />
         {pd.can_plan ? <Button size="sm" variant="primary" icon="dispatch" onClick={() => s.go("dispatch", `plan:${p.id}`)}>Plan dispatch</Button> : null}
       </div>

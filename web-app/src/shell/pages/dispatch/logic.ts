@@ -284,25 +284,36 @@ export function editProblems(f: EditForm, oldPlanned: string | null, today: stri
   return out;
 }
 
-/** The PATCH body: every field sent (empty clears it); lines only when given. */
-export function editInput(f: EditForm, version: number, toPaise: (s: string) => number | null, lines?: { sales_line_id: string; qty: number }[]) {
+/** The PATCH body: only the fields that differ from what the dialog opened with (an empty box
+ *  clears that field), so a save never writes back someone else's change to another field.
+ *  Lines only when given. `version` is the one the dialog opened with, never a newer one. */
+export function editInput(initial: EditForm, f: EditForm, version: number, toPaise: (s: string) => number | null, lines?: { sales_line_id: string; qty: number }[]) {
   const t = (v: string) => v.trim() || null;
-  const body: Record<string, unknown> = {
-    version,
-    planned_date: f.planned_date || null,
-    transporter_id: f.transporter_id || null,
-    vehicle_no: t(f.vehicle_no),
-    lr_no: t(f.lr_no),
-    lr_date: f.lr_date || null,
-    freight_paise: f.freight.trim() ? toPaise(f.freight) : null,
-    freight_paid_by: f.freight_paid_by || null,
-    packages: f.packages.trim() ? Number(f.packages.trim()) : null,
-    weight_note: t(f.weight_note),
-    ship_to: t(f.ship_to),
-    notes: t(f.notes),
+  const value: Record<keyof EditForm, (x: EditForm) => unknown> = {
+    planned_date: (x) => x.planned_date || null,
+    transporter_id: (x) => x.transporter_id || null,
+    vehicle_no: (x) => t(x.vehicle_no),
+    lr_no: (x) => t(x.lr_no),
+    lr_date: (x) => x.lr_date || null,
+    freight: (x) => (x.freight.trim() ? toPaise(x.freight) : null),
+    freight_paid_by: (x) => x.freight_paid_by || null,
+    packages: (x) => (x.packages.trim() ? Number(x.packages.trim()) : null),
+    weight_note: (x) => t(x.weight_note),
+    ship_to: (x) => t(x.ship_to),
+    notes: (x) => t(x.notes),
   };
+  const body: Record<string, unknown> = { version };
+  for (const k of Object.keys(value) as (keyof EditForm)[]) {
+    const now = value[k](f);
+    if (now !== value[k](initial)) body[k === "freight" ? "freight_paise" : k] = now;
+  }
   if (lines) body.lines = lines;
   return body;
+}
+
+/** Whether a save failed because someone else changed the dispatch first (the server's 409 text). */
+export function isClash(message: string | null | undefined): boolean {
+  return !!message && /changed this dispatch/i.test(message);
 }
 
 /** Lines typed in the edit form -> request lines (only those above zero), and whether they differ from what is saved. */
@@ -334,4 +345,18 @@ export function editLineProblems(partLines: { sales_line_id: string; available_q
   }
   if (!any) out[""] = "Keep at least one line, or cancel the dispatch instead.";
   return out;
+}
+
+/** Why an order's Cancel is not offered because of its dispatches (the server's rule, read from
+ *  the parts the person can see): delivered goods, or dispatches planned, packed or on the way. */
+export function cancelBlockedBy(parts: { dispatch?: PartDispatch | null }[]): string | null {
+  const all = parts.flatMap((p) => p.dispatch?.dispatches ?? []);
+  if (all.some((d) => d.status === "delivered")) return "Goods were delivered; close the order instead.";
+  if (all.some((d) => isActive(d.status))) return "Cancel or finish its dispatches first.";
+  return null;
+}
+
+/** Numbers of the live Tally invoices linked to an order part (removed ones are not counted). */
+export function liveInvoiceNumbers(links: { number: string | null; removed_in_tally?: boolean; deleted_in_tally: boolean }[]): string[] {
+  return links.filter((l) => !(l.removed_in_tally ?? l.deleted_in_tally)).map((l) => l.number).filter((n): n is string => !!n);
 }

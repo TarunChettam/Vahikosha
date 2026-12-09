@@ -31,6 +31,9 @@ export function Dispatches({ onOpen, onPrint }: { onOpen: (id: string) => void; 
   const filtered = !!dq || status !== "active" || !!from || !!to || !!company;
   const toggle = (id: string) => setPicked((p) => (p.includes(id) ? p.filter((x) => x !== id) : p.length >= MAX_PICK ? p : [...p, id]));
   const rows = list.data?.dispatches ?? [];
+  // Only planned or packed dispatches have something to pick; keep a choice only while it is listed as one.
+  const pickable = new Set(rows.filter((d) => canPick(d.status)).map((d) => d.id));
+  const chosen = picked.filter((id) => pickable.has(id));
   return (
     <div className="form">
       <div className="toolbar">
@@ -42,10 +45,8 @@ export function Dispatches({ onOpen, onPrint }: { onOpen: (id: string) => void; 
             {DS_STATUSES.map((st) => <option key={st} value={st}>{DS_STATUS[st][0]}</option>)}
             <option value="all">All</option>
           </Select>
-          <label className="sr-only" htmlFor="ds-from">From date</label>
-          <TextInput id="ds-from" type="date" value={from} onChange={(e) => setFrom(e.target.value)} title="From date" />
-          <label className="sr-only" htmlFor="ds-to">To date</label>
-          <TextInput id="ds-to" type="date" value={to} onChange={(e) => setTo(e.target.value)} title="To date" />
+          <label className="inline-field" htmlFor="ds-from"><span>From</span><TextInput id="ds-from" type="date" value={from} max={to || undefined} onChange={(e) => setFrom(e.target.value)} /></label>
+          <label className="inline-field" htmlFor="ds-to"><span>To</span><TextInput id="ds-to" type="date" value={to} min={from || undefined} onChange={(e) => setTo(e.target.value)} /></label>
           {s.sameOrg.length > 1 ? (
             <>
               <label className="sr-only" htmlFor="ds-co">Company</label>
@@ -57,11 +58,11 @@ export function Dispatches({ onOpen, onPrint }: { onOpen: (id: string) => void; 
           ) : null}
         </div>
       </div>
-      {picked.length ? (
+      {chosen.length ? (
         <div className="pick-bar" role="region" aria-label="Chosen dispatches">
-          <span className="cell-main">{picked.length} chosen</span>
+          <span className="cell-main">{chosen.length} chosen</span>
           <Button size="sm" variant="ghost" onClick={() => setPicked([])}>Clear</Button>
-          <Button size="sm" variant="primary" icon="print" onClick={() => onPrint(picked)}>Pick list for these</Button>
+          <Button size="sm" variant="primary" icon="print" onClick={() => onPrint(chosen)}>Pick list for these</Button>
         </div>
       ) : null}
       {list.error && !list.data ? <LoadError what="dispatches" error={list.error} onRetry={() => void list.reload()} />
@@ -73,12 +74,16 @@ export function Dispatches({ onOpen, onPrint }: { onOpen: (id: string) => void; 
         ) : (
           <>
             {list.error ? <Banner tone="warning" title="Could not refresh">{list.error}</Banner> : list.loading ? <p className="cell-sub" role="status">Refreshing…</p> : null}
-            <Rows rows={rows} picked={picked} onToggle={toggle} onOpen={onOpen} />
+            <Rows rows={rows} picked={chosen} onToggle={toggle} onOpen={onOpen} />
             <p className="muted">{rows.length === 500 ? "The newest 500 shown. Filter by date to find older ones." : `${rows.length} shown`}</p>
           </>
         )}
     </div>
   );
+}
+
+function canPick(s: DispatchRow["status"]) {
+  return s === "planned" || s === "packed";
 }
 
 function when(d: DispatchRow) {
@@ -94,7 +99,7 @@ function Rows({ rows, picked, onToggle, onOpen }: { rows: DispatchRow[]; picked:
         <table className="table">
           <thead>
             <tr>
-              <th className="col-pick"><span className="sr-only">Choose for pick list</span></th>
+              <th className="col-pick"><span className="sr-only">Choose for pick list (planned or packed)</span></th>
               <th>Number</th><th>Date</th><th>Party</th><th>Order</th><th>Transport</th><th className="num-col">Lines</th><th>Status</th>
             </tr>
           </thead>
@@ -105,7 +110,7 @@ function Rows({ rows, picked, onToggle, onOpen }: { rows: DispatchRow[]; picked:
                 <tr key={d.id} className="row-link" tabIndex={0} role="link" aria-label={`Open dispatch ${d.label}, ${d.party.name}`}
                   onClick={() => onOpen(d.id)} onKeyDown={(k) => k.target === k.currentTarget && (k.key === "Enter" || k.key === " ") && (k.preventDefault(), onOpen(d.id))}>
                   <td className="col-pick" onClick={(e) => e.stopPropagation()}>
-                    <label className="check"><input type="checkbox" checked={picked.includes(d.id)} onChange={() => onToggle(d.id)} aria-label={`Choose ${d.label} for the pick list`} /></label>
+                    {canPick(d.status) ? <label className="check"><input type="checkbox" checked={picked.includes(d.id)} onChange={() => onToggle(d.id)} aria-label={`Choose ${d.label} for the pick list`} /></label> : null}
                   </td>
                   <td><span className="cell-main mono">{d.label}</span>{d.company.name ? <div className="cell-sub">{d.company.name}</div> : null}</td>
                   <td className="num">{dmy(w.date)}<div className="cell-sub">{w.sub}</div></td>
@@ -128,7 +133,7 @@ function Rows({ rows, picked, onToggle, onOpen }: { rows: DispatchRow[]; picked:
           const w = when(d);
           return (
             <li key={d.id} className="ds-card-row">
-              <label className="check ds-card-pick"><input type="checkbox" checked={picked.includes(d.id)} onChange={() => onToggle(d.id)} aria-label={`Choose ${d.label} for the pick list`} /></label>
+              {canPick(d.status) ? <label className="check ds-card-pick"><input type="checkbox" checked={picked.includes(d.id)} onChange={() => onToggle(d.id)} aria-label={`Choose ${d.label} for the pick list`} /></label> : <span className="ds-card-pick" aria-hidden />}
               <button type="button" className="sales-card" onClick={() => onOpen(d.id)}>
                 <span className="sales-card-top"><span className="cell-main mono">{d.label}</span><span className="num">{w.sub} {dmy(w.date)}</span></span>
                 <span className="cell-main">{d.party.name}</span>

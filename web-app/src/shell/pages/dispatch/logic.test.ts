@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { toPaise } from "../money/shared";
 import {
-  daysBetween, deliveryDateProblem, dispatchDateProblem, dsHistoryText, editInput, editLineProblems, editProblems, editedLines, freightText,
-  isActive, lineDispatch, planInput, plannedDateProblem, progressFor, remaining, selectAll, selectionProblems, shipInput, shipProblems, startOf,
+  cancelBlockedBy, daysBetween, liveInvoiceNumbers, deliveryDateProblem, dispatchDateProblem, dsHistoryText, editInput, editLineProblems, editProblems, editedLines, freightText,
+  isActive, isClash, lineDispatch, planInput, plannedDateProblem, progressFor, remaining, selectAll, selectionProblems, shipInput, shipProblems, startOf,
   tallyChip, undeliveredCount, type EditForm, type ShipForm,
 } from "./logic";
 import type { PartDispatch, ReadyLine } from "./types";
@@ -101,11 +101,25 @@ describe("editing a dispatch", () => {
     expect(editProblems({ ...f, planned_date: "2024-01-01" }, "2024-01-01", "2026-12-09", toPaise)).toEqual({});
     expect(editProblems({ ...f, planned_date: "2028-01-01" }, "2026-12-09", "2026-12-09", toPaise).planned_date).toMatch(/365/);
   });
-  it("sends every field, empty ones as null, lines only when given", () => {
-    const body = editInput({ ...f, vehicle_no: " KA01 ", freight: "200" }, 2, toPaise);
-    expect(body).toMatchObject({ version: 2, planned_date: "2026-12-09", vehicle_no: "KA01", freight_paise: 20000, lr_no: null, packages: null });
-    expect("lines" in body).toBe(false);
-    expect(editInput(f, 2, toPaise, [{ sales_line_id: "a", qty: 1000 }]).lines).toEqual([{ sales_line_id: "a", qty: 1000 }]);
+  it("sends only the fields that changed, a cleared box as null, lines only when given", () => {
+    const opened = { ...f, vehicle_no: "KA01", lr_no: "L-1", freight: "200" };
+    const body = editInput(opened, { ...opened, vehicle_no: " KA02 ", lr_no: "" }, 2, toPaise);
+    expect(body).toEqual({ version: 2, vehicle_no: "KA02", lr_no: null });
+    expect(editInput(opened, { ...opened, freight: "200.00" }, 2, toPaise)).toEqual({ version: 2 });
+    expect(editInput(opened, { ...opened, freight: "250" }, 2, toPaise)).toEqual({ version: 2, freight_paise: 25000 });
+    expect(editInput(f, f, 2, toPaise, [{ sales_line_id: "a", qty: 1000 }])).toEqual({ version: 2, lines: [{ sales_line_id: "a", qty: 1000 }] });
+  });
+  it("never writes back a field someone else changed: the untouched field is left out", () => {
+    // Opened with LR "L-1"; someone else then set LR "L-9". Changing only the vehicle must not send lr_no.
+    const opened = { ...f, lr_no: "L-1" };
+    const body = editInput(opened, { ...opened, vehicle_no: "KA05" }, 7, toPaise);
+    expect("lr_no" in body).toBe(false);
+    expect(body.version).toBe(7);
+  });
+  it("recognises the server's clash message", () => {
+    expect(isClash("someone else changed this dispatch. Open it again to see the latest.")).toBe(true);
+    expect(isClash("the planned date must be within 365 days of today")).toBe(false);
+    expect(isClash(null)).toBe(false);
   });
   it("reads edited lines: empty or zero takes a line off, and says whether anything changed", () => {
     const saved = [{ sales_line_id: "a", this_qty: 2000 }, { sales_line_id: "b", this_qty: 0 }];
@@ -161,6 +175,21 @@ describe("the order page", () => {
     expect(lineDispatch(pd, "l1")).toEqual({ planned: 1000, dispatched: 3000, delivered: 2000, remaining: 6000 });
     expect(lineDispatch(pd, "other")).toEqual({ planned: 0, dispatched: 0, delivered: 0, remaining: 0 });
     expect(lineDispatch(null, "l1").dispatched).toBe(0);
+  });
+  it("says why Cancel is not offered: delivered goods first, then live dispatches", () => {
+    expect(cancelBlockedBy([{ dispatch: pd }])).toMatch(/delivered; close the order/);
+    const live = { ...pd, dispatches: pd.dispatches.filter((x) => x.status !== "delivered") };
+    expect(cancelBlockedBy([{ dispatch: live }])).toMatch(/Cancel or finish its dispatches/);
+    const done = { ...pd, dispatches: [{ ...pd.dispatches[0]!, status: "cancelled" as const }] };
+    expect(cancelBlockedBy([{ dispatch: done }, {}])).toBeNull();
+  });
+  it("lists only live linked Tally invoice numbers for the order page chip", () => {
+    expect(liveInvoiceNumbers([
+      { number: "S-401", deleted_in_tally: false, removed_in_tally: false },
+      { number: "S-399", deleted_in_tally: false, removed_in_tally: true },
+      { number: null, deleted_in_tally: false },
+      { number: "S-300", deleted_in_tally: true },
+    ])).toEqual(["S-401"]);
   });
   it("counts dispatches not yet delivered, for the close and cancel warnings", () => {
     expect(undeliveredCount([{ dispatch: pd }, { dispatch: null }, {}])).toBe(2);

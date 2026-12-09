@@ -1722,7 +1722,12 @@ pub async fn picklist(State(state): State<AppState>, ctx: WsCtx, Query(q): Query
                 let list: Vec<Ds> = if !ids.is_empty() {
                     let mut v = Vec::new();
                     for id in &ids {
-                        v.push(visible(c, &acc, id)?);
+                        let d = visible(c, &acc, id)?;
+                        // Only goods still to be picked go on a sheet the warehouse picks from.
+                        if !d.open() {
+                            return Err(ApiError::Conflict(format!("{} is {}; pick lists are for planned or packed dispatches", d.label(), d.status)));
+                        }
+                        v.push(d);
                     }
                     v
                 } else {
