@@ -14,15 +14,10 @@
 -- reason. A plan stop that has a visit cannot be removed from its plan.
 --
 -- Forward-only like every migration here: it adds tables, indexes and four nullable party
--- columns, so nothing existing is rewritten. To back it out by hand (after a backup, with the
--- server stopped):
---   DROP TABLE visit_link; DROP TABLE visit; DROP TABLE visit_plan_stop; DROP TABLE visit_plan;
---   DROP TABLE route_stop; DROP TABLE route;
---   ALTER TABLE party DROP COLUMN location_set_by; ALTER TABLE party DROP COLUMN location_set_at;
---   ALTER TABLE party DROP COLUMN lng; ALTER TABLE party DROP COLUMN lat;
---   DELETE FROM schema_version WHERE version = 19;
--- An older server refuses a database at version 19, so restoring the pre-upgrade backup is the
--- normal way back.
+-- columns, so nothing existing is rewritten. The way back is to restore the backup taken before
+-- the upgrade (with the server stopped). Dropping the new party columns by hand does not work:
+-- SQLite refuses DROP COLUMN on location_set_by because it references app_user. An older server
+-- refuses a database at version 19, so it cannot open an upgraded file by mistake.
 
 CREATE TABLE route (
     id            TEXT PRIMARY KEY,
@@ -111,6 +106,9 @@ CREATE TABLE visit (
     cancelled_at     INTEGER,
     cancelled_by     TEXT REFERENCES app_user(id),
     offline          INTEGER NOT NULL DEFAULT 0 CHECK (offline IN (0, 1)),
+    -- The follow-up this visit made ("follow up" with a next visit date); closed if the visit is
+    -- cancelled while it is still open.
+    follow_up_id     TEXT REFERENCES follow_up(id),
     created_at       INTEGER NOT NULL,
     created_by       TEXT NOT NULL REFERENCES app_user(id),
     updated_at       INTEGER NOT NULL,

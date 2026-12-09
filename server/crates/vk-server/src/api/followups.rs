@@ -248,9 +248,10 @@ pub async fn create(State(state): State<AppState>, ctx: WsCtx, Json(b): Json<New
         .await
 }
 
-/// An open visit follow-up for a party on a date, assigned to the person who made it. Used when
-/// a field visit ends with "follow up" and a next visit date (routes.rs); the caller has already
-/// checked the party and the right to record the visit, and writes the audit entry.
+/// An open visit follow-up for a party on a date. Used when a field visit ends with "follow up"
+/// and a next visit date (routes.rs): it is assigned to the visit's person and made by whoever
+/// recorded the outcome. The caller has already checked the party and the right to record the
+/// visit, and writes the audit entry.
 #[allow(clippy::too_many_arguments)]
 pub fn insert_visit_follow_up(
     c: &Connection,
@@ -259,17 +260,30 @@ pub fn insert_visit_follow_up(
     party_id: &str,
     note: Option<&str>,
     next_date: &str,
-    me: &str,
+    assigned_to: &str,
+    created_by: &str,
     offline: bool,
     now: i64,
 ) -> rusqlite::Result<()> {
     let note = note.map(str::trim).filter(|s| !s.is_empty()).map(|s| s.chars().take(2000).collect::<String>());
-    c.execute(
+    c.prepare_cached(
         "INSERT INTO follow_up (id, workspace_id, party_id, kind, note, next_date, assigned_to, status, offline, created_at, created_by, updated_at)
-         VALUES (?1, ?2, ?3, 'visit', ?4, ?5, ?6, 'open', ?7, ?8, ?6, ?8)",
-        params![id, ws, party_id, note, next_date, me, offline, now],
-    )?;
+         VALUES (?1, ?2, ?3, 'visit', ?4, ?5, ?6, 'open', ?7, ?8, ?9, ?8)",
+    )?
+    .execute(params![id, ws, party_id, note, next_date, assigned_to, offline, now, created_by])?;
     Ok(())
+}
+
+/// Close a visit's follow-up as cancelled when the visit is cancelled, if it is still open.
+/// Returns whether it was closed; the caller writes the audit entry.
+pub fn cancel_visit_follow_up(c: &Connection, id: &str, ws: &str, note: &str, me: &str, now: i64) -> rusqlite::Result<bool> {
+    let n = c
+        .prepare_cached(
+            "UPDATE follow_up SET status = 'cancelled', closed_note = ?3, closed_at = ?4, closed_by = ?5, updated_at = ?4, version = version + 1
+             WHERE id = ?1 AND workspace_id = ?2 AND status = 'open'",
+        )?
+        .execute(params![id, ws, note, now, me])?;
+    Ok(n > 0)
 }
 
 #[derive(Deserialize)]

@@ -122,10 +122,12 @@ async fn routes_are_unique_while_live_and_stops_follow_the_viewers_scope() {
     assert_eq!(st, StatusCode::BAD_REQUEST, "the version is required");
 
     // Archive: gone from the list, the name is free again, no more changes.
-    let (st, x) = b.post(&format!("/routes/{}/archive", id(&r)), &b.owner, json!({})).await;
+    let (st, _) = b.post(&format!("/routes/{}/archive", id(&r)), &b.owner, json!({})).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "archiving needs the version");
+    let (st, x) = b.post(&format!("/routes/{}/archive", id(&r)), &b.owner, json!({ "version": r2["version"] })).await;
     assert_eq!(st, StatusCode::OK, "{x}");
     assert_eq!(x["archived"], true);
-    let (st, _) = b.post(&format!("/routes/{}/archive", id(&r)), &b.owner, json!({})).await;
+    let (st, _) = b.post(&format!("/routes/{}/archive", id(&r)), &b.owner, json!({ "version": x["version"] })).await;
     assert_eq!(st, StatusCode::CONFLICT);
     let (_, l) = b.get("/routes", &b.owner).await;
     assert_eq!(l["routes"].as_array().unwrap().len(), 1);
@@ -288,20 +290,37 @@ async fn locations_are_checked_and_far_visits_are_flagged() {
     let good = visit(b, &e.sp, json!({ "party_id": e.lakshmi, "location": { "lat": 12.3, "lng": 76.6, "accuracy_m": 20.0 } })).await;
     let poor = visit(b, &e.sp, json!({ "party_id": e.lakshmi, "location": { "lat": 12.4, "lng": 76.7, "accuracy_m": 150.0 } })).await;
     assert_eq!((good["can"]["set_party_location"].clone(), poor["can"]["set_party_location"].clone()), (json!(true), json!(false)));
-    let (st, _) = b.post(&format!("/parties/{}/location", e.lakshmi), &e.sp, json!({ "visit_id": id(&poor) })).await;
+    let (_, pv) = b.get(&format!("/parties/{}/visits", e.lakshmi), &b.owner).await;
+    let pver = pv["party"]["version"].clone();
+    let (st, _) = b.post(&format!("/parties/{}/location", e.lakshmi), &e.sp, json!({ "visit_id": id(&poor), "version": pver })).await;
     assert_eq!(st, StatusCode::CONFLICT);
+    let (st, _) = b.post(&format!("/parties/{}/location", e.lakshmi), &e.sp, json!({ "visit_id": id(&good) })).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "the party's version is required");
+    let (st, _) = b.post(&format!("/parties/{}/location", e.lakshmi), &e.sp, json!({ "visit_id": id(&good), "version": 999 })).await;
+    assert_eq!(st, StatusCode::CONFLICT, "a stale party version");
     let (st, _) = b.post(&format!("/parties/{}/location", e.ganesh), &e.sp, json!({ "visit_id": id(&good) })).await;
     assert_eq!(st, StatusCode::NOT_FOUND, "not their party");
     let (st, _) = b.post(&format!("/parties/{}/location", e.ganesh), &b.owner, json!({ "visit_id": id(&good) })).await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "the visit is at another party");
     let (_, viewer) = b.member("vani", "Vani Viewer", "viewer").await;
-    let (st, _) = b.post(&format!("/parties/{}/location", e.lakshmi), &viewer, json!({ "visit_id": id(&good) })).await;
+    let (st, _) = b.post(&format!("/parties/{}/location", e.lakshmi), &viewer, json!({ "visit_id": id(&good), "version": pver })).await;
     assert_eq!(st, StatusCode::FORBIDDEN, "parties.view only");
-    let (st, loc) = b.post(&format!("/parties/{}/location", e.lakshmi), &e.sp, json!({ "visit_id": id(&good) })).await;
+    let (st, loc) = b.post(&format!("/parties/{}/location", e.lakshmi), &e.sp, json!({ "visit_id": id(&good), "version": pver })).await;
     assert_eq!(st, StatusCode::OK, "{loc}");
     assert_eq!((loc["location"]["lat"].as_f64(), loc["location"]["lng"].as_f64()), (Some(12.3), Some(76.6)));
     assert_eq!(loc["location"]["set_by"]["name"], "Sunil Sales");
-    assert_eq!(audit_detail(b, "party.location_set", &e.lakshmi)["visit_id"], id(&good).as_str());
+    let a = audit_detail(b, "party.location_set", &e.lakshmi);
+    assert!(a.get("visit_id").is_none(), "{a}");
+    assert_eq!(a["new"], json!({ "lat": 12.3, "lng": 76.6 }));
+    // Replacing it: managers only. A later good visit by the salesperson cannot move the shop.
+    let again = visit(b, &e.sp, json!({ "party_id": e.lakshmi, "location": { "lat": 12.3001, "lng": 76.6, "accuracy_m": 5.0 } })).await;
+    assert_eq!(again["can"]["set_party_location"], false);
+    let (st, _) = b.post(&format!("/parties/{}/location", e.lakshmi), &e.sp, json!({ "visit_id": id(&again), "version": loc["version"] })).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (_, ov) = b.get(&format!("/visits/{}", id(&again)), &b.owner).await;
+    assert_eq!(ov["can"]["set_party_location"], true, "the owner is a manager");
+    let (_, pv) = b.get(&format!("/parties/{}/visits", e.lakshmi), &b.owner).await;
+    assert_eq!(pv["party"]["version"], loc["version"]);
     // Now visits get a distance: near, and about 1.1 km away (far, shown, never blocked).
     let near = visit(b, &e.sp, json!({ "party_id": e.lakshmi, "location": { "lat": 12.3005, "lng": 76.6, "accuracy_m": 10.0 } })).await;
     assert_eq!((near["distance_m"].as_f64(), near["far"].clone()), (Some(56.0), json!(false)));
@@ -313,7 +332,8 @@ async fn locations_are_checked_and_far_visits_are_flagged() {
     assert_eq!(st, StatusCode::OK, "{pv}");
     assert_eq!(pv["party"]["location"]["lat"], 12.3);
     assert_eq!(pv["can_set_location"], false);
-    assert_eq!(pv["visits"].as_array().unwrap().len(), 7);
+    assert_eq!(pv["visits"].as_array().unwrap().len(), 8);
+    assert_eq!(pv["can_see_visits"], true);
     nothing_pushed(b);
 }
 
@@ -346,6 +366,12 @@ async fn coordinates_are_only_for_the_person_and_managers_and_salespeople_keep_t
     let (_, viewer) = b.member("vani", "Vani Viewer", "viewer").await;
     let (_, vv) = b.get(&format!("/visits/{}", id(&mine)), &viewer).await;
     assert_eq!((vv["location"].clone(), vv["location_hidden"].clone(), vv["distance_m"].clone()), (Value::Null, json!(true), Value::Null));
+    assert_eq!((vv["checked_in_at"].clone(), vv["created_at"].clone(), vv["times_hidden"].clone()), (Value::Null, Value::Null, json!(true)));
+    assert_eq!(vv["visit_date"], today());
+    assert!(vv["history"].as_array().unwrap().iter().all(|h| h["at"].is_null() && h["date"] == today().as_str()));
+    // The person and managers get the times.
+    assert!(mine["checked_in_at"].is_i64() && ov["checked_in_at"].is_i64());
+    assert_eq!(mine["recorded_late"], false);
     assert_eq!(vv["can"], json!({ "edit": false, "cancel": false, "set_party_location": false }));
     let (st, _) = b.patch(&format!("/visits/{}", id(&mine)), &viewer, json!({ "version": 1, "note": "x" })).await;
     assert_eq!(st, StatusCode::FORBIDDEN);
@@ -410,7 +436,7 @@ async fn offline_visits_are_accepted_late_with_the_delay_audited_and_follow_ups_
     let (st, ch) = b.patch(&format!("/visits/{}", id(&v2)), &e.sp, json!({ "version": 1, "outcome": "follow_up", "next_visit_on": days_ago(-7),
         "links": [{ "kind": "followup", "target_id": fu["target_id"] }] })).await;
     assert_eq!(st, StatusCode::OK, "{ch}");
-    assert_eq!(ch["links"].as_array().unwrap().len(), 1, "an existing follow-up link means none is made: {ch}");
+    assert_eq!(ch["links"].as_array().unwrap().len(), 2, "the linked follow-up and the visit's own new one: {ch}");
     let (st, _) = b.patch(&format!("/visits/{}", id(&v2)), &e.sp, json!({ "version": 2, "links": [{ "kind": "order", "target_id": "no-such-order" }] })).await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
     let (st, _) = b.patch(&format!("/visits/{}", id(&v2)), &e.sp, json!({ "version": 2, "links": [{ "kind": "photo", "target_id": "x" }] })).await;
@@ -449,6 +475,9 @@ async fn one_plan_covers_two_companies_and_a_collection_executive_records_visits
     assert_eq!(v["company"]["name"], "Vamana Enterprises");
     let ws: String = b.h.state.0.store.read(|c| c.query_row("SELECT workspace_id FROM audit_log WHERE entity_id = ?1", [id(&v)], |r| r.get(0))).unwrap();
     assert_eq!(ws, vam);
+    // The plan's audit entry (in Demo Traders, where it was saved) names only Demo Traders' stop.
+    let a = audit_detail(b, "visit_plan.saved", &id(&p));
+    assert_eq!(a["new_stops"], json!([{ "party_id": e.lakshmi, "status": "planned" }]));
     // A stop ID of another party is not trusted: the visit is kept as unplanned.
     let v2 = visit(b, &b.owner, json!({ "party_id": e.ganesh, "plan_stop_id": p["stops"][0]["id"], "location_status": "denied" })).await;
     assert_eq!(v2["plan_stop_id"], Value::Null);
@@ -492,7 +521,7 @@ async fn the_visit_list_defaults_to_the_last_30_days_and_last_visit_shows_anyone
     let (st, p) = b.put("/visit-plans", &e.sp, json!({ "date": today(), "stops": [{ "workspace_id": b.ws, "party_id": e.lakshmi }] })).await;
     assert_eq!(st, StatusCode::OK, "{p}");
     let last = p["stops"][0]["last_visit"].clone();
-    assert_eq!(last["at"], recent["checked_in_at"]);
+    assert_eq!(last["at"], Value::Null, "the salesperson cannot see the owner's visit, so no time");
     assert_eq!((last["date"].as_str(), last["outcome"].as_str()), (Some(today().as_str()), Some("order_taken")));
     assert_eq!(last["person"]["name"], "Asha Owner");
     let mut keys: Vec<&str> = last.as_object().unwrap().keys().map(String::as_str).collect();
@@ -502,13 +531,292 @@ async fn the_visit_list_defaults_to_the_last_30_days_and_last_visit_shows_anyone
     assert_eq!(st, StatusCode::NOT_FOUND, "the visit itself stays hidden");
     // The party page too; a cancelled visit does not count.
     let (_, pv) = b.get(&format!("/parties/{}/visits", e.lakshmi), &e.sp).await;
-    assert_eq!(pv["last_visit"]["at"], recent["checked_in_at"]);
+    assert_eq!((pv["last_visit"]["at"].clone(), pv["last_visit"]["outcome"].as_str()), (Value::Null, Some("order_taken")));
+    let (_, pv) = b.get(&format!("/parties/{}/visits", e.lakshmi), &b.owner).await;
+    assert_eq!(pv["last_visit"]["at"], recent["checked_in_at"], "the owner sees that visit, so the time too");
+    // An accountant (parties.view, no routes.view) sees the party and nothing about visits.
+    let (_, acct) = b.member("ravi", "Ravi Accountant", "accountant").await;
+    let (st, pa) = b.get(&format!("/parties/{}/visits", e.lakshmi), &acct).await;
+    assert_eq!(st, StatusCode::OK, "{pa}");
+    assert_eq!((pa["last_visit"].clone(), pa["visits"].clone(), pa["can_see_visits"].clone()), (Value::Null, json!([]), json!(false)));
+    let (_, pv) = b.get(&format!("/parties/{}/visits", e.lakshmi), &e.sp).await;
     assert!(pv["visits"].as_array().unwrap().is_empty());
     let (st, _) = b.post(&format!("/visits/{}/cancel", id(&recent)), &b.owner, json!({ "version": 1, "reason": "Entered twice" })).await;
     assert_eq!(st, StatusCode::OK);
-    let (_, pv) = b.get(&format!("/parties/{}/visits", e.lakshmi), &e.sp).await;
+    let (_, pv) = b.get(&format!("/parties/{}/visits", e.lakshmi), &b.owner).await;
     assert_eq!(pv["last_visit"]["at"], old["checked_in_at"]);
     let (_, pv) = b.get(&format!("/parties/{}/visits", e.ganesh), &b.owner).await;
     assert_eq!(pv["last_visit"], Value::Null);
+    nothing_pushed(b);
+}
+
+// ---------- the review fixes ----------
+
+fn sql(b: &Books, q: &str, args: &[&str]) {
+    b.h.state.0.store.write(|tx| tx.execute(q, rusqlite::params_from_iter(args.iter())).map(|_| ()).map_err(vk_store::Error::from)).unwrap();
+}
+
+fn one(b: &Books, q: &str, arg: &str) -> Value {
+    b.h.state
+        .0
+        .store
+        .read(|c| {
+            c.query_row(q, [arg], |r| {
+                Ok(match r.get_ref(0)? {
+                    rusqlite::types::ValueRef::Null => Value::Null,
+                    rusqlite::types::ValueRef::Integer(i) => json!(i),
+                    rusqlite::types::ValueRef::Real(f) => json!(f),
+                    rusqlite::types::ValueRef::Text(t) => json!(String::from_utf8_lossy(t)),
+                    rusqlite::types::ValueRef::Blob(_) => Value::Null,
+                })
+            })
+        })
+        .unwrap()
+}
+
+/// A member limited to a new Hassan branch, on the Warehouse Staff role changed to routes view,
+/// assign and edit plus sales.create at Branch scope (no parties.view). Ganesh is in Hassan.
+async fn branch_member(e: &Env) -> (String, String) {
+    let b = &e.b;
+    let (uid, token) = b.member("bina", "Bina Branch", "warehouse_staff").await;
+    let (st, br) = b.post("/branches", &b.owner, json!({ "code": "HSN", "name": "Hassan" })).await;
+    assert_eq!(st, StatusCode::OK, "{br}");
+    let (_, members) = b.get("/members", &b.owner).await;
+    let m = members["members"].as_array().unwrap().iter().find(|m| m["display_name"] == "Bina Branch").unwrap().clone();
+    let (st, v) = b.patch(&format!("/members/{}", m["member_id"].as_str().unwrap()), &b.owner, json!({ "branch_ids": [br["id"]], "version": m["version"] })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (_, roles) = b.get("/roles", &b.owner).await;
+    let role = roles["roles"].as_array().unwrap().iter().find(|r| r["code"] == "warehouse_staff").unwrap().clone();
+    let perms: Vec<Value> = [("routes", "view"), ("routes", "assign"), ("routes", "edit"), ("sales", "create")]
+        .iter()
+        .map(|(m, a)| json!({ "module": m, "action": a, "scope": "branch" }))
+        .collect();
+    let (st, v) = b.put(&format!("/roles/{}/permissions", role["id"].as_str().unwrap()), &b.owner, json!({ "version": role["version"], "permissions": perms })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    sql(b, "UPDATE party SET branch_id = ?1 WHERE id = ?2", &[br["id"].as_str().unwrap(), &e.ganesh]);
+    (uid, token)
+}
+
+#[tokio::test]
+async fn branch_scope_hidden_stops_and_details_and_viewers_cannot_record() {
+    let e = env().await;
+    let b = &e.b;
+    let (_, bina) = branch_member(&e).await;
+    // A follow-up of Ganesh, linked to the owner's visit there.
+    let (st, f) = b.post("/follow-ups", &b.owner, json!({ "party_id": e.ganesh, "kind": "note", "note": "Ask about the cheque", "next_date": days_ago(-3) })).await;
+    assert_eq!(st, StatusCode::OK, "{f}");
+    let at_ganesh = visit(b, &b.owner, json!({ "party_id": e.ganesh, "location": { "lat": 12.3, "lng": 76.6, "accuracy_m": 8.0 },
+        "links": [{ "kind": "followup", "target_id": id(&f) }] })).await;
+    assert_eq!(at_ganesh["links"].as_array().unwrap().len(), 1);
+    let at_lakshmi = visit(b, &b.owner, json!({ "party_id": e.lakshmi, "location_status": "denied" })).await;
+    // Bina sees the Hassan party's visit (no coordinates, no times, no follow-up link without
+    // parties.view), not Lakshmi's.
+    let (_, l) = b.get("/visits", &bina).await;
+    let rows = l["visits"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{l}");
+    assert_eq!(rows[0]["id"], at_ganesh["id"]);
+    assert_eq!((rows[0]["location"].clone(), rows[0]["checked_in_at"].clone(), rows[0]["links"].clone()), (Value::Null, Value::Null, json!([])));
+    assert_eq!(l["can_see_team"], true);
+    let (st, _) = b.get(&format!("/visits/{}", id(&at_lakshmi)), &bina).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    // Bina records at Ganesh, not at Lakshmi; she edits Ganesh visits with routes.edit Branch.
+    visit(b, &bina, json!({ "party_id": e.ganesh, "location_status": "denied" })).await;
+    let (st, _) = b.post("/visits", &bina, json!({ "party_id": e.lakshmi, "location_status": "denied" })).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, v) = b.patch(&format!("/visits/{}", id(&at_ganesh)), &bina, json!({ "version": 1, "note": "Seen by the branch" })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    // Route: Bina sees only Ganesh; replacing the stops keeps Lakshmi.
+    let (_, r) = b.post("/routes", &b.owner, json!({ "name": "Hassan loop", "stops": [e.lakshmi, e.ganesh] })).await;
+    let (_, rb) = b.get(&format!("/routes/{}", id(&r)), &bina).await;
+    assert_eq!((rb["stops"].as_array().unwrap().len(), rb["hidden_stops"].as_i64()), (1, Some(1)));
+    assert_eq!(rb["can"]["edit"], true);
+    let (st, v) = b.patch(&format!("/routes/{}", id(&r)), &bina, json!({ "version": r["version"], "stops": [e.ganesh] })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (_, ro) = b.get(&format!("/routes/{}", id(&r)), &b.owner).await;
+    assert_eq!(ro["stops"].as_array().unwrap().iter().map(|s| s["party_id"].clone()).collect::<Vec<_>>(), vec![json!(e.ganesh), json!(e.lakshmi)]);
+
+    // Plan: the salesperson collects at Ganesh too. Bina plans their day: Lakshmi stays, hidden.
+    let (st, _) = b.patch(&format!("/parties/{}", e.ganesh), &b.owner, json!({ "collector_id": e.spid })).await;
+    assert_eq!(st, StatusCode::OK);
+    let d = today();
+    let (_, p) = b.put("/visit-plans", &b.owner, json!({ "date": d, "person_id": e.spid, "stops": [{ "workspace_id": b.ws, "party_id": e.lakshmi }] })).await;
+    let (st, pb) = b.get(&format!("/visit-plans?person_id={}", e.spid), &bina).await;
+    assert_eq!(st, StatusCode::OK, "{pb}");
+    assert_eq!((pb["stops"].as_array().unwrap().len(), pb["hidden_stops"].as_i64()), (0, Some(1)));
+    let (st, pb) = b.put("/visit-plans", &bina, json!({ "date": d, "person_id": e.spid, "version": p["version"], "stops": [{ "workspace_id": b.ws, "party_id": e.ganesh }] })).await;
+    assert_eq!(st, StatusCode::OK, "{pb}");
+    let (_, po) = b.get(&format!("/visit-plans?person_id={}", e.spid), &b.owner).await;
+    assert_eq!(po["stops"].as_array().unwrap().iter().map(|s| s["party"]["name"].clone()).collect::<Vec<_>>(), vec![json!("Ganesh Agencies"), json!("Lakshmi Stores")]);
+    // Plans for someone outside the organisation are not found.
+    let (st, _) = b.get("/visit-plans?person_id=no-such-person", &b.owner).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // A Viewer looks but never records: no visits, no plan stops.
+    let (_, viewer) = b.member("vani", "Vani Viewer", "viewer").await;
+    let (st, _) = b.post("/visits", &viewer, json!({ "party_id": e.ganesh, "location_status": "denied" })).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = b.put("/visit-plans", &viewer, json!({ "date": d, "stops": [{ "workspace_id": b.ws, "party_id": e.lakshmi }] })).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (_, vp) = b.get("/visit-plans", &viewer).await;
+    assert_eq!(vp["can"]["edit"], false);
+    nothing_pushed(b);
+}
+
+#[tokio::test]
+async fn party_location_rules_far_needs_a_good_reading_and_the_audit_keeps_only_far() {
+    let e = env().await;
+    let b = &e.b;
+    let ver = |v: &Value| v["party"]["version"].clone();
+    let (_, pv) = b.get(&format!("/parties/{}/visits", e.ganesh), &b.owner).await;
+    // A good reading from more than 7 days ago is refused.
+    let old = visit(b, &b.owner, json!({ "party_id": e.ganesh, "checked_in_at": now_ms() - 8 * 86_400_000,
+        "location": { "lat": 12.3, "lng": 76.6, "accuracy_m": 10.0 } })).await;
+    assert_eq!(old["can"]["set_party_location"], false);
+    assert_eq!(old["recorded_late"], true);
+    let (st, _) = b.post(&format!("/parties/{}/location", e.ganesh), &b.owner, json!({ "visit_id": id(&old), "version": ver(&pv) })).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let fresh = visit(b, &b.owner, json!({ "party_id": e.ganesh, "location": { "lat": 12.3, "lng": 76.6, "accuracy_m": 10.0 } })).await;
+    let (st, loc) = b.post(&format!("/parties/{}/location", e.ganesh), &b.owner, json!({ "visit_id": id(&fresh), "version": ver(&pv) })).await;
+    assert_eq!(st, StatusCode::OK, "{loc}");
+    // Denied: no distance, no flag. A poor reading far away: the distance (for the person), but
+    // no flag either way.
+    let denied = visit(b, &b.owner, json!({ "party_id": e.ganesh, "location_status": "denied" })).await;
+    assert_eq!((denied["distance_m"].clone(), denied["far"].clone()), (Value::Null, Value::Null));
+    let poor = visit(b, &b.owner, json!({ "party_id": e.ganesh, "location": { "lat": 12.32, "lng": 76.6, "accuracy_m": 400.0 } })).await;
+    assert_eq!(poor["far"], Value::Null);
+    assert!(poor["distance_m"].as_f64().unwrap() > 2000.0);
+    let good_far = visit(b, &b.owner, json!({ "party_id": e.ganesh, "location": { "lat": 12.32, "lng": 76.6, "accuracy_m": 30.0 } })).await;
+    assert_eq!(good_far["far"], true);
+    let a = audit_detail(b, "visit.checked_in", &id(&good_far));
+    assert_eq!(a["far"], true);
+    assert!(a.get("distance_m").is_none() && a.get("accuracy_m").is_none() && a.get("lat").is_none(), "{a}");
+    assert_eq!(audit_detail(b, "visit.checked_in", &id(&poor))["far"], Value::Null);
+    nothing_pushed(b);
+}
+
+#[tokio::test]
+async fn late_check_ins_offline_edit_windows_and_managers_changing_others_visits() {
+    let e = env().await;
+    let b = &e.b;
+    // Online, but checked in 7 hours ago: recorded late, the delay audited, seen by everyone.
+    let late = visit(b, &e.sp, json!({ "party_id": e.lakshmi, "location_status": "denied", "checked_in_at": now_ms() - 7 * 3_600_000 })).await;
+    assert_eq!(late["recorded_late"], true);
+    assert!(audit_detail(b, "visit.checked_in", &id(&late))["delay_days"].is_i64());
+    let (_, viewer) = b.member("vani", "Vani Viewer", "viewer").await;
+    let (_, vv) = b.get(&format!("/visits/{}", id(&late)), &viewer).await;
+    assert_eq!((vv["recorded_late"].clone(), vv["checked_in_at"].clone()), (json!(true), Value::Null));
+    let now = visit(b, &e.sp, json!({ "party_id": e.lakshmi, "location_status": "denied" })).await;
+    assert_eq!(now["recorded_late"], false);
+    assert_eq!(audit_detail(b, "visit.checked_in", &id(&now))["delay_days"], Value::Null);
+
+    // Yesterday's visit: the salesperson cannot cancel it online today; the owner (a manager) can.
+    let y = visit(b, &e.sp, json!({ "party_id": e.lakshmi, "location_status": "denied", "checked_in_at": now_ms() - 86_400_000 })).await;
+    assert_eq!(y["can"]["cancel"], false);
+    let (st, _) = b.post(&format!("/visits/{}/cancel", id(&y)), &e.sp, json!({ "version": 1, "reason": "Wrong day" })).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, c) = b.post(&format!("/visits/{}/cancel", id(&y)), &b.owner, json!({ "version": 1, "reason": "Wrong day" })).await;
+    assert_eq!(st, StatusCode::OK, "{c}");
+    assert_eq!(c["cancelled_by"]["name"], "Asha Owner");
+
+    // An offline change counts on the phone's day only within 3 days of the visit.
+    let five = visit(b, &e.sp, json!({ "party_id": e.lakshmi, "location_status": "denied", "offline": true, "written_at": days_ago(5),
+        "checked_in_at": now_ms() - 5 * 86_400_000 })).await;
+    let (st, _) = b.patch(&format!("/visits/{}", id(&five)), &e.sp, json!({ "version": 1, "note": "late", "offline": true, "written_at": days_ago(1) })).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "4 days after the visit");
+    let (st, v) = b.patch(&format!("/visits/{}", id(&five)), &e.sp, json!({ "version": 1, "note": "on time", "offline": true, "written_at": days_ago(5) })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    // The owner records "follow up" on the salesperson's visit: the follow-up is the
+    // salesperson's. Cancelling the visit closes it.
+    let (st, ch) = b.patch(&format!("/visits/{}", id(&now)), &b.owner, json!({ "version": 1, "outcome": "follow_up", "next_visit_on": days_ago(-4) })).await;
+    assert_eq!(st, StatusCode::OK, "{ch}");
+    let fid = ch["links"].as_array().unwrap().iter().find(|l| l["kind"] == "followup").unwrap()["target_id"].as_str().unwrap().to_string();
+    assert_eq!(one(b, "SELECT assigned_to FROM follow_up WHERE id = ?1", &fid), json!(e.spid));
+    let (_, me) = b.h.get("/me", &b.owner).await;
+    assert_eq!(one(b, "SELECT created_by FROM follow_up WHERE id = ?1", &fid), me["user"]["id"]);
+    let (st, c) = b.post(&format!("/visits/{}/cancel", id(&now)), &b.owner, json!({ "version": ch["version"], "reason": "Duplicate" })).await;
+    assert_eq!(st, StatusCode::OK, "{c}");
+    assert_eq!(one(b, "SELECT status FROM follow_up WHERE id = ?1", &fid), json!("cancelled"));
+    assert_eq!(audit_detail(b, "follow_up.closed", &fid)["visit_id"], id(&now).as_str());
+    nothing_pushed(b);
+}
+
+#[tokio::test]
+async fn plan_stops_link_only_on_their_day_archived_parties_and_load_route_edges() {
+    let e = env().await;
+    let b = &e.b;
+    let tomorrow = days_ago(-1);
+    let (_, pt) = b.put("/visit-plans", &e.sp, json!({ "date": tomorrow, "stops": [{ "workspace_id": b.ws, "party_id": e.lakshmi }] })).await;
+    let v = visit(b, &e.sp, json!({ "party_id": e.lakshmi, "plan_stop_id": pt["stops"][0]["id"], "location_status": "denied" })).await;
+    assert_eq!(v["plan_stop_id"], Value::Null, "tomorrow's stop is not today's visit");
+    // Visiting a skipped stop puts it back to planned (and it shows visited).
+    let (_, p) = b.put("/visit-plans", &e.sp, json!({ "date": today(), "stops": [{ "workspace_id": b.ws, "party_id": e.lakshmi }] })).await;
+    let stop = id(&p["stops"][0]);
+    let (st, _) = b.post(&format!("/visit-plans/stops/{stop}/skip"), &e.sp, json!({ "reason": "Rain" })).await;
+    assert_eq!(st, StatusCode::OK);
+    visit(b, &e.sp, json!({ "party_id": e.lakshmi, "plan_stop_id": stop, "location_status": "denied" })).await;
+    assert_eq!(one(b, "SELECT status FROM visit_plan_stop WHERE id = ?1", &stop), json!("planned"));
+    let (_, p) = b.get("/visit-plans", &e.sp).await;
+    assert_eq!(p["stops"][0]["status"], "visited");
+
+    // Load a route: a stale version and an archived route are refused; an archived party is counted.
+    let (_, r) = b.post("/routes", &b.owner, json!({ "name": "Both", "stops": [e.lakshmi, e.ganesh] })).await;
+    let (_, mine) = b.put("/visit-plans", &b.owner, json!({ "date": tomorrow, "stops": [] })).await;
+    let (st, _) = b.post("/visit-plans/load-route", &b.owner, json!({ "date": tomorrow, "route_id": id(&r), "version": 99 })).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let kept = visit(b, &b.owner, json!({ "id": "owner-ganesh-0001", "party_id": e.ganesh, "location_status": "denied" })).await;
+    sql(b, "UPDATE party SET archived_at = 1 WHERE id = ?1", &[&e.ganesh]);
+    let (st, l) = b.post("/visit-plans/load-route", &b.owner, json!({ "date": tomorrow, "route_id": id(&r), "version": mine["version"] })).await;
+    assert_eq!(st, StatusCode::OK, "{l}");
+    assert_eq!(l["loaded"], json!({ "added": 1, "already_planned": 0, "not_in_scope": 0, "archived": 1 }));
+    // Archived: not added to a plan, no new visit; a resend of a stored visit is still answered.
+    let (st, x) = b.put("/visit-plans", &b.owner, json!({ "date": tomorrow, "version": l["version"], "stops": [
+        { "workspace_id": b.ws, "party_id": e.lakshmi }, { "workspace_id": b.ws, "party_id": e.ganesh }] })).await;
+    assert_eq!((st, x["error"].as_str()), (StatusCode::CONFLICT, Some("party_archived")), "{x}");
+    let (st, x) = b.post("/visits", &b.owner, json!({ "party_id": e.ganesh, "location_status": "denied" })).await;
+    assert_eq!((st, x["error"].as_str()), (StatusCode::CONFLICT, Some("party_archived")));
+    let again = visit(b, &b.owner, json!({ "id": "owner-ganesh-0001", "party_id": e.ganesh, "location_status": "denied" })).await;
+    assert_eq!(again["id"], kept["id"]);
+    let (_, ar) = b.get(&format!("/routes/{}", id(&r)), &b.owner).await;
+    let (st, _) = b.post(&format!("/routes/{}/archive", id(&r)), &b.owner, json!({ "version": ar["version"] })).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = b.post("/visit-plans/load-route", &b.owner, json!({ "date": tomorrow, "route_id": id(&r) })).await;
+    assert_eq!(st, StatusCode::CONFLICT, "archived route");
+    nothing_pushed(b);
+}
+
+#[tokio::test]
+async fn links_need_a_live_record_the_person_may_see_and_the_offline_pack_holds_the_day() {
+    let e = env().await;
+    let b = &e.b;
+    let (st, f) = b.post("/follow-ups", &e.sp, json!({ "party_id": e.lakshmi, "kind": "note", "note": "Call back", "next_date": days_ago(-2) })).await;
+    assert_eq!(st, StatusCode::OK, "{f}");
+    let (st, _) = b.post(&format!("/follow-ups/{}/close", id(&f)), &e.sp, json!({ "status": "cancelled" })).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = b.post("/visits", &e.sp, json!({ "party_id": e.lakshmi, "location_status": "denied", "links": [{ "kind": "followup", "target_id": id(&f) }] })).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "a cancelled follow-up");
+    // A collection executive has no sales.view: no order links.
+    let (ceid, ce) = b.member("kiran", "Kiran Collects", "collection_executive").await;
+    b.patch(&format!("/parties/{}", e.ganesh), &b.owner, json!({ "collector_id": ceid })).await;
+    let (st, _) = b.post("/visits", &ce, json!({ "party_id": e.ganesh, "location_status": "denied", "links": [{ "kind": "order", "target_id": "some-order-id" }] })).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // The offline pack: today's plan, the salesperson's routes and parties, no coordinates.
+    let (_, r) = b.post("/routes", &b.owner, json!({ "name": "Friday", "assigned_to": e.spid, "stops": [e.ganesh, e.lakshmi] })).await;
+    let (_, _) = b.put("/visit-plans", &e.sp, json!({ "date": today(), "stops": [{ "workspace_id": b.ws, "party_id": e.lakshmi }] })).await;
+    let (st, pack) = b.get("/visits/offline-pack", &e.sp).await;
+    assert_eq!(st, StatusCode::OK, "{pack}");
+    assert_eq!((pack["today"].as_str(), pack["tomorrow"].as_str()), (Some(today().as_str()), Some(days_ago(-1).as_str())));
+    assert_eq!(pack["plans"][0]["stops"].as_array().unwrap().len(), 1);
+    assert_eq!(pack["plans"][1]["stops"], json!([]));
+    assert_eq!(pack["routes"], json!([{ "id": id(&r), "workspace_id": b.ws, "name": "Friday", "days": [], "party_ids": [e.lakshmi] }]));
+    assert_eq!(pack["companies"][0]["can_record"], true);
+    assert_eq!(pack["companies"][0]["parties"].as_array().unwrap().iter().map(|p| p["name"].clone()).collect::<Vec<_>>(), vec![json!("Lakshmi Stores")]);
+    assert!(!pack.to_string().contains("\"lat\""), "no coordinates in the pack");
+    assert_eq!(pack["far_m"], 300.0);
+    let (_, viewer) = b.member("vani", "Vani Viewer", "viewer").await;
+    let (_, vpack) = b.get("/visits/offline-pack", &viewer).await;
+    assert_eq!(vpack["companies"][0]["can_record"], false);
     nothing_pushed(b);
 }
