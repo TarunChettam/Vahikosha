@@ -10,7 +10,7 @@ pub enum ApiError {
     BadRequest(String),
     #[error("sign-in required")]
     Unauthorized,
-    #[error("{0}")]
+    #[error("{1}")]
     Denied(&'static str, String),
     #[error("you do not have permission to do this")]
     Forbidden,

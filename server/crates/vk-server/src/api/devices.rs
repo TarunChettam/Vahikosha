@@ -376,7 +376,7 @@ fn load_att(c: &Connection, ws: &str, id: &str, version: i64) -> ApiResult<Att> 
 }
 
 /// Revoke this person's sessions on the device unless the device is still active for them in another business.
-fn end_sessions_if_unattached(c: &Connection, device_id: &str, user_id: &str) -> ApiResult<()> {
+pub(crate) fn end_sessions_if_unattached(c: &Connection, device_id: &str, user_id: &str) -> ApiResult<()> {
     let still: i64 = c.query_row(
         "SELECT count(*) FROM device_attachment WHERE device_id = ?1 AND user_id = ?2 AND status = 'active'",
         params![device_id, user_id],
@@ -459,9 +459,11 @@ pub async fn attachment_action(
                             return Err(ApiError::BadRequest("you cannot delete the device you are using".into()));
                         }
                         if matches!(att.status.as_str(), "active" | "pending") {
+                            // A device never approved is recorded as rejected, a live one as detached.
+                            let ended = if att.status == "pending" { "rejected" } else { "detached" };
                             tx.execute(
-                                "UPDATE device_attachment SET status = 'detached', ended_at = ?1, decided_by = ?2, decision_note = ?3 WHERE id = ?4",
-                                params![now, me, note, att_id],
+                                "UPDATE device_attachment SET status = ?1, ended_at = ?2, decided_by = ?3, decision_note = ?4 WHERE id = ?5",
+                                params![ended, now, me, note, att_id],
                             )?;
                             end_sessions_if_unattached(tx, &att.device_id, &att.user_id)?;
                         }

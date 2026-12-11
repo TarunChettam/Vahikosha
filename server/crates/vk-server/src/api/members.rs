@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 use vk_store::clock::now_ms;
 use vk_store::ids::new_id;
 
-use super::ok;
+use super::devices::end_sessions_if_unattached;
+use super::{device_event, ok};
 use super::setup::validate_login_id;
 use crate::auth::hash_password;
 use crate::error::{ApiError, ApiResult};
@@ -134,6 +135,7 @@ pub async fn add_member(
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?;
+                let reactivated = earlier.is_some();
                 let member_id = match earlier {
                     Some((_, st)) if st == "active" => {
                         return Err(ApiError::Conflict("this person is already a member of this business".into()));
@@ -156,7 +158,7 @@ pub async fn add_member(
                 };
                 set_branches(tx, &ctx.workspace_id, &member_id, &req.branch_ids)?;
                 ctx.audit(tx, "member.added", "workspace_member", Some(&member_id),
-                          json!({ "login_id": login_id, "role": req.role_code, "new_user": created }))?;
+                          json!({ "login_id": login_id, "role": req.role_code, "new_user": created, "reactivated": reactivated }))?;
                 Ok(Json(json!({ "member_id": member_id, "user_id": user_id, "new_user": created })))
             })
         })
@@ -262,14 +264,9 @@ pub async fn update_member(
                     set_branches(tx, &ctx.workspace_id, &member_id, b)?;
                 }
                 if req.status.as_deref() == Some("removed") {
-                    // Removing someone detaches their devices from this business and signs them out.
-                    let now = now_ms();
-                    tx.execute(
-                        "UPDATE device_attachment SET status = 'detached', ended_at = ?1, decided_by = ?2, version = version + 1
-                         WHERE workspace_id = ?3 AND user_id = ?4 AND status IN ('pending','active')",
-                        params![now, ctx.auth.user_id, ctx.workspace_id, user_id],
-                    )?;
-                    tx.execute("UPDATE device_session SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL", params![now, user_id])?;
+                    // Removing someone detaches their devices from this business and signs them out
+                    // of the devices that no longer belong to any company.
+                    detach_member_devices(tx, &ctx, &user_id, now_ms())?;
                 }
                 ctx.audit(tx, "member.updated", "workspace_member", Some(&member_id),
                           json!({ "role": req.role_code, "status": req.status, "branches": req.branch_ids }))?;
@@ -284,11 +281,38 @@ pub struct MemberActionBody {
     pub version: i64,
 }
 
-/// Owner actions on a person (Tarun, 9 Dec 2026):
-/// - revoke: block their sign-in everywhere and sign out all their devices; they stay listed.
+/// Detaches a person's devices from this business, records it in each device's history,
+/// and signs them out only of devices left with no company at all.
+fn detach_member_devices(c: &Connection, ctx: &WsCtx, user_id: &str, now: i64) -> ApiResult<Vec<String>> {
+    let mut stmt = c.prepare(
+        "SELECT id, device_id, status FROM device_attachment WHERE workspace_id = ?1 AND user_id = ?2 AND status IN ('pending','active')",
+    )?;
+    let rows: Vec<(String, String, String)> = stmt
+        .query_map(params![ctx.workspace_id, user_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut devices = Vec::new();
+    for (att_id, device_id, status) in rows {
+        let ended = if status == "pending" { "rejected" } else { "detached" };
+        c.execute(
+            "UPDATE device_attachment SET status = ?1, ended_at = ?2, decided_by = ?3, version = version + 1 WHERE id = ?4",
+            params![ended, now, ctx.auth.user_id, att_id],
+        )?;
+        device_event(c, &device_id, Some(&ctx.workspace_id), "detach", Some(&ctx.auth.user_id),
+                     json!({ "attachment_id": att_id, "reason": "person removed" }))?;
+        end_sessions_if_unattached(c, &device_id, user_id)?;
+        devices.push(device_id);
+    }
+    Ok(devices)
+}
+
+/// Owner actions on a person (Tarun, 9 Dec 2026; tightened 11 Dec after review):
+/// - revoke: block their sign-in and sign out all their devices; they stay listed.
 /// - restore: let them sign in again after a revoke.
 /// - delete: remove them from this business, detach their devices and take them off the list.
 ///   Their name stays on entries and in the audit log; adding the same login again brings them back.
+///
+/// All three need an Owner. Sign-in is one switch for the whole server, so revoke and restore
+/// also need the caller to be an Owner in every company the person is in.
 pub async fn member_action(
     State(state): State<AppState>,
     ctx: WsCtx,
@@ -302,55 +326,80 @@ pub async fn member_action(
     if member_id == ctx.member_id {
         return Err(ApiError::BadRequest("you cannot revoke or delete yourself".into()));
     }
+    if ctx.role_code != "owner" {
+        return Err(ApiError::Denied("owner_only", "only an Owner can revoke, restore or delete a person".into()));
+    }
     state
         .db(move |s| {
             s.store.write(|tx| {
-                let (user_id, role, version): (String, String, i64) = tx
+                let (user_id, role): (String, String) = tx
                     .query_row(
-                        "SELECT m.user_id, r.code, m.version FROM workspace_member m JOIN role r ON r.id = m.role_id
+                        "SELECT m.user_id, r.code FROM workspace_member m JOIN role r ON r.id = m.role_id
                          WHERE m.id = ?1 AND m.workspace_id = ?2 AND m.hidden_at IS NULL",
                         params![member_id, ctx.workspace_id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?
                     .ok_or(ApiError::NotFound)?;
-                if version != body.version {
-                    return Err(ApiError::Conflict("someone else changed this person; reload and try again".into()));
-                }
                 if role == "owner" {
                     return Err(ApiError::Denied("owner_only", "an Owner cannot be revoked or deleted; change their role first".into()));
                 }
                 let now = now_ms();
+                // Every action bumps the version, so an old or repeated request is refused.
+                let n = tx.execute(
+                    "UPDATE workspace_member SET updated_at = ?1, version = version + 1 WHERE id = ?2 AND version = ?3",
+                    params![now, member_id, body.version],
+                )?;
+                if n == 0 {
+                    return Err(ApiError::Conflict("someone else changed this person; reload and try again".into()));
+                }
+                let old_status: String = tx.query_row("SELECT status FROM app_user WHERE id = ?1", [&user_id], |r| r.get(0))?;
+                let mut detail = json!({ "user_id": user_id, "sign_in_before": old_status });
                 match action.as_str() {
                     "revoke" | "restore" => {
-                        // Sign-in is per person, across all companies, so only an Owner may block it.
-                        if ctx.role_code != "owner" {
-                            return Err(ApiError::Denied("owner_only", "only an Owner can revoke or restore a person's sign-in".into()));
+                        // Companies this person is in where the caller is not an active Owner.
+                        let others: Vec<String> = {
+                            let mut stmt = tx.prepare(
+                                "SELECT w.name FROM workspace_member m JOIN workspace w ON w.id = m.workspace_id
+                                 WHERE m.user_id = ?1 AND m.status = 'active' AND m.workspace_id <> ?2
+                                   AND NOT EXISTS (
+                                     SELECT 1 FROM workspace_member o JOIN role r ON r.id = o.role_id
+                                     WHERE o.workspace_id = m.workspace_id AND o.user_id = ?3 AND o.status = 'active' AND r.code = 'owner')
+                                 ORDER BY w.name",
+                            )?;
+                            stmt.query_map(params![user_id, ctx.workspace_id, ctx.auth.user_id], |r| r.get(0))?
+                                .collect::<Result<_, _>>()?
+                        };
+                        if !others.is_empty() {
+                            return Err(ApiError::Denied(
+                                "owner_only",
+                                format!(
+                                    "this person also works in {}, where you are not the Owner, so you cannot change their sign-in. Use Delete person to take them out of this business instead",
+                                    others.join(", ")
+                                ),
+                            ));
                         }
                         let st = if action == "revoke" { "disabled" } else { "active" };
                         tx.execute("UPDATE app_user SET status = ?1, updated_at = ?2 WHERE id = ?3", params![st, now, user_id])?;
                         if action == "revoke" {
                             tx.execute("UPDATE device_session SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL", params![now, user_id])?;
                         }
+                        detail["sign_in_after"] = json!(st);
                     }
                     _ => {
                         tx.execute(
-                            "UPDATE workspace_member SET status = 'removed', hidden_at = ?1, updated_at = ?1, version = version + 1 WHERE id = ?2",
+                            "UPDATE workspace_member SET status = 'removed', hidden_at = ?1 WHERE id = ?2",
                             params![now, member_id],
                         )?;
-                        tx.execute(
-                            "UPDATE device_attachment SET status = 'detached', ended_at = ?1, decided_by = ?2, version = version + 1
-                             WHERE workspace_id = ?3 AND user_id = ?4 AND status IN ('pending','active')",
-                            params![now, ctx.auth.user_id, ctx.workspace_id, user_id],
-                        )?;
+                        let devices = detach_member_devices(tx, &ctx, &user_id, now)?;
                         tx.execute(
                             "UPDATE device_attachment SET hidden_at = ?1 WHERE workspace_id = ?2 AND user_id = ?3 AND hidden_at IS NULL",
                             params![now, ctx.workspace_id, user_id],
                         )?;
-                        tx.execute("UPDATE device_session SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL", params![now, user_id])?;
+                        detail["devices_detached"] = json!(devices);
                     }
                 }
-                ctx.audit(tx, &format!("member.{action}"), "workspace_member", Some(&member_id), json!({ "user_id": user_id }))?;
+                ctx.audit(tx, &format!("member.{action}"), "workspace_member", Some(&member_id), detail)?;
                 Ok(ok())
             })
         })
