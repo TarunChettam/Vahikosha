@@ -1,5 +1,5 @@
-// Working with no signal: write receipts and follow-up notes for your own parties, and look up
-// products, stock and prices. Everything is kept encrypted on this phone; what is written here is
+// Working with no signal: write receipts and follow-up notes for your own parties, record today's
+// visits (check-in and outcome), and look up products, stock and prices. Everything is kept encrypted on this phone; what is written here is
 // sent the next time it reaches Vahikosha.
 
 import { FormEvent, useEffect, useMemo, useState } from "react";
@@ -8,18 +8,21 @@ import { SearchBox, useDebounced } from "../ui/list";
 import { dmy, qty, rupees } from "../ui/money";
 import { autoAllocate } from "../shell/pages/money/Entries";
 import { inr, toPaise, todayIso } from "../shell/pages/money/shared";
-import { addToOutbox, CataloguePack, CatProduct, currentLogin, getThumb, hasData, isUnlocked, load, lockedCount, unlock, unlockedFor, OfflineData, offlinePrice, OutboxItem, PackParty, removeFromOutbox, unlockOld } from "./store";
-import { cleared } from "./outbox";
+import { addToOutbox, CataloguePack, CatProduct, currentLogin, getThumb, hasData, isUnlocked, load, lockedCount, unlock, unlockedFor, OfflineData, offlinePrice, OutboxItem, PackParty, removeFromOutbox, removeVisitItems, unlockOld } from "./store";
+import { cleared, followers, sendMineAnyway, waitingOnRefused } from "./outbox";
 import { OfflineSales } from "./OfflineSales";
+import { OfflineVisits } from "./OfflineVisits";
 
-export function OfflineDesk({ onBack, backLabel, login, initialView }: { onBack?: () => void; backLabel?: string; login?: string | null; initialView?: "parties" | "sales" | "catalogue" }) {
+export type DeskView = "visits" | "parties" | "sales" | "catalogue";
+
+export function OfflineDesk({ onBack, backLabel, login, initialView }: { onBack?: () => void; backLabel?: string; login?: string | null; initialView?: DeskView }) {
   const [data, setData] = useState<OfflineData | null>(null);
   // Saved work that is locked (the key goes at sign-out): never shown as "nothing saved".
   const [locked, setLocked] = useState<boolean | null>(null);
   const [q, setQ] = useState("");
   const [party, setParty] = useState<PackParty | null>(null);
   const [mode, setMode] = useState<"receipt" | "note">("receipt");
-  const [view, setView] = useState<"parties" | "sales" | "catalogue">(initialView ?? "parties");
+  const [view, setView] = useState<DeskView>(initialView ?? "visits");
   const [fixing, setFixing] = useState<OutboxItem | null>(null);
   const reload = async () => {
     const open = login ? await unlockedFor(login) : await isUnlocked();
@@ -54,7 +57,9 @@ export function OfflineDesk({ onBack, backLabel, login, initialView }: { onBack?
   const pack = data.pack;
   const cat = data.catalogue ?? null;
   const sales = data.sales ?? null;
+  const visits = data.visits ?? null;
   const tabs = [
+    visits ? { id: "visits" as const, label: "Today's visits", icon: "visit" as const } : null,
     pack ? { id: "parties" as const, label: "My parties", icon: "parties" as const } : null,
     sales ? { id: "sales" as const, label: "Orders and returns", icon: "sales-order" as const } : null,
     cat ? { id: "catalogue" as const, label: "Products and prices", icon: "inventory" as const } : null,
@@ -65,7 +70,7 @@ export function OfflineDesk({ onBack, backLabel, login, initialView }: { onBack?
     <div className="page">
       <PageHeader
         title="Working offline"
-        subtitle={pack ? `${pack.workspace_name} · parties and bills as of ${when(pack.made_at)}` : sales ? `Orders and returns: prices and stock as of ${when(sales.made_at)}` : cat ? `Products and prices as of ${when(cat.made_at)}` : undefined}
+        subtitle={shownView === "visits" && visits ? `Today's visits: plan as of ${when(visits.made_at)}` : pack ? `${pack.workspace_name} · parties and bills as of ${when(pack.made_at)}` : sales ? `Orders and returns: prices and stock as of ${when(sales.made_at)}` : cat ? `Products and prices as of ${when(cat.made_at)}` : undefined}
         actions={onBack ? <Button icon="back" onClick={onBack}>{backLabel ?? "Back"}</Button> : undefined}
       />
       <Banner tone="info" title="No signal needed">
@@ -74,13 +79,15 @@ export function OfflineDesk({ onBack, backLabel, login, initialView }: { onBack?
       <LockedWork onChange={reload} />
       {data.outbox.length || data.sent?.length ? <Outbox data={data} onChange={reload} onFix={sales ? (x) => (setFixing(x), setView("sales")) : undefined} /> : null}
       {tabs.length > 1 && !fixing ? <Tabs tabs={tabs} value={shownView} onChange={setView} label="Offline" /> : null}
-      {shownView === "sales" && sales ? (
+      {shownView === "visits" && visits ? (
+        <OfflineVisits data={data} onChange={reload} />
+      ) : shownView === "sales" && sales ? (
         <OfflineSales key={fixing?.id ?? "new"} pack={sales} editing={fixing} onDone={() => (setFixing(null), void reload())} />
       ) : showCatalogue ? (
         <OfflineCatalogue cat={cat} />
       ) : !pack ? (
         <EmptyState icon="offline" title="Nothing saved for offline work yet">
-          <p>Open Vahikosha once while online and signed in. Your parties, their bills, and for orders your products and prices are then kept on this phone.</p>
+          <p>Open Vahikosha once while online and signed in. Your parties, their bills, your visit plan, and for orders your products and prices are then kept on this phone.</p>
         </EmptyState>
       ) : party ? (
         <Card title={party.name} actions={<Button size="sm" variant="ghost" onClick={() => setParty(null)}>Other party</Button>}>
@@ -204,7 +211,8 @@ function Thumb({ id }: { id: string | null }) {
   return <span className="cat-thumb">{url ? <img src={url} alt="" /> : <Icon name="inventory" size={20} />}</span>;
 }
 
-const TYPE_WORD: Record<OutboxItem["type"], string> = { receipt: "Receipt", follow_up: "Note", sales_doc: "Order" };
+const TYPE_WORD: Record<OutboxItem["type"], string> = { receipt: "Receipt", follow_up: "Note", sales_doc: "Order", visit: "Visit check-in", visit_change: "Visit outcome" };
+const isVisit = (x: OutboxItem) => x.type === "visit" || x.type === "visit_change";
 const itemWord = (x: OutboxItem) => (x.type === "sales_doc" ? (x.kind === "return" ? "Return request" : "Order") : TYPE_WORD[x.type]);
 
 /** What is waiting to be sent, oldest first; refused items stay, with the server's reason, until
@@ -213,6 +221,15 @@ function Outbox({ data, onChange, onFix }: { data: OfflineData; onChange: () => 
   const items = [...data.outbox].sort((a, b) => a.created_at - b.created_at);
   const refused = items.filter((x) => x.error);
   const waiting = items.filter((x) => !x.error);
+  const held = waitingOnRefused(items);
+  const remove = async (x: OutboxItem) => {
+    const n = followers(data.outbox, x.id).length - 1;
+    const also = n ? ` The ${n} later change${n === 1 ? "" : "s"} to this visit will be removed too.` : "";
+    if (!window.confirm(`Remove this ${itemWord(x).toLowerCase()} for ${x.party.name} from the phone? It has not reached Vahikosha and cannot be brought back.${also}`)) return;
+    if (isVisit(x)) await removeVisitItems(x.id);
+    else await removeFromOutbox(x.id);
+    onChange();
+  };
   const fmt = (ms: number) => new Intl.DateTimeFormat("en-IN", { dateStyle: "medium", timeStyle: "short" }).format(ms);
   return (
     <Card title={`Waiting to be sent (${data.outbox.length})`}>
@@ -225,7 +242,7 @@ function Outbox({ data, onChange, onFix }: { data: OfflineData; onChange: () => 
                 <div className="cell-sub">
                   Written {fmt(x.created_at)}
                   {x.type === "sales_doc" ? " · number given when sent" : ""}
-                  {!x.error ? " · will be sent when online" : ""}
+                  {!x.error && held.has(x.id) ? " · waits for the visit item above to be accepted" : !x.error ? " · will be sent when online" : ""}
                 </div>
                 {!x.error && x.last_problem ? <div className="cell-sub">Not sent yet ({x.attempts ?? 1} tr{(x.attempts ?? 1) === 1 ? "y" : "ies"}): {x.last_problem}{x.next_at ? ` Next try after ${fmt(x.next_at)}.` : ""}</div> : null}
                 {x.error ? <div className="cell-sub" style={{ color: "var(--vk-color-danger)" }}>Vahikosha did not accept it: {x.error}</div> : null}
@@ -235,12 +252,15 @@ function Outbox({ data, onChange, onFix }: { data: OfflineData; onChange: () => 
                 {x.error ? (
                   <>
                     {x.type === "sales_doc" && onFix && x.draft ? <Button size="sm" onClick={() => onFix(x)}>Fix</Button> : null}
+                    {x.type === "visit_change" && x.error_code === "conflict" && !/cancelled/i.test(x.error ?? "") ? (
+                      <Button size="sm" onClick={async () => {
+                        if (!window.confirm(`Send your outcome for ${x.party.name} over the latest one in Vahikosha? The change made there is replaced (both stay in the visit's history).`)) return;
+                        await addToOutbox(sendMineAnyway(x));
+                        onChange();
+                      }}>Send mine anyway</Button>
+                    ) : null}
                     <Button size="sm" variant="ghost" onClick={async () => { await addToOutbox(cleared(x)); onChange(); }}>Try again</Button>
-                    <Button size="sm" variant="ghost" onClick={async () => {
-                      if (!window.confirm(`Remove this ${itemWord(x).toLowerCase()} for ${x.party.name} from the phone? It has not reached Vahikosha and cannot be brought back.`)) return;
-                      await removeFromOutbox(x.id);
-                      onChange();
-                    }}>Remove</Button>
+                    <Button size="sm" variant="ghost" onClick={() => void remove(x)}>Remove</Button>
                   </>
                 ) : <Badge tone="info">Saved on phone</Badge>}
               </div>

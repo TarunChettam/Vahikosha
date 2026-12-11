@@ -1,0 +1,87 @@
+/* ---------- Phase 5c: routes, visit plans and field visits ---------- */
+.vs-off { display: none !important; }
+.vs-loaded { display: flex; flex-wrap: wrap; align-items: center; gap: var(--vk-space-2); margin: 0; font: var(--vk-type-caption); color: var(--vk-color-text-muted); }
+.vs-loaded-stale { color: var(--vk-color-text); }
+
+/* Today: progress and the stop cards (phone first). */
+.vs-progress { display: grid; gap: var(--vk-space-1); }
+.vs-progress-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: var(--vk-space-2); }
+.vs-progress-text { font: var(--vk-type-label); font-size: 1.05rem; color: var(--vk-color-text); }
+.vs-progress progress { width: 100%; height: 10px; accent-color: var(--vk-color-primary); }
+.vs-today-actions { display: flex; flex-wrap: wrap; gap: var(--vk-space-2); }
+.vs-stops { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr)); gap: var(--vk-space-3); }
+.vs-stop { display: grid; gap: var(--vk-space-2); align-content: start; padding: var(--vk-space-3) var(--vk-space-4); background: var(--vk-color-surface); border: var(--vk-border-thin) solid var(--vk-color-border); border-radius: var(--vk-radius-md); }
+.vs-stop-visited { border-left: 4px solid var(--vk-color-success); }
+.vs-stop-skipped { background: var(--vk-color-surface-sunken); }
+.vs-stop-head { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: var(--vk-space-2) var(--vk-space-3); align-items: start; }
+.vs-stop-n { min-width: 28px; height: 28px; display: grid; place-items: center; border-radius: 50%; background: var(--vk-color-surface-sunken); font: var(--vk-type-label); color: var(--vk-color-text-muted); }
+.vs-stop-party { margin: 0; font: var(--vk-type-label); font-size: 1.05rem; color: var(--vk-color-text); overflow-wrap: anywhere; }
+.vs-stop-sub { margin: 2px 0 0; font: var(--vk-type-caption); color: var(--vk-color-text-muted); }
+.vs-facts { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px var(--vk-space-3); margin: 0; font: var(--vk-type-caption); }
+.vs-facts dt { color: var(--vk-color-text-muted); }
+.vs-facts dd { margin: 0; color: var(--vk-color-text); overflow-wrap: anywhere; }
+.vs-visit-lines { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.vs-visit-line { display: flex; flex-wrap: wrap; gap: var(--vk-space-1) var(--vk-space-2); align-items: center; font: var(--vk-type-caption); }
+.vs-stop-actions { display: flex; flex-wrap: wrap; gap: var(--vk-space-2); align-items: center; }
+.vs-stop-actions .btn-primary { flex: 1 1 160px; }
+.vs-loc-note { display: flex; gap: var(--vk-space-1); align-items: flex-start; margin: 0; font: var(--vk-type-caption); color: var(--vk-color-text-muted); }
+.vs-checking { display: flex; gap: var(--vk-space-2); align-items: center; font: var(--vk-type-caption); }
+
+/* Outcome chips: a radio group that looks like chips. */
+.vs-chips { border: 0; margin: 0; padding: 0; min-width: 0; }
+.vs-chip-row { display: flex; flex-wrap: wrap; gap: var(--vk-space-2); margin-top: var(--vk-space-1); }
+.vs-chip { position: relative; display: inline-flex; align-items: center; min-height: 36px; padding: 0 var(--vk-space-3); border: var(--vk-border-thin) solid var(--vk-color-border-strong); border-radius: 999px; background: var(--vk-color-surface); cursor: pointer; font: var(--vk-type-label); }
+.vs-chip input { position: absolute; opacity: 0; width: 1px; height: 1px; margin: 0; }
+.vs-chip:has(input:focus-visible) { outline: var(--vk-border-focus) solid var(--vk-color-focus); outline-offset: 2px; }
+.vs-chip-on { background: var(--vk-color-primary); border-color: var(--vk-color-primary); color: var(--vk-color-on-primary); }
+.vs-sheet-actions { display: flex; flex-wrap: wrap; gap: var(--vk-space-2); }
+.vs-links { display: flex; flex-wrap: wrap; gap: var(--vk-space-1); }
+.vs-reasons { display: flex; flex-wrap: wrap; gap: var(--vk-space-2); }
+
+/* Plans and routes: ordered stops with up and down buttons. */
+.vs-filters { display: flex; flex-wrap: wrap; gap: var(--vk-space-3); align-items: end; }
+.vs-filters .field { min-width: 180px; }
+.vs-order { list-style: none; margin: 0; padding: 0; display: grid; border: var(--vk-border-thin) solid var(--vk-color-border); border-radius: var(--vk-radius-sm); background: var(--vk-color-surface); }
+.vs-order-row { display: grid; grid-template-columns: 32px minmax(0, 1fr) auto; gap: var(--vk-space-2) var(--vk-space-3); align-items: center; padding: 6px var(--vk-space-3); border-bottom: var(--vk-border-thin) solid var(--vk-color-border); }
+.vs-order-row:last-child { border-bottom: 0; }
+.vs-order-n { color: var(--vk-color-text-muted); font: var(--vk-type-caption); text-align: right; }
+.vs-order-main { min-width: 0; display: grid; gap: 2px; }
+.vs-order-tools { display: flex; gap: 4px; align-items: center; }
+.vs-days { display: flex; flex-wrap: wrap; gap: var(--vk-space-2); border: 0; margin: 0; padding: 0; }
+.vs-days .check { min-width: 64px; }
+.vs-add { display: grid; grid-template-columns: minmax(0, 220px) minmax(0, 1fr); gap: var(--vk-space-3); align-items: end; }
+.vs-add:not(:has(select)) { grid-template-columns: minmax(0, 1fr); }
+.vs-route-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: var(--vk-space-4); align-items: start; }
+
+@media (max-width: 900px) {
+  .vs-stop { padding: var(--vk-space-3); }
+  .vs-stop-actions .btn { flex: 1 1 calc(50% - var(--vk-space-2)); }
+  .vs-stop-actions .btn-primary { flex: 1 1 100%; font-size: 1.05rem; }
+  .vs-chip { min-height: var(--vk-size-touch-target-min); }
+  .vs-today-actions .btn { flex: 1 1 100%; }
+  .vs-order-row { grid-template-columns: 24px minmax(0, 1fr); }
+  .vs-order-tools { grid-column: 1 / -1; justify-content: flex-end; }
+  .vs-order-tools .btn { min-width: var(--vk-size-touch-target-min); }
+  .vs-add, .vs-route-grid { grid-template-columns: minmax(0, 1fr); }
+  .vs-filters .field { min-width: 0; flex: 1 1 100%; }
+  .vs-sheet-actions .btn { flex: 1 1 100%; }
+  .vs-reasons .btn { flex: 1 1 calc(50% - var(--vk-space-2)); }
+  .vs-days .check { min-width: calc(25% - var(--vk-space-2)); }
+}
+/* One chevron: as it is for down, turned over for up. */
+.vs-up svg { transform: rotate(180deg); }
+.page.vs-order-note { padding-bottom: 0; }
+.vs-time-hidden { font-style: italic; color: var(--vk-color-text-muted); }
+.vs-section-title { margin: 0; font: var(--vk-type-label); font-size: 1.05rem; color: var(--vk-color-text); }
+@media (max-width: 900px) {
+  /* Four tabs as a tidy two-by-two grid on a phone rather than three and one. */
+  .vs-page > .tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 0; }
+  .vs-page > .tabs .tab { justify-content: center; }
+  /* Filters two to a row; the checkbox takes a whole row. */
+  .vs-filters { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--vk-space-2) var(--vk-space-3); }
+  .vs-filters .field { min-width: 0; flex: none; }
+  .vs-filters > .check, .vs-filters > .field:only-child { grid-column: 1 / -1; }
+  .vs-filters .input { min-width: 0; width: 100%; }
+}
+.vs-stop-head-2 { grid-template-columns: minmax(0, 1fr) auto; }
+.vs-stop-party[tabindex="-1"]:focus-visible { outline: var(--vk-border-focus) solid var(--vk-color-focus); outline-offset: 2px; }
