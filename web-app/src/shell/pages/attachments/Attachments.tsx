@@ -421,4 +421,3 @@ export function FilesBadge({ count, noun = "file" }: { count: number | null | un
   if (!text) return null;
   return <Badge><Icon name={noun === "photo" ? "photo" : "attachment"} size={16} /> {text}</Badge>;
 }
-
