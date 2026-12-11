@@ -83,6 +83,12 @@ async fn people_can_be_revoked_restored_and_deleted() {
     let (st, v) = h.login("ravi", "phone password 1", &phone, None).await;
     assert_eq!(st, StatusCode::OK, "{v}");
 
+    // Each action bumps the version, so the old one is refused.
+    let (st, _) = h.post(&format!("/w/{ws}/members/{mid}/delete"), Some(&owner), json!({ "version": m["version"] })).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let (_, list) = h.get(&format!("/w/{ws}/members"), &owner).await;
+    let m = member(&list).unwrap();
+
     // Delete: off the Users list, devices detached and hidden, cannot sign in here.
     let (st, v) = h.post(&format!("/w/{ws}/members/{mid}/delete"), Some(&owner), json!({ "version": m["version"] })).await;
     assert_eq!(st, StatusCode::OK, "{v}");
@@ -99,9 +105,93 @@ async fn people_can_be_revoked_restored_and_deleted() {
     let (_, list) = h.get(&format!("/w/{ws}/members"), &owner).await;
     assert_eq!(member(&list).unwrap()["status"], "active");
 
-    // Nobody can revoke or delete an Owner, or themselves.
+    // The person's phone history shows the detach.
+    let (_, hist) = h.get(&format!("/w/{ws}/devices/{}/history", phone.id.clone().unwrap()), &owner).await;
+    assert!(hist["events"].as_array().unwrap().iter().any(|e| e["kind"] == "detach"), "{hist}");
+
+    // Nobody can revoke or delete themselves.
     let (_, list) = h.get(&format!("/w/{ws}/members"), &owner).await;
     let me = find(&list, "members", "role_code", "owner").unwrap().clone();
     let (st, _) = h.post(&format!("/w/{ws}/members/{}/delete", me["member_id"].as_str().unwrap()), Some(&owner), json!({ "version": me["version"] })).await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+/// Review fixes (11 Dec 2026): only an Owner may revoke, restore or delete, never another Owner,
+/// and sign-in can be changed only by someone who is Owner in every company the person is in.
+#[tokio::test]
+async fn revoke_needs_an_owner_of_every_company_the_person_is_in() {
+    let h = Harness::new();
+    let mut office = Device::new();
+    let s = h.setup(&mut office).await;
+    let ws = s["workspace_id"].as_str().unwrap().to_string();
+    let (owner, _) = h.owner_full_token(&office).await;
+    let (_ravi_phone, ravi_token) = h.phone_user(&owner, &ws, "ravi", "Ravi", "salesperson").await;
+    let (_, admin) = h.phone_user(&owner, &ws, "meena", "Meena", "administrator").await;
+    let (_, kiran) = h.phone_user(&owner, &ws, "kiran", "Kiran", "owner").await;
+    // Kiran is a second Owner here; give them their app code so they have full access.
+    let (st, sec) = h.post("/auth/app-code/setup", Some(&kiran), json!({})).await;
+    if st == StatusCode::OK {
+        let secret = totp_rs::Secret::Encoded(sec["secret_base32"].as_str().unwrap().to_string()).to_bytes().unwrap();
+        let totp = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret, Some("Vahikosha".into()), "kiran".into()).unwrap();
+        let (st, v) = h.post("/auth/app-code/confirm", Some(&kiran), json!({ "app_code": totp.generate_current().unwrap() })).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+    }
+
+    let row = |list: &Value, login: &str| find(list, "members", "login_id", login).cloned().unwrap();
+    let (_, list) = h.get(&format!("/w/{ws}/members"), &owner).await;
+    let ravi = row(&list, "ravi");
+    let rid = ravi["member_id"].as_str().unwrap().to_string();
+
+    // An Administrator can do none of the three.
+    for action in ["revoke", "restore", "delete"] {
+        let (st, v) = h.post(&format!("/w/{ws}/members/{rid}/{action}"), Some(&admin), json!({ "version": ravi["version"] })).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{action}: {v}");
+    }
+
+    // One Owner cannot revoke or delete another Owner.
+    let asha = row(&list, "owner");
+    for action in ["revoke", "delete"] {
+        let (st, v) = h
+            .post(&format!("/w/{ws}/members/{}/{action}", asha["member_id"].as_str().unwrap()), Some(&kiran), json!({ "version": asha["version"] }))
+            .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{action}: {v}");
+    }
+
+    // Ravi also works in a second company where Kiran is not an Owner.
+    let (st, w) = h.post("/workspaces", Some(&owner), json!({ "name": "Cash" })).await;
+    assert_eq!(st, StatusCode::OK, "{w}");
+    let cash = w["id"].as_str().unwrap().to_string();
+    let (st, v) = h.post(&format!("/w/{cash}/members"), Some(&owner), json!({ "login_id": "ravi", "role_code": "salesperson" })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    // So Kiran cannot block Ravi's sign-in: it would lock him out of Cash too.
+    let (st, v) = h.post(&format!("/w/{ws}/members/{rid}/revoke"), Some(&kiran), json!({ "version": ravi["version"] })).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+    assert!(v["message"].as_str().unwrap().contains("Cash"), "{v}");
+    let (st, _) = h.get("/me", &ravi_token).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Asha owns both companies, so she can.
+    let (st, v) = h.post(&format!("/w/{ws}/members/{rid}/revoke"), Some(&owner), json!({ "version": ravi["version"] })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (_, list) = h.get(&format!("/w/{ws}/members"), &owner).await;
+    let ravi = row(&list, "ravi");
+    let (st, v) = h.post(&format!("/w/{ws}/members/{rid}/restore"), Some(&owner), json!({ "version": ravi["version"] })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    // Kiran can still take Ravi out of this company; Ravi stays in Cash.
+    let (_, list) = h.get(&format!("/w/{ws}/members"), &owner).await;
+    let ravi = row(&list, "ravi");
+    let (st, v) = h.post(&format!("/w/{ws}/members/{rid}/delete"), Some(&kiran), json!({ "version": ravi["version"] })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (_, list) = h.get(&format!("/w/{cash}/members"), &owner).await;
+    assert_eq!(row(&list, "ravi")["status"], "active", "{list}");
+
+    // An Owner of another company cannot reach this company's people.
+    let (_, list) = h.get(&format!("/w/{ws}/members"), &owner).await;
+    let meena = row(&list, "meena");
+    let (st, _) = h
+        .post(&format!("/w/{cash}/members/{}/delete", meena["member_id"].as_str().unwrap()), Some(&owner), json!({ "version": meena["version"] }))
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
 }
