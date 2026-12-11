@@ -439,6 +439,12 @@ pub async fn get_voucher(
                 let mut out = head;
                 out["ledger_lines"] = json!(ledgers);
                 out["item_lines"] = json!(items);
+                // Phase 5d: files kept in Vahikosha for this voucher (by its GUID), never in Tally.
+                out["attachments_count"] = if ctx.perms.allows("attachments", "view") {
+                    json!(super::attachments::count(c, &ws, "tally_voucher", &guid)?)
+                } else {
+                    Value::Null
+                };
                 Ok(Json(with_freshness(c, &ws, out)?))
             })
         })

@@ -471,6 +471,36 @@ fn visible_doc(c: &Connection, acc: &Access, id: &str) -> ApiResult<Doc> {
     Err(ApiError::NotFound)
 }
 
+/// Phase 5d: files on a document go through one of its parts' business (the path's). Seeing:
+/// a part here whose party is in the person's sales.view scope, or the maker with sales.view
+/// here. Adding: the maker with sales.create here, or sales.edit for a part's party here; never on
+/// a cancelled document.
+pub fn attachment_access(c: &Connection, ctx: &WsCtx, id: &str) -> ApiResult<super::attachments::TargetAccess> {
+    let ws = &ctx.workspace_id;
+    let d = load_doc(c, id)?.ok_or(ApiError::NotFound)?;
+    let here: Vec<&Part> = d.parts.iter().filter(|p| &p.ws == ws).collect();
+    let view = ctx.perms.scope("sales", "view").map(|s| PartyScope::new(ctx, s)).ok_or(ApiError::NotFound)?;
+    if here.is_empty() {
+        return Err(ApiError::NotFound);
+    }
+    let me = &ctx.auth.user_id;
+    let mut sees = &d.created_by == me;
+    for p in &here {
+        sees = sees || view.allows_party(c, ws, &p.party_id)?;
+    }
+    if !sees {
+        return Err(ApiError::NotFound);
+    }
+    let mut add = &d.created_by == me && ctx.perms.allows("sales", "create");
+    if let Some(s) = ctx.perms.scope("sales", "edit") {
+        let edit = PartyScope::new(ctx, s);
+        for p in &here {
+            add = add || edit.allows_party(c, ws, &p.party_id)?;
+        }
+    }
+    Ok(super::attachments::TargetAccess::new(add && d.status != "cancelled"))
+}
+
 // ---------- invoiced quantities and free stock ----------
 
 /// Quantity invoiced per line: the confirmed Tally vouchers' items for each line's stock item,
@@ -890,8 +920,23 @@ fn doc_json(c: &Connection, acc: &Access, d: &Doc) -> ApiResult<Value> {
             "tally_invoice_made": links.iter().any(|l| l["removed_in_tally"] == false),
             "links": links,
             "dispatch": dispatch_json(c, acc, d, p, priced)?,
+            "attachments_count": part_files(c, acc, d, &p.ws)?,
         }));
     }
+    // Phase 5d: files are kept per business of the document; the whole document's count is over
+    // the businesses whose parts this viewer sees (with attachments.view there).
+    let mut total: Option<i64> = None;
+    let mut counted: Vec<&str> = Vec::new();
+    for p in &d.parts {
+        if counted.contains(&p.ws.as_str()) || !acc.sees_part(c, p)? {
+            continue;
+        }
+        counted.push(&p.ws);
+        if let Value::Number(n) = part_files(c, acc, d, &p.ws)? {
+            total = Some(total.unwrap_or(0) + n.as_i64().unwrap_or(0));
+        }
+    }
+    v["attachments_count"] = json!(total);
     v["parts"] = json!(parts);
     v["hidden_parts"] = json!(hidden);
     v["fy"] = json!(d.fy);
@@ -912,6 +957,14 @@ fn doc_json(c: &Connection, acc: &Access, d: &Doc) -> ApiResult<Value> {
     v["history"] = json!(history_json(c, acc, d)?);
     v["can"] = can_json(c, acc, d)?;
     Ok(v)
+}
+
+/// Phase 5d: active files on the document in one business, or null without attachments.view there.
+fn part_files(c: &Connection, acc: &Access, d: &Doc, ws: &str) -> rusqlite::Result<Value> {
+    if !acc.has(ws, "attachments", "view") {
+        return Ok(Value::Null);
+    }
+    Ok(json!(super::attachments::count(c, ws, "sales_doc", &d.id)?))
 }
 
 /// The parts of a document this person sees (the same rule as the parts shown in doc_json).

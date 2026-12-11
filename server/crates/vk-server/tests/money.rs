@@ -325,8 +325,15 @@ async fn offline_entries_arrive_once_and_cash_is_handed_over() {
         .post("/money/entries", &ravi_t, json!({ "kind": "expense", "expense_ledger": "Fuel", "amount_paise": 50_000, "mode": "cash", "submit": true }))
         .await;
     assert_eq!(st, StatusCode::OK, "{fuel}");
-    // A photo of the bill.
-    let png = base64::engine::general_purpose::STANDARD.encode([0x89, b'P', b'N', b'G', 1, 2, 3]);
+    // A photo of the bill (a real PNG: since Phase 5d the server checks a file's first bytes and
+    // reads its structure to take metadata out).
+    let png_bytes: Vec<u8> = [
+        &b"\x89PNG\r\n\x1a\n"[..],
+        &[0, 0, 0, 13], b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0], &[0x1f, 0x15, 0xc4, 0x89],
+        &[0, 0, 0, 0], b"IEND", &[0xae, 0x42, 0x60, 0x82],
+    ]
+    .concat();
+    let png = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
     let (st, f) = b
         .post(&format!("/money/entries/{}/attachments", id(&fuel)), &ravi_t, json!({ "file_name": "fuel.png", "mime": "image/png", "data": png }))
         .await;
@@ -334,7 +341,7 @@ async fn offline_entries_arrive_once_and_cash_is_handed_over() {
     let aid = f["attachments"][0]["id"].as_str().unwrap().to_string();
     let (st, bytes) = b.h.get_bytes(&b.p(&format!("/money/attachments/{aid}")), &ravi_t).await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(bytes, vec![0x89, b'P', b'N', b'G', 1, 2, 3]);
+    assert_eq!(bytes, png_bytes);
 
     // An entry the office made is not his to see.
     let (_, office) = b

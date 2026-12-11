@@ -1,5 +1,6 @@
 //! Local API, version 1. Every route lives under /api/v1.
 
+pub mod attachments;
 mod auth_routes;
 pub mod backups;
 pub mod books;
@@ -218,7 +219,15 @@ pub fn router(state: AppState) -> Router {
         .route("/visits/{id}", get(routes::get_visit).patch(routes::update_visit))
         .route("/visits/{id}/cancel", post(routes::cancel_visit))
         .route("/parties/{id}/visits", get(routes::party_visits))
-        .route("/parties/{id}/location", post(routes::set_party_location));
+        .route("/parties/{id}/location", post(routes::set_party_location))
+        // Attachments (Phase 5d): photos and bill copies, kept in Vahikosha only, never in Tally.
+        // Uploads are raw bytes up to 10 MB (PDF) plus a little room; this route only.
+        .route(
+            "/attachments",
+            get(attachments::list).post(attachments::upload).layer(DefaultBodyLimit::max(attachments::BODY_LIMIT)),
+        )
+        .route("/attachments/{id}/file", get(attachments::get_file))
+        .route("/attachments/{id}/remove", post(attachments::remove));
 
     // The Tally connector's own calls. Uploads of a month of vouchers can be several megabytes.
     let connector = Router::new()
