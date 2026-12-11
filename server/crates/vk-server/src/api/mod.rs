@@ -7,6 +7,7 @@ pub mod catalogue;
 pub mod companies;
 pub mod share;
 pub mod connector;
+pub mod dispatch;
 mod devices;
 pub mod followups;
 mod members;
@@ -16,6 +17,7 @@ pub mod prices;
 pub mod money;
 pub mod push;
 pub mod receivables;
+pub mod routes;
 pub mod sales;
 pub mod setup;
 pub mod tally;
@@ -196,7 +198,28 @@ pub fn router(state: AppState) -> Router {
         .route("/sales/offline-pack", get(sales::offline_pack))
         .route("/sales/pending", get(sales::pending))
         .route("/sales/schemes", get(sales::list_schemes).post(sales::create_scheme))
-        .route("/sales/schemes/{id}/archive", post(sales::archive_scheme));
+        .route("/sales/schemes/{id}/archive", post(sales::archive_scheme))
+        // Dispatch (Phase 5b). Nothing here writes to Tally.
+        .route("/dispatch", get(dispatch::list).post(dispatch::create))
+        .route("/dispatch/ready", get(dispatch::ready))
+        .route("/dispatch/picklist", get(dispatch::picklist))
+        .route("/dispatch/transporters", get(dispatch::list_transporters).post(dispatch::create_transporter))
+        .route("/dispatch/transporters/{id}/archive", post(dispatch::archive_transporter))
+        .route("/dispatch/{id}", get(dispatch::get).patch(dispatch::update))
+        .route("/dispatch/{id}/{action}", post(dispatch::action))
+        // Routes (beats), visit plans and field visits (Phase 5c). Nothing here writes to Tally.
+        .route("/routes", get(routes::list_routes).post(routes::create_route))
+        .route("/routes/{id}", get(routes::get_route).patch(routes::update_route))
+        .route("/routes/{id}/archive", post(routes::archive_route))
+        .route("/visit-plans", get(routes::get_plan).put(routes::put_plan))
+        .route("/visit-plans/load-route", post(routes::load_route_into_plan))
+        .route("/visit-plans/stops/{id}/{action}", post(routes::stop_action))
+        .route("/visits", get(routes::list_visits).post(routes::create_visit))
+        .route("/visits/offline-pack", get(routes::offline_pack))
+        .route("/visits/{id}", get(routes::get_visit).patch(routes::update_visit))
+        .route("/visits/{id}/cancel", post(routes::cancel_visit))
+        .route("/parties/{id}/visits", get(routes::party_visits))
+        .route("/parties/{id}/location", post(routes::set_party_location));
 
     // The Tally connector's own calls. Uploads of a month of vouchers can be several megabytes.
     let connector = Router::new()

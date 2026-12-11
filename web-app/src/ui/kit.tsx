@@ -3,6 +3,7 @@
 
 import {
   ButtonHTMLAttributes,
+  KeyboardEvent,
   ComponentProps,
   ReactNode,
   SelectHTMLAttributes,
@@ -174,13 +175,39 @@ export function Loading({ label = "Loading" }: { label?: string }) {
   );
 }
 
+const FOCUSABLE = 'a[href], button, input:not([type="hidden"]), select, textarea, summary, [tabindex]:not([tabindex="-1"])';
+
 /** Modal dialog built on the native <dialog> element: focus is trapped and Esc closes it. */
 export function Dialog({ open, title, onClose, children, footer, size = "md" }: { open: boolean; title: string; onClose: () => void; children: ReactNode; footer?: ReactNode; size?: "sm" | "md" | "lg" }) {
   const ref = useRef<HTMLDialogElement>(null);
   const titleId = useId();
+  // The control that opened the dialog, to give focus back to when it closes (Escape, Back, a
+  // save) or is taken off the screen.
+  const opener = useRef<HTMLElement | null>(null);
+  // The <dialog> element itself, kept even while React detaches `ref` (StrictMode does so in development).
+  const shown = useRef<HTMLDialogElement | null>(null);
+  const giveBack = () => {
+    const el = opener.current;
+    const dlg = shown.current;
+    requestAnimationFrame(() => {
+      // Still showing (React re-running effects in development): keep focus where it is.
+      if (dlg && dlg.isConnected && dlg.open) return;
+      if (opener.current === el) opener.current = null;
+      if (el && el.isConnected) el.focus();
+    });
+  };
+  useEffect(() => giveBack, []);
+  // Noted while rendering, before React's autoFocus moves focus into the dialog.
+  const wasOpen = useRef(false);
+  if (open && !wasOpen.current && typeof document !== "undefined") {
+    const a = document.activeElement;
+    if (a instanceof HTMLElement && a !== document.body && !ref.current?.contains(a)) opener.current = a;
+  }
+  wasOpen.current = open;
   useEffect(() => {
     const d = ref.current;
     if (!d) return;
+    shown.current = d;
     if (open && !d.open) {
       d.showModal();
       // The browser focuses the first focusable element (the Close button). Move focus to the
@@ -188,10 +215,24 @@ export function Dialog({ open, title, onClose, children, footer, size = "md" }: 
       const want = d.querySelector<HTMLElement>("[data-autofocus], [autofocus]") ?? d.querySelector<HTMLElement>(".dialog-body input:not([type=hidden]):not([disabled]), .dialog-body select:not([disabled]), .dialog-body textarea:not([disabled])");
       want?.focus();
     }
-    if (!open && d.open) d.close();
-  }, [open]);
+    if (!open && d.open) {
+      d.close();
+      giveBack();
+    }
+  }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
+  /** Tab and Shift+Tab go round the dialog's own controls and never leave it. */
+  const trap = (e: KeyboardEvent<HTMLDialogElement>) => {
+    if (e.key !== "Tab") return;
+    const all = [...e.currentTarget.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((el) => !el.hasAttribute("disabled") && el.getClientRects().length > 0);
+    if (!all.length) return e.preventDefault();
+    const first = all[0]!;
+    const last = all[all.length - 1]!;
+    const at = document.activeElement;
+    if (e.shiftKey && (at === first || !e.currentTarget.contains(at))) (e.preventDefault(), last.focus());
+    else if (!e.shiftKey && (at === last || !e.currentTarget.contains(at))) (e.preventDefault(), first.focus());
+  };
   return (
-    <dialog ref={ref} className={`dialog dialog-${size}`} aria-labelledby={titleId} onClose={onClose} onCancel={onClose}>
+    <dialog ref={ref} className={`dialog dialog-${size}`} aria-labelledby={titleId} onClose={onClose} onCancel={onClose} onKeyDown={trap}>
       {open ? (
         <>
           <header className="dialog-header">

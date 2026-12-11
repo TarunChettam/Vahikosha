@@ -28,7 +28,7 @@ export const GROUPS: { label: string; sections: Section[] }[] = [
     label: "Money",
     sections: [
       { id: "receivables", short: "Receivables", label: "Payments & Receivables", icon: "receivables", module: "receivables", phase: 3, summary: "Who owes what, follow-ups and receipts, read from TallyPrime.", items: ["Outstanding by party and bill", "Receipts and follow-ups", "Promises to pay"] },
-      { id: "routes", short: "Routes", label: "Routes & Collections", icon: "route", module: "routes", phase: 5, summary: "Collection routes and visits for your field team, with offline phones.", items: ["Routes and beats", "Visit plans", "Field collections"] },
+      { id: "routes", short: "Routes & Visits", label: "Routes & Visits", icon: "route", module: "routes", phase: 5, summary: "Beats, each person's visit plan for the day, and visits recorded at the shop. Location is taken only at check-in.", items: ["Today's visits", "Visit plans", "Routes (beats)", "Team visits"], ready: true },
       { id: "tally", short: "Tally", label: "Tally Integration", icon: "tally", module: "tally", phase: 2, summary: "A read-only copy of your TallyPrime or Tally.ERP 9 company, kept up to date.", items: ["Company connection", "Sync status and history", "Posting queue with approval"] },
     ],
   },
@@ -36,7 +36,7 @@ export const GROUPS: { label: string; sections: Section[] }[] = [
     label: "Stock and dispatch",
     sections: [
       { id: "inventory", short: "Inventory", label: "Inventory & Stock", icon: "inventory", module: "inventory", phase: 4, summary: "Product catalogue with photos, stock by godown and batch, and expiry.", items: ["Product catalogue", "Stock by godown", "Price lists", "Low stock and expiry alerts"] },
-      { id: "dispatch", short: "Dispatch", label: "Dispatch & Delivery", icon: "dispatch", module: "dispatch", phase: 5, summary: "Plan dispatches, assign transporters and keep proof of delivery.", items: ["Dispatch planning", "Transporters", "Proof of delivery with photos"] },
+      { id: "dispatch", short: "Dispatch", label: "Dispatch & Delivery", icon: "dispatch", module: "dispatch", phase: 5, summary: "Plan dispatches from confirmed orders, print pick lists, assign transporters and record delivery.", items: ["Ready to dispatch", "Dispatches", "Transporters", "Pick lists"], ready: true },
     ],
   },
   {

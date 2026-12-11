@@ -105,8 +105,18 @@ pub const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 18,
+        name: "dispatch",
+        sql: include_str!("../migrations/0018_dispatch.sql"),
+    },
+    Migration {
+        version: 19,
+        name: "routes",
+        sql: include_str!("../migrations/0019_routes.sql"),
+    },
+    Migration {
+        version: 20,
         name: "hide removed devices and people",
-        sql: include_str!("../migrations/0018_hide_removed.sql"),
+        sql: include_str!("../migrations/0020_hide_removed.sql"),
     },
 ];
 

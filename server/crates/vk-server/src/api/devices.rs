@@ -420,10 +420,10 @@ pub async fn attachment_action(
                              WHERE id = ?5",
                             params![new_status, now, me, note, att_id],
                         )?;
-                        if action == "approve" {
-                            if let Some(t) = body.workspace_ids.as_deref() {
-                                result["allowed_in"] = json!(allow_in(tx, &ctx, &att, t, None)?);
-                            }
+                        if action == "approve"
+                            && let Some(t) = body.workspace_ids.as_deref()
+                        {
+                            result["allowed_in"] = json!(allow_in(tx, &ctx, &att, t, None)?);
                         }
                     }
                     "allow-in" => {

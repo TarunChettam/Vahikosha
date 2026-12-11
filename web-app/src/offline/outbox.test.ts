@@ -79,7 +79,7 @@ describe("failures and trying again", () => {
     const st = memStore({ outbox: [item("a", 1), item("b", 2)] });
     let t = 1_000;
     const calls: string[] = [];
-    const down = async (_m: "POST", p: string) => {
+    const down = async (_m: string, p: string) => {
       calls.push(p);
       throw net;
     };
@@ -126,7 +126,7 @@ describe("sending the same item twice makes one document", () => {
     const st = memStore({ outbox: [item("a", 1)] });
     const srv = fakeServer();
     let lose = true;
-    const api = async (_m: "POST", p: string, b: unknown) => {
+    const api = async (_m: string, p: string, b: unknown) => {
       const v = srv.post(p, b);
       if (lose) {
         lose = false;
@@ -147,7 +147,7 @@ describe("sending the same item twice makes one document", () => {
   it("two runs at once send each item once", async () => {
     const st = memStore({ outbox: [item("a", 1), item("b", 2)] });
     const srv = fakeServer();
-    const api = async (_m: "POST", p: string, b: unknown) => {
+    const api = async (_m: string, p: string, b: unknown) => {
       await new Promise((ok) => setTimeout(ok, 5));
       return srv.post(p, b);
     };
@@ -161,7 +161,7 @@ describe("refused items stay until the person acts", () => {
   it("keeps a refused item with the server's reason, and carries on with the rest", async () => {
     const st = memStore({ outbox: [item("bad", 1), item("good", 2)] });
     const srv = fakeServer();
-    const api = async (_m: "POST", p: string, b: unknown) => {
+    const api = async (_m: string, p: string, b: unknown) => {
       if ((b as { id: string }).id === "bad") throw { status: 400, code: "bad_request", message: "Ceiling Fan has no price for this party yet" };
       return srv.post(p, b);
     };
@@ -206,7 +206,7 @@ describe("300 queued orders through a bad network", () => {
     const st = memStore({ outbox: Array.from({ length: 300 }, (_, i) => item(`o${String(i).padStart(4, "0")}`, 1_000 + i)) });
     const srv = fakeServer();
     let lostReq = 0, lostAns = 0, dup = 0;
-    const api = async (_m: "POST", p: string, b: unknown) => {
+    const api = async (_m: string, p: string, b: unknown) => {
       const roll = rnd();
       if (roll < 15) {
         lostReq++;
