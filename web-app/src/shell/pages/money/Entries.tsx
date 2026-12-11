@@ -10,7 +10,7 @@ import { useSession } from "../../session";
 import { useLoad } from "../../useLoad";
 import { BillRow, inr, PartyLink, PartyRef, toPaise, todayIso } from "./shared";
 import { Attachments, FilesBadge } from "../attachments/Attachments";
-import { checkChosen, DEFAULT_LIMITS, formatBytes, newClientId, prepareFile, PrepareError } from "../attachments/image";
+import { checkChosen, DEFAULT_LIMITS, formatBytes, newClientId, prepareFile, PrepareError, type Prepared } from "../attachments/image";
 import { explain } from "../attachments/logic";
 import { uploadFile } from "../attachments/useAttachments";
 
@@ -192,8 +192,14 @@ export function EntryDialog({ open, kind: kind0, party: party0, entry, onClose, 
   const [savedNoFile, setSavedNoFile] = useState<Entry | null>(null);
   const pickRef = useRef<HTMLInputElement>(null);
   const cameraRef = useRef<HTMLInputElement>(null);
+  /** The photo as made ready to send, kept so Try again sends exactly the same bytes. */
+  const readyRef = useRef<{ id: string; ready: Prepared } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // After the photo did not go, the footer changes: put focus on Try again, not on the page.
+  useEffect(() => {
+    if (savedNoFile && !busy) document.querySelector<HTMLElement>("[data-entry-retry]")?.focus();
+  }, [savedNoFile, busy]);
   const cfg = useLoad<MoneySettings>(open ? w("/money/settings") : null);
   const bills = useLoad<{ bills: (BillRow & { received_not_in_tally_paise?: number })[] }>(open && party && kind !== "expense" ? w(`/parties/${party.id}/bills`) : null);
   useEffect(() => {
@@ -262,7 +268,11 @@ export function EntryDialog({ open, kind: kind0, party: party0, entry, onClose, 
   async function sendFile(out: Entry): Promise<boolean> {
     if (!file) return true;
     try {
-      const ready = await prepareFile(file.file, DEFAULT_LIMITS);
+      let ready = readyRef.current?.id === file.id ? readyRef.current.ready : null;
+      if (!ready) {
+        ready = await prepareFile(file.file, DEFAULT_LIMITS);
+        readyRef.current = { id: file.id, ready };
+      }
       await uploadFile(co, "money_entry", out.id, ready, file.id, null);
       return true;
     } catch (err) {
@@ -298,7 +308,7 @@ export function EntryDialog({ open, kind: kind0, party: party0, entry, onClose, 
       footer={savedNoFile ? (
         <>
           <Button onClick={() => done(savedNoFile)}>Close without the photo</Button>
-          <Button variant="primary" icon="refresh" busy={busy} onClick={() => void retryFile()}>Try again</Button>
+          <Button variant="primary" icon="refresh" busy={busy} data-entry-retry onClick={() => void retryFile()}>Try again</Button>
         </>
       ) : (
         <>

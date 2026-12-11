@@ -181,6 +181,32 @@ export function countLabel(n: number | null | undefined, noun: "file" | "photo" 
   return `${n} ${noun}${n === 1 ? "" : "s"}`;
 }
 
+/**
+ * How an upload went, from the answer: a new file; the same bytes already on this thing (the
+ * server returns the existing row, with its own caption); or a file removed meanwhile.
+ * `clientId` is the ID this device sent; `firstSentAt` when it first tried (a retry of our own
+ * lost answer keeps the same ID and was created after that).
+ */
+export function addOutcome(answer: Attachment | RemovedResend, clientId: string, firstSentAt: number): "attached" | "already_attached" | "removed" {
+  if (isRemovedResend(answer)) return "removed";
+  if (answer.id !== clientId) return "already_attached";
+  if (answer.created_at != null && answer.created_at < firstSentAt - 5_000) return "already_attached";
+  return "attached";
+}
+
+/**
+ * Where focus goes after a file is removed from the viewer: the same tile if it is still listed
+ * (Show removed is on), else the next one, else the one before, else null (the Add button).
+ */
+export function focusAfterRemove(before: string[], removed: string, after: string[]): string | null {
+  const now = new Set(after);
+  if (now.has(removed)) return removed;
+  const i = before.indexOf(removed);
+  for (let j = i + 1; j < before.length; j++) if (now.has(before[j]!)) return before[j]!;
+  for (let j = i - 1; j >= 0; j--) if (now.has(before[j]!)) return before[j]!;
+  return after[0] ?? null;
+}
+
 /** The next file in the viewer, round the photos only, for the arrow keys. */
 export function stepImage(list: Attachment[], currentId: string, by: 1 | -1): string | null {
   const imgs = list.filter(isImage);

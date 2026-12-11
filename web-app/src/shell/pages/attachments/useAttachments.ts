@@ -21,18 +21,21 @@ export function useAttachments(ws: string, kind: TargetKind, targetId: string, s
   const live = useRef(path);
   live.current = path;
 
-  const reload = useCallback(async () => {
+  /** Fetch the list again; returns it (null when it failed or the thing changed meanwhile). */
+  const reload = useCallback(async (): Promise<Listing | null> => {
     setLoading(true);
     try {
       const out = await bridge.api<Listing>("GET", path);
-      if (live.current !== path) return;
+      if (live.current !== path) return null;
       setData(out);
       setError(null);
       setDenied(false);
+      return out;
     } catch (e) {
-      if (live.current !== path) return;
+      if (live.current !== path) return null;
       setDenied(isDenied(e));
       setError(explain(e, "load"));
+      return null;
     } finally {
       if (live.current === path) setLoading(false);
     }
@@ -53,9 +56,10 @@ export function useAttachments(ws: string, kind: TargetKind, targetId: string, s
     return () => window.removeEventListener("online", up);
   }, [reload]);
 
-  const remove = useCallback(async (id: string, reason: string) => {
+  /** Remove one file with a reason; returns the list as it is afterwards. */
+  const remove = useCallback(async (id: string, reason: string): Promise<Listing | null> => {
     await bridge.api<Attachment>("POST", removePath(ws, id), { reason: reason.trim() });
-    await reload();
+    return reload();
   }, [ws, reload]);
 
   return { data, error, denied, loading, reload, remove };

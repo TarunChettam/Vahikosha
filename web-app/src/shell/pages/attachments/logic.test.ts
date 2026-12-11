@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { BridgeError } from "../../../bridge/types";
 import {
-  PREPARING, activeOf, addState, addedText, apiPathOf, countLabel, explain, fileFacts, isDenied, isPreparing, isRemovedResend, limitsOf, listPath, removePath,
+  PREPARING, activeOf, addOutcome, addState, focusAfterRemove, addedText, apiPathOf, countLabel, explain, fileFacts, isDenied, isPreparing, isRemovedResend, limitsOf, listPath, removePath,
   removedText, rowCanRemove, sentence, stepImage, uploadHeaders, uploadPath, type Attachment, type Listing,
 } from "./logic";
 import { ObjectUrls } from "./urls";
@@ -124,6 +124,33 @@ describe("messages", () => {
     expect(countLabel(null)).toBeNull();
     expect(countLabel(1)).toBe("1 file");
     expect(countLabel(3, "photo")).toBe("3 photos");
+  });
+});
+
+describe("after an upload", () => {
+  const T = 1765440000000;
+  it("calls it attached when the server stored our file (also after a retry of a lost answer)", () => {
+    expect(addOutcome(att("c1", { created_at: T + 100 }), "c1", T)).toBe("attached");
+    expect(addOutcome(att("c1", { created_at: null }), "c1", T)).toBe("attached"); // visit times hidden
+  });
+  it("says already attached when the same bytes were there before (another ID, or older than our first try)", () => {
+    expect(addOutcome(att("old1", { created_at: T - 86_400_000 }), "c1", T)).toBe("already_attached");
+    expect(addOutcome(att("old1", { created_at: null }), "c1", T)).toBe("already_attached");
+    expect(addOutcome(att("c1", { created_at: T - 60_000 }), "c1", T)).toBe("already_attached");
+  });
+  it("says removed for the short answer of a file removed meanwhile", () => {
+    expect(addOutcome({ id: "c1", target_kind: "party", target_id: "p", status: "removed" }, "c1", T)).toBe("removed");
+  });
+});
+
+describe("focus after a remove", () => {
+  it("goes to the next tile, else the one before, else the Add button", () => {
+    expect(focusAfterRemove(["a", "b", "c"], "b", ["a", "c"])).toBe("c");
+    expect(focusAfterRemove(["a", "b", "c"], "c", ["a", "b"])).toBe("b");
+    expect(focusAfterRemove(["a"], "a", [])).toBeNull();
+  });
+  it("stays on the same tile while removed files are shown", () => {
+    expect(focusAfterRemove(["a", "b"], "a", ["a", "b"])).toBe("a");
   });
 });
 

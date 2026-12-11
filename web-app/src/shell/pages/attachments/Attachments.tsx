@@ -5,7 +5,7 @@
 // server allows (can_remove: Owner, Admin, Accountant) remove a file, with a reason; a removed
 // file stays in history and they can show it again with "Show removed".
 
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { createPortal } from "react-dom";
 import { Badge, Banner, Button, Card, Dialog, Field, Icon, Loading, TextInput, formatDateTime } from "../../../ui/kit";
 import { dmy } from "../../../ui/money";
@@ -13,7 +13,7 @@ import { useSession } from "../../session";
 import { useOnline } from "../dispatch/shared";
 import { checkChosen, formatBytes, newClientId, prepareFile, PrepareError, type Prepared } from "./image";
 import {
-  MAX_CAPTION, MAX_REASON, PREPARING, addState, addedText, countLabel, isPreparing, isRemovedResend, rowCanRemove, explain, fileFacts, isImage, isPdf, limitsOf, removedText, sentence, stepImage,
+  MAX_CAPTION, MAX_REASON, PREPARING, addOutcome, addState, addedText, countLabel, focusAfterRemove, isPreparing, rowCanRemove, explain, fileFacts, isImage, isPdf, limitsOf, removedText, sentence, stepImage,
   type Attachment, type RemovedResend, type TargetKind,
 } from "./logic";
 import { openPdf, uploadFile, useAttachments, useFileUrls } from "./useAttachments";
@@ -51,6 +51,17 @@ export function Attachments({ kind, targetId, ws: wsIn, title = "Files", frame =
   const pickRef = useRef<HTMLInputElement>(null);
   const cameraRef = useRef<HTMLInputElement>(null);
   const headId = useId();
+  const rootId = useId();
+  /** Put focus on a tile (by file ID) or, with null, on the Add button, once dialogs have closed. */
+  const focusLater = (id: string | null) => {
+    window.setTimeout(() => {
+      const root = `[data-att-root="${rootId}"]`;
+      const el = (id ? document.querySelector<HTMLElement>(`${root} .att-thumb[data-att-id="${id.replace(/"/g, "")}"]`) : null)
+        ?? document.querySelector<HTMLElement>(`${root}.att-actions button:not([disabled])`)
+        ?? document.querySelector<HTMLElement>(`${root} .att-thumb`);
+      el?.focus();
+    }, 120);
+  };
 
   const d = list.data;
   const shown = d?.attachments ?? [];
@@ -93,7 +104,7 @@ export function Attachments({ kind, targetId, ws: wsIn, title = "Files", frame =
 
   const accept = photosOnly ? "image/*" : "image/*,application/pdf";
   const actions = add.hidden ? null : (
-    <div className="att-actions">
+    <div className="att-actions" data-att-root={rootId}>
       <Button size="sm" icon={photosOnly ? "photo" : "attachment"} disabled={!!add.reason} onClick={() => pickRef.current?.click()}>
         {photosOnly ? "Add photo" : "Add file"}
       </Button>
@@ -104,7 +115,7 @@ export function Attachments({ kind, targetId, ws: wsIn, title = "Files", frame =
   );
 
   const body = (
-    <div className="att">
+    <div className="att" data-att-root={rootId}>
       {d?.can_remove ? (
         <label className="check att-show-removed">
           <input type="checkbox" checked={showRemoved} onChange={(e) => setShowRemoved(e.target.checked)} />
@@ -128,7 +139,7 @@ export function Attachments({ kind, targetId, ws: wsIn, title = "Files", frame =
         <ul className="att-grid" aria-label={title}>
           {shown.map((a) => (
             <li key={a.id} className={`att-tile${a.status === "removed" ? " att-removed" : ""}`}>
-              <button type="button" className="att-thumb" onClick={() => void openFile(a)} disabled={opening === a.id} aria-busy={opening === a.id || undefined}
+              <button type="button" className="att-thumb" data-att-id={a.id} onClick={() => void openFile(a)} disabled={opening === a.id} aria-busy={opening === a.id || undefined}
                 aria-label={`${isPdf(a) ? "Open PDF" : "View photo"} ${a.caption || a.file_name}${a.status === "removed" ? " (removed)" : ""}`}>
                 <Thumb a={a} urlFor={urls.urlFor} />
               </button>
@@ -147,17 +158,20 @@ export function Attachments({ kind, targetId, ws: wsIn, title = "Files", frame =
 
   const view = viewing ? shown.find((a) => a.id === viewing) ?? null : null;
   // The dialogs go to <body>: this component often sits inside another dialog (a money entry, a
-  // visit), and keys inside them must not reach that dialog's own focus trap.
+  // visit). The kit Dialog ignores events from dialogs opened inside it (ownEvent), so Escape
+  // closes only the top one.
   const dialogs = typeof document === "undefined" ? null : createPortal(
-    <div className="att-layer" onKeyDown={(e) => e.stopPropagation()}>
+    <div className="att-layer">
       {adding ? (
         <AddDialog file={adding} ws={ws} kind={kind} targetId={targetId} photosOnly={photosOnly} limits={limits}
           onClose={() => setAdding(null)}
-          onDone={(a) => {
+          onDone={(a, how) => {
             setAdding(null);
             // A resend of a file someone else removed meanwhile: done, nothing new was stored.
-            if (isRemovedResend(a)) setNotice("This file was already removed.");
-            else setSaid(`${isPdf(a) ? "PDF" : "Photo"} ${a.file_name} attached.`);
+            if (how === "removed") setNotice("This file was already removed.");
+            // The same bytes are already on this thing: the server kept the one it has (and its caption).
+            else if (how === "already_attached") setNotice("This file is already attached.");
+            else setSaid(`${"mime" in a && isPdf(a) ? "PDF" : "Photo"} attached.`);
             void list.reload();
           }} />
       ) : null}
@@ -168,10 +182,12 @@ export function Attachments({ kind, targetId, ws: wsIn, title = "Files", frame =
       {removing ? (
         <RemoveDialog a={removing} onClose={() => setRemoving(null)}
           onRemove={async (reason) => {
-            await list.remove(removing.id, reason);
+            const before = shown.map((a) => a.id);
+            const after = await list.remove(removing.id, reason);
             setRemoving(null);
             setViewing(null);
             setSaid(`${removing.file_name} removed. It stays in history.`);
+            focusLater(focusAfterRemove(before, removing.id, (after?.attachments ?? []).map((a) => a.id)));
           }} />
       ) : null}
     </div>,
@@ -223,7 +239,7 @@ function Thumb({ a, urlFor }: { a: Attachment; urlFor: (a: Attachment) => Promis
 
 function AddDialog({ file, ws, kind, targetId, photosOnly, limits, onClose, onDone }: {
   file: File; ws: string; kind: TargetKind; targetId: string; photosOnly?: boolean; limits: ReturnType<typeof limitsOf>;
-  onClose: () => void; onDone: (a: Attachment | RemovedResend) => void;
+  onClose: () => void; onDone: (a: Attachment | RemovedResend, how: ReturnType<typeof addOutcome>) => void;
 }) {
   // Made once per chosen file: pressing Try again sends the same ID, so the server keeps one file.
   const [clientId] = useState(newClientId);
@@ -259,12 +275,15 @@ function AddDialog({ file, ws, kind, targetId, photosOnly, limits, onClose, onDo
     };
   }, [file]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const firstSent = useRef<number | null>(null);
   async function send() {
     if (!prepared) return;
     setBusy(true);
     setError(null);
+    firstSent.current ??= Date.now();
     try {
-      onDone(await uploadFile(ws, kind, targetId, prepared, clientId, caption.trim() || null));
+      const out = await uploadFile(ws, kind, targetId, prepared, clientId, caption.trim() || null);
+      onDone(out, addOutcome(out, clientId, firstSent.current));
     } catch (e) {
       setTried(true);
       setError(explain(e, "add"));
@@ -325,42 +344,43 @@ function Viewer({ a, all, urlFor, canRemove, onStep, onClose, onRemove }: {
   }, [a.id, tries]); // eslint-disable-line react-hooks/exhaustive-deps
   const prev = stepImage(all, a.id, -1);
   const next = stepImage(all, a.id, 1);
-  useEffect(() => {
-    const key = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
-      if (e.key === "ArrowLeft" && prev) (e.preventDefault(), onStep(prev));
-      if (e.key === "ArrowRight" && next) (e.preventDefault(), onStep(next));
-    };
-    document.addEventListener("keydown", key);
-    return () => document.removeEventListener("keydown", key);
-  }, [prev, next]); // eslint-disable-line react-hooks/exhaustive-deps
+  /** Left and Right step through the photos, on the viewer itself (not while typing). */
+  const keys = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.altKey || e.ctrlKey || e.metaKey) return;
+    const to = e.key === "ArrowLeft" ? prev : e.key === "ArrowRight" ? next : null;
+    if (!to) return;
+    e.preventDefault();
+    onStep(to);
+  };
 
   const pos = all.filter(isImage).findIndex((x) => x.id === a.id) + 1;
   const total = all.filter(isImage).length;
   return (
-    <Dialog open size="lg" title={a.caption || a.file_name} onClose={onClose}
-      footer={
-        <>
-          {prev ? <Button icon="back" onClick={() => onStep(prev)} aria-label="Previous photo">Previous</Button> : null}
-          {next ? <Button icon="forward" onClick={() => onStep(next)} aria-label="Next photo">Next</Button> : null}
-          <span className="att-spacer" />
-          {canRemove && a.status === "active" ? <Button variant="danger" icon="delete" onClick={onRemove}>Remove</Button> : null}
-          <Button variant="ghost" onClick={onClose}>Close</Button>
-        </>
-      }>
-      <div className="form">
-        {a.status === "removed" ? <Banner tone="warning" title="Removed">{removedText(a, formatDateTime)}. Kept in history; only people who can remove files see it.</Banner> : null}
-        <div className="att-stage">
-          {error === PREPARING ? (
-            <Banner tone="info" action={<Button size="sm" icon="refresh" onClick={() => setTries((n) => n + 1)}>Try again</Button>}>{error}</Banner>
-          ) : error ? <Banner tone="danger">{error}</Banner> : url ? <img src={url} alt={a.caption || a.file_name} /> : <Loading label="Opening photo" />}
+    <div className="att-viewer" onKeyDown={keys}>
+      <Dialog open size="lg" title={a.caption || a.file_name} onClose={onClose}
+        footer={
+          <>
+            {prev ? <Button icon="back" onClick={() => onStep(prev)} aria-label="Previous photo">Previous</Button> : null}
+            {next ? <Button icon="forward" onClick={() => onStep(next)} aria-label="Next photo">Next</Button> : null}
+            <span className="att-spacer" />
+            {canRemove && a.status === "active" ? <Button variant="danger" icon="delete" onClick={onRemove}>Remove</Button> : null}
+            <Button variant="ghost" onClick={onClose}>Close</Button>
+          </>
+        }>
+        <div className="form">
+          {a.status === "removed" ? <Banner tone="warning" title="Removed">{removedText(a, formatDateTime)}. Kept in history; only people who can remove files see it.</Banner> : null}
+          <div className="att-stage">
+            {error === PREPARING ? (
+              <Banner tone="info" action={<Button size="sm" icon="refresh" onClick={() => setTries((n) => n + 1)}>Try again</Button>}>{error}</Banner>
+            ) : error ? <Banner tone="danger">{error}</Banner> : url ? <img src={url} alt={a.caption || a.file_name} /> : <Loading label="Opening photo" />}
+          </div>
+          <p className="cell-sub">
+            {total > 1 ? `${pos} of ${total} · ` : ""}{a.file_name} · {fileFacts(a)}
+          </p>
+          <p className="cell-sub">{addedText(a, formatDateTime, dmy)}</p>
         </div>
-        <p className="cell-sub">
-          {total > 1 ? `${pos} of ${total} · ` : ""}{a.file_name} · {fileFacts(a)}
-        </p>
-        <p className="cell-sub">{addedText(a, formatDateTime, dmy)}</p>
-      </div>
-    </Dialog>
+      </Dialog>
+    </div>
   );
 }
 
