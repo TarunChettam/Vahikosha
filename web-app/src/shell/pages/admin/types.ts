@@ -1,6 +1,8 @@
 export type Member = {
   member_id: string; user_id: string; login_id: string; display_name: string; email: string | null; mobile: string | null;
   role_code: string; role_name: string; status: string; version: number; app_code_enabled: boolean;
+  /** True after an Owner revoked their sign-in. */
+  sign_in_blocked?: boolean;
 };
 export type Role = { id: string; code: string; name: string; description: string | null; is_system: boolean; version: number; permissions: { module: string; action: string; scope: string }[] };
 export type Attachment = {

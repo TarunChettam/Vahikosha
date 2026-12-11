@@ -29,9 +29,9 @@ pub async fn list_members(State(state): State<AppState>, ctx: WsCtx) -> ApiResul
         .db(move |s| {
             s.store.read(|c| {
                 let mut stmt = c.prepare(
-                    "SELECT m.id, u.id, u.login_id, u.display_name, u.email, u.mobile, r.code, r.name, m.status, m.version, u.totp_enabled
+                    "SELECT m.id, u.id, u.login_id, u.display_name, u.email, u.mobile, r.code, r.name, m.status, m.version, u.totp_enabled, u.status
                      FROM workspace_member m JOIN app_user u ON u.id = m.user_id JOIN role r ON r.id = m.role_id
-                     WHERE m.workspace_id = ?1 ORDER BY m.status, u.display_name",
+                     WHERE m.workspace_id = ?1 AND m.hidden_at IS NULL ORDER BY m.status, u.display_name",
                 )?;
                 let rows = stmt
                     .query_map([&ctx.workspace_id], |r| {
@@ -42,6 +42,7 @@ pub async fn list_members(State(state): State<AppState>, ctx: WsCtx) -> ApiResul
                             "role_code": r.get::<_, String>(6)?, "role_name": r.get::<_, String>(7)?,
                             "status": r.get::<_, String>(8)?, "version": r.get::<_, i64>(9)?,
                             "app_code_enabled": r.get::<_, i64>(10)? == 1,
+                            "sign_in_blocked": r.get::<_, String>(11)? != "active",
                         }))
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
@@ -125,15 +126,34 @@ pub async fn add_member(
                         (id, true)
                     }
                 };
-                let member_id = new_id();
-                tx.execute(
-                    "INSERT INTO workspace_member (id, workspace_id, user_id, role_id, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-                    params![member_id, ctx.workspace_id, user_id, role_id, now],
-                )
-                .map_err(|e| match ApiError::from(e) {
-                    ApiError::Conflict(_) => ApiError::Conflict("this person is already a member of this business".into()),
-                    other => other,
-                })?;
+                // Someone removed or deleted earlier comes back on their old row.
+                let earlier: Option<(String, String)> = tx
+                    .query_row(
+                        "SELECT id, status FROM workspace_member WHERE workspace_id = ?1 AND user_id = ?2",
+                        params![ctx.workspace_id, user_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let member_id = match earlier {
+                    Some((_, st)) if st == "active" => {
+                        return Err(ApiError::Conflict("this person is already a member of this business".into()));
+                    }
+                    Some((id, _)) => {
+                        tx.execute(
+                            "UPDATE workspace_member SET status = 'active', hidden_at = NULL, role_id = ?1, updated_at = ?2, version = version + 1 WHERE id = ?3",
+                            params![role_id, now, id],
+                        )?;
+                        id
+                    }
+                    None => {
+                        let id = new_id();
+                        tx.execute(
+                            "INSERT INTO workspace_member (id, workspace_id, user_id, role_id, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                            params![id, ctx.workspace_id, user_id, role_id, now],
+                        )?;
+                        id
+                    }
+                };
                 set_branches(tx, &ctx.workspace_id, &member_id, &req.branch_ids)?;
                 ctx.audit(tx, "member.added", "workspace_member", Some(&member_id),
                           json!({ "login_id": login_id, "role": req.role_code, "new_user": created }))?;
@@ -202,7 +222,7 @@ pub async fn update_member(
                 let (user_id, current_role, status): (String, String, String) = tx
                     .query_row(
                         "SELECT m.user_id, r.code, m.status FROM workspace_member m JOIN role r ON r.id = m.role_id
-                         WHERE m.id = ?1 AND m.workspace_id = ?2",
+                         WHERE m.id = ?1 AND m.workspace_id = ?2 AND m.hidden_at IS NULL",
                         params![member_id, ctx.workspace_id],
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
@@ -253,6 +273,84 @@ pub async fn update_member(
                 }
                 ctx.audit(tx, "member.updated", "workspace_member", Some(&member_id),
                           json!({ "role": req.role_code, "status": req.status, "branches": req.branch_ids }))?;
+                Ok(ok())
+            })
+        })
+        .await
+}
+
+#[derive(Deserialize)]
+pub struct MemberActionBody {
+    pub version: i64,
+}
+
+/// Owner actions on a person (Tarun, 9 Dec 2026):
+/// - revoke: block their sign-in everywhere and sign out all their devices; they stay listed.
+/// - restore: let them sign in again after a revoke.
+/// - delete: remove them from this business, detach their devices and take them off the list.
+///   Their name stays on entries and in the audit log; adding the same login again brings them back.
+pub async fn member_action(
+    State(state): State<AppState>,
+    ctx: WsCtx,
+    Path((_ws, member_id, action)): Path<(String, String, String)>,
+    Json(body): Json<MemberActionBody>,
+) -> ApiResult<Json<Value>> {
+    if !matches!(action.as_str(), "revoke" | "restore" | "delete") {
+        return Err(ApiError::NotFound);
+    }
+    ctx.require("users", "delete")?;
+    if member_id == ctx.member_id {
+        return Err(ApiError::BadRequest("you cannot revoke or delete yourself".into()));
+    }
+    state
+        .db(move |s| {
+            s.store.write(|tx| {
+                let (user_id, role, version): (String, String, i64) = tx
+                    .query_row(
+                        "SELECT m.user_id, r.code, m.version FROM workspace_member m JOIN role r ON r.id = m.role_id
+                         WHERE m.id = ?1 AND m.workspace_id = ?2 AND m.hidden_at IS NULL",
+                        params![member_id, ctx.workspace_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?
+                    .ok_or(ApiError::NotFound)?;
+                if version != body.version {
+                    return Err(ApiError::Conflict("someone else changed this person; reload and try again".into()));
+                }
+                if role == "owner" {
+                    return Err(ApiError::Denied("owner_only", "an Owner cannot be revoked or deleted; change their role first".into()));
+                }
+                let now = now_ms();
+                match action.as_str() {
+                    "revoke" | "restore" => {
+                        // Sign-in is per person, across all companies, so only an Owner may block it.
+                        if ctx.role_code != "owner" {
+                            return Err(ApiError::Denied("owner_only", "only an Owner can revoke or restore a person's sign-in".into()));
+                        }
+                        let st = if action == "revoke" { "disabled" } else { "active" };
+                        tx.execute("UPDATE app_user SET status = ?1, updated_at = ?2 WHERE id = ?3", params![st, now, user_id])?;
+                        if action == "revoke" {
+                            tx.execute("UPDATE device_session SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL", params![now, user_id])?;
+                        }
+                    }
+                    _ => {
+                        tx.execute(
+                            "UPDATE workspace_member SET status = 'removed', hidden_at = ?1, updated_at = ?1, version = version + 1 WHERE id = ?2",
+                            params![now, member_id],
+                        )?;
+                        tx.execute(
+                            "UPDATE device_attachment SET status = 'detached', ended_at = ?1, decided_by = ?2, version = version + 1
+                             WHERE workspace_id = ?3 AND user_id = ?4 AND status IN ('pending','active')",
+                            params![now, ctx.auth.user_id, ctx.workspace_id, user_id],
+                        )?;
+                        tx.execute(
+                            "UPDATE device_attachment SET hidden_at = ?1 WHERE workspace_id = ?2 AND user_id = ?3 AND hidden_at IS NULL",
+                            params![now, ctx.workspace_id, user_id],
+                        )?;
+                        tx.execute("UPDATE device_session SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL", params![now, user_id])?;
+                    }
+                }
+                ctx.audit(tx, &format!("member.{action}"), "workspace_member", Some(&member_id), json!({ "user_id": user_id }))?;
                 Ok(ok())
             })
         })

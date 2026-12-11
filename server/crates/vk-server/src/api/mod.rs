@@ -55,6 +55,7 @@ pub fn router(state: AppState) -> Router {
             get(members::list_members).post(members::add_member),
         )
         .route("/members/{member_id}", patch(members::update_member))
+        .route("/members/{member_id}/{action}", post(members::member_action))
         .route("/roles", get(members::list_roles))
         .route("/permission-catalogue", get(members::permission_catalogue))
         .route(

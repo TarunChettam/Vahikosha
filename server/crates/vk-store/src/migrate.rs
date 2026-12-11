@@ -113,6 +113,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "routes",
         sql: include_str!("../migrations/0019_routes.sql"),
     },
+    Migration {
+        version: 20,
+        name: "hide removed devices and people",
+        sql: include_str!("../migrations/0020_hide_removed.sql"),
+    },
 ];
 
 pub fn latest_version() -> i64 {
