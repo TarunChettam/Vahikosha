@@ -26,7 +26,10 @@ export type Visit = {
   far: boolean | null;
   outcome: Outcome | null; note: string | null; next_visit_on: string | null; links: VisitLink[];
   status: "ok" | "cancelled"; cancel_reason: string | null; cancelled_at: number | null; cancelled_by: Ref | null;
-  offline: boolean; attachments: unknown[]; created_at: number | null; updated_at: number | null; updated_by: Ref | null; version: number;
+  offline: boolean; attachments: unknown[];
+  /** Phase 5d: active photos; null without attachments.view in the visit's company. */
+  attachments_count?: number | null;
+  created_at: number | null; updated_at: number | null; updated_by: Ref | null; version: number;
   can: { edit: boolean; cancel: boolean; set_party_location: boolean };
   history?: { action: string; at: number; by: string | null; detail: Record<string, unknown> }[];
 };

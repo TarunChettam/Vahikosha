@@ -16,6 +16,7 @@ import {
   progressText, stopActions, suggestedOutcome, telHref, whereText,
 } from "./logic";
 import { CompanySelect, FarChip, LateChip, LoadError, LoadedNote, OutcomeBadge, VisitTime } from "./shared";
+import { FilesBadge } from "../attachments/Attachments";
 import type { Outcome, Plan, PlanStop, Visit, VisitInput, VisitLink, VisitList } from "./types";
 import { OutcomeSheet } from "./VisitSheet";
 
@@ -230,7 +231,7 @@ export function Today({ online, onTakeOrder, orderSaved, onOrderLinked, onPlan }
                 </div>
                 <div className="vs-visit-line">
                   <VisitTime v={v} />
-                  {v.status === "cancelled" ? <Badge>Cancelled</Badge> : <OutcomeBadge o={v.outcome} />}
+                  {v.status === "cancelled" ? <Badge>Cancelled</Badge> : <OutcomeBadge o={v.outcome} />}<FilesBadge count={v.attachments_count} noun="photo" />
                   <FarChip v={v} />
                   <LateChip v={v} />
                   {v.location_status !== "ok" ? <span className="cell-sub">{LOCATION_TEXT[v.location_status]}</span> : null}
@@ -298,7 +299,7 @@ function StopCard({ n, stop, many, meId, canEdit, checking, busy, onCheckIn, onS
           {stop.visits.map((v) => (
             <li key={v.id} className="vs-visit-line">
               <span>{v.status === "cancelled" ? <s><VisitTime v={v} /></s> : <VisitTime v={v} />}</span>
-              {v.status === "cancelled" ? <Badge>Cancelled</Badge> : <OutcomeBadge o={v.outcome} />}
+              {v.status === "cancelled" ? <Badge>Cancelled</Badge> : <OutcomeBadge o={v.outcome} />}<FilesBadge count={v.attachments_count} noun="photo" />
               <FarChip v={v} />
               <LateChip v={v} />
               {v.location_status !== "ok" ? <span className="cell-sub">{LOCATION_TEXT[v.location_status]}</span> : null}

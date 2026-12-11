@@ -141,9 +141,10 @@ const setToken = (t: string | null) => {
 /** Called when the server says the sign-in is no longer valid. */
 export const onSignedOut = { handler: null as null | (() => void) };
 
-async function http<T>(method: string, path: string, body?: unknown, auth = true): Promise<T> {
+async function http<T>(method: string, path: string, body?: unknown, auth = true, raw?: { body: Blob; type: string }): Promise<T> {
   const headers: Record<string, string> = {};
-  if (body !== undefined) headers["content-type"] = "application/json";
+  if (raw) headers["content-type"] = raw.type;
+  else if (body !== undefined) headers["content-type"] = "application/json";
   const token = getToken();
   if (auth && token) headers.authorization = `Bearer ${token}`;
   let resp: Response;
@@ -151,7 +152,7 @@ async function http<T>(method: string, path: string, body?: unknown, auth = true
     resp = await fetch(`/api/v1${path}`, {
       method,
       headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body: raw ? raw.body : body === undefined ? undefined : JSON.stringify(body),
       credentials: "omit",
       cache: "no-store",
     });
@@ -278,6 +279,10 @@ export const webBridge: Bridge = {
     const resp = await fetch(`/api/v1${path}`, { headers: { authorization: `Bearer ${token}` }, credentials: "omit", cache: "no-store" });
     if (!resp.ok) throw new BridgeError("error", "The file could not be opened.", resp.status);
     return resp.blob();
+  },
+  upload: (path, body, contentType) => {
+    if (!getToken()) return Promise.reject(new BridgeError("not_signed_in", "Please sign in again."));
+    return http("POST", path, undefined, true, { body, type: contentType });
   },
   async forgetDevice() {
     setToken(null);

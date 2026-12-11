@@ -9,6 +9,7 @@ import { useLoad } from "../../useLoad";
 import { todayIso } from "../money/shared";
 import { OUTCOMES, LOCATION_TEXT, addDays, distanceText, dmyIso } from "./logic";
 import { FarChip, LateChip, VisitTime, LoadError, LoadedNote, MapLink, OutcomeBadge } from "./shared";
+import { FilesBadge } from "../attachments/Attachments";
 import type { Outcome, Visit, VisitList } from "./types";
 import { VisitDialog } from "./VisitSheet";
 
@@ -112,7 +113,7 @@ export function Team() {
                           <td className="nowrap"><button type="button" className="link-btn" onClick={() => setOpen(v.id)}>{dmyIso(v.visit_date)} <VisitTime v={v} /></button></td>
                           <td>{v.person.name ?? "—"}</td>
                           <td><span className="cell-main">{v.party.name}</span>{many ? <span className="cell-sub"> · {v.company.name}</span> : null}</td>
-                          <td><span className="badge-stack">{v.status === "cancelled" ? <Badge>Cancelled</Badge> : <OutcomeBadge o={v.outcome} />}{v.offline ? <Badge tone="info">Offline</Badge> : null}</span></td>
+                          <td><span className="badge-stack">{v.status === "cancelled" ? <Badge>Cancelled</Badge> : <OutcomeBadge o={v.outcome} />}<FilesBadge count={v.attachments_count} noun="photo" />{v.offline ? <Badge tone="info">Offline</Badge> : null}</span></td>
                           <td><span className="badge-stack"><FarChip v={v} /><LateChip v={v} />{v.location_status !== "ok" ? <span className="cell-sub">{LOCATION_TEXT[v.location_status]}</span> : v.location?.accuracy_m != null ? <span className="cell-sub">within {distanceText(v.location.accuracy_m)}</span> : null}</span></td>
                           <td className="num">{v.distance_m != null ? distanceText(v.distance_m) : "—"}</td>
                           <td><MapLink loc={v.location} /></td>
@@ -126,7 +127,7 @@ export function Team() {
                     <li key={v.id} className="tr-card">
                       <div className="sales-card-top"><span className="cell-main">{v.party.name}</span><span className="cell-sub">{dmyIso(v.visit_date)} <VisitTime v={v} /></span></div>
                       <span className="cell-sub">{[v.person.name, many ? v.company.name : null].filter(Boolean).join(" · ")}</span>
-                      <span className="badge-stack">{v.status === "cancelled" ? <Badge>Cancelled</Badge> : <OutcomeBadge o={v.outcome} />}<FarChip v={v} /><LateChip v={v} />{v.location_status !== "ok" ? <span className="cell-sub">{LOCATION_TEXT[v.location_status]}</span> : null}</span>
+                      <span className="badge-stack">{v.status === "cancelled" ? <Badge>Cancelled</Badge> : <OutcomeBadge o={v.outcome} />}<FilesBadge count={v.attachments_count} noun="photo" /><FarChip v={v} /><LateChip v={v} />{v.location_status !== "ok" ? <span className="cell-sub">{LOCATION_TEXT[v.location_status]}</span> : null}</span>
                       <div className="vs-stop-actions">
                         <button type="button" className="link-btn" onClick={() => setOpen(v.id)}>Details</button>
                         <MapLink loc={v.location} />

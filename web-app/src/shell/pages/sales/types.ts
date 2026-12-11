@@ -55,6 +55,8 @@ export type DocPart = {
   invoice?: { guid: string; number: string | null; date: string | null; amount_paise: number | null; missing?: boolean } | null;
   /** Phase 5b: what has been dispatched of this part (orders only; null on other kinds). */
   dispatch?: PartDispatch | null;
+  /** Phase 5d: active files kept for this document in this part's company; null without attachments.view there. */
+  attachments_count?: number | null;
 };
 
 /** A linked document; `visible` false (label null) when this person may not open it. */
@@ -68,6 +70,8 @@ export type Can = {
 export type HistoryRow = { action: string; at: number; by: string | null; detail: Record<string, unknown> | null };
 
 export type Doc = Omit<DocSummary, "replaced_by"> & {
+  /** Phase 5d: active files over the companies whose parts this person sees; null when none are shown. */
+  attachments_count?: number | null;
   parts: DocPart[]; hidden_parts: number; fy: string; notes: string | null; return_reason: string | null;
   source: DocRef; replaced_by: DocRef; submitted_at: number | null; updated_at: number;
   approved_by: Ref | null; approved_at: number | null; approval_note: string | null;

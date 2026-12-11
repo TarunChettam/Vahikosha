@@ -9,6 +9,10 @@ import { dmy, rupees } from "../../../ui/money";
 import { useSession } from "../../session";
 import { useLoad } from "../../useLoad";
 import { BillRow, inr, PartyLink, PartyRef, toPaise, todayIso } from "./shared";
+import { Attachments, FilesBadge } from "../attachments/Attachments";
+import { checkChosen, DEFAULT_LIMITS, formatBytes, newClientId, prepareFile, PrepareError } from "../attachments/image";
+import { explain } from "../attachments/logic";
+import { uploadFile } from "../attachments/useAttachments";
 
 export type Kind = "receipt" | "payment" | "expense";
 export type Entry = {
@@ -21,6 +25,8 @@ export type Entry = {
   created_at: number; created_by: { id: string; name: string }; version: number;
   allocations?: { bill: string; amount_paise: number }[];
   attachments?: { id: string; file_name: string; mime: string; size_bytes: number }[];
+  /** Phase 5d: active files; null when this person's role does not show files. */
+  attachments_count?: number | null;
   push: null | { id: string; status: "queued" | "sent" | "created" | "refused" | "cancelled"; error: string | null; explained: string | null; requested_at: number; requested_by: string | null; waits_for_ledger: boolean };
 };
 export type MoneySettings = {
@@ -178,7 +184,14 @@ export function EntryDialog({ open, kind: kind0, party: party0, entry, onClose, 
   const [f, setF] = useState(() => init(entry));
   const [allocs, setAllocs] = useState<Alloc[]>([]);
   const [touched, setTouched] = useState(false);
-  const [file, setFile] = useState<File | null>(null);
+  // The photo of a cheque, slip or bill, sent after the entry is saved. Its ID is made when it is
+  // chosen, so Try again after a dropped connection stores one file.
+  const [file, setFile] = useState<{ file: File; id: string } | null>(null);
+  const [fileError, setFileError] = useState<string | null>(null);
+  /** Saved, but the photo did not go: only the photo is sent again, never the entry. */
+  const [savedNoFile, setSavedNoFile] = useState<Entry | null>(null);
+  const pickRef = useRef<HTMLInputElement>(null);
+  const cameraRef = useRef<HTMLInputElement>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const cfg = useLoad<MoneySettings>(open ? w("/money/settings") : null);
@@ -191,6 +204,8 @@ export function EntryDialog({ open, kind: kind0, party: party0, entry, onClose, 
     setAllocs((entry?.allocations ?? []).map((a) => ({ bill: a.bill, amount: (a.amount_paise / 100).toFixed(2) })));
     setTouched(!!entry);
     setFile(null);
+    setFileError(null);
+    setSavedNoFile(null);
     setError(null);
     setCo(s.workspaceId);
   }, [open, entry, kind0, party0]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -227,11 +242,8 @@ export function EntryDialog({ open, kind: kind0, party: party0, entry, onClose, 
       let out = entry
         ? await bridge.api<Entry>("PATCH", w(`/money/entries/${entry.id}`), { ...body, version: entry.version })
         : await bridge.api<Entry>("POST", w("/money/entries"), { ...body, kind, id: crypto.randomUUID() });
-      if (file) out = await attach(w(`/money/entries/${out.id}/attachments`), file);
-      onClose();
-      // Written for another company: open its Receipts & payments, where the entry now is.
-      if (co !== s.workspaceId) s.openCompany(co, "receivables");
-      else onSaved(out);
+      if (file && !(await sendFile(out))) return;
+      done(out);
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -239,18 +251,64 @@ export function EntryDialog({ open, kind: kind0, party: party0, entry, onClose, 
     }
   }
 
+  function done(out: Entry) {
+    onClose();
+    // Written for another company: open its Receipts & payments, where the entry now is.
+    if (co !== s.workspaceId) s.openCompany(co, "receivables");
+    else onSaved(out);
+  }
+
+  /** Send the chosen photo to the saved entry; false (and the entry kept as saved) when it did not go. */
+  async function sendFile(out: Entry): Promise<boolean> {
+    if (!file) return true;
+    try {
+      const ready = await prepareFile(file.file, DEFAULT_LIMITS);
+      await uploadFile(co, "money_entry", out.id, ready, file.id, null);
+      return true;
+    } catch (err) {
+      setSavedNoFile(out);
+      setError(`${out.label} is saved, but the photo was not attached. ${err instanceof PrepareError ? err.message : explain(err, "add")}`);
+      return false;
+    }
+  }
+
+  async function retryFile() {
+    if (!savedNoFile) return;
+    setBusy(true);
+    setError(null);
+    try {
+      if (await sendFile(savedNoFile)) done(savedNoFile);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function choose(f: File | undefined) {
+    setFileError(null);
+    if (!f) return;
+    const problem = checkChosen(f, DEFAULT_LIMITS, 0);
+    if (problem) return setFileError(problem);
+    setFile({ file: f, id: newClientId() });
+  }
+
   const ledgers = cfg.data?.cash_bank_ledgers ?? [];
+  const canAttach = s.can("attachments", "create") || co !== s.workspaceId;
   return (
-    <Dialog open={open} size="lg" title={entry ? `Edit ${entry.label}` : `New ${KIND_NAME[kind].toLowerCase()}`} onClose={onClose}
-      footer={
+    <Dialog open={open} size="lg" title={entry ? `Edit ${entry.label}` : `New ${KIND_NAME[kind].toLowerCase()}`} onClose={savedNoFile ? () => done(savedNoFile) : onClose}
+      footer={savedNoFile ? (
+        <>
+          <Button onClick={() => done(savedNoFile)}>Close without the photo</Button>
+          <Button variant="primary" icon="refresh" busy={busy} onClick={() => void retryFile()}>Try again</Button>
+        </>
+      ) : (
         <>
           <Button onClick={onClose}>Cancel</Button>
           {!entry || entry.status === "draft" ? <Button busy={busy} onClick={() => save(false)}>Save as draft</Button> : null}
           <Button variant="primary" busy={busy} onClick={() => save(true)}>{entry && entry.status !== "draft" ? "Save" : "Save and send"}</Button>
         </>
-      }>
-      <form id={formId} className="form" onSubmit={(e: FormEvent) => (e.preventDefault(), void save(true))}>
-        {error ? <Banner tone="danger">{error}</Banner> : null}
+      )}>
+      <form id={formId} className="form" onSubmit={(e: FormEvent) => (e.preventDefault(), void (savedNoFile ? retryFile() : save(true)))}>
+        {error ? <Banner tone={savedNoFile ? "warning" : "danger"}>{error}</Banner> : null}
         {pick ? (
           <Field label="Company" required hint="Which company's Tally this entry goes to.">
             {(p) => (
@@ -309,9 +367,20 @@ export function EntryDialog({ open, kind: kind0, party: party0, entry, onClose, 
           ) : null
         ) : null}
         <Field label="Note">{(p) => <TextInput {...p} value={f.narration} maxLength={500} onChange={set("narration")} />}</Field>
-        <Field label="Photo of cheque, slip or bill" hint="Optional. Up to 5 MB.">
-          {(p) => <input {...p} type="file" accept="image/*,application/pdf" capture="environment" className="input input-file" onChange={(e) => setFile(e.target.files?.[0] ?? null)} />}
-        </Field>
+        {canAttach && !entry ? (
+          <fieldset className="field entry-file">
+            <legend className="field-label">Photo of cheque, slip or bill</legend>
+            <div className="att-actions">
+              <Button size="sm" icon="attachment" disabled={!!savedNoFile} onClick={() => pickRef.current?.click()}>{file ? "Choose another" : "Choose file"}</Button>
+              <Button size="sm" icon="camera" className="att-camera" disabled={!!savedNoFile} onClick={() => cameraRef.current?.click()}>Take photo</Button>
+              {file && !savedNoFile ? <Button size="sm" variant="ghost" onClick={() => setFile(null)}>Leave it out</Button> : null}
+            </div>
+            <input ref={pickRef} type="file" accept="image/*,application/pdf" hidden tabIndex={-1} aria-hidden onChange={(e) => (choose(e.target.files?.[0]), (e.target.value = ""))} />
+            <input ref={cameraRef} type="file" accept="image/*" capture="environment" hidden tabIndex={-1} aria-hidden onChange={(e) => (choose(e.target.files?.[0]), (e.target.value = ""))} />
+            {fileError ? <p className="field-error" role="alert"><Icon name="status-danger" size={16} />{fileError}</p>
+              : <p className="field-hint">{file ? `${file.file.name} (${formatBytes(file.file.size)}). Photos are made smaller and their location details taken out before sending.` : "Optional. A photo up to 5 MB or a PDF up to 10 MB. More files can be added from the entry."}</p>}
+          </fieldset>
+        ) : null}
       </form>
     </Dialog>
   );
@@ -331,30 +400,6 @@ function init(e?: Entry | null) {
   };
 }
 
-/** Phone photos are large: shrink images to at most 1600 px before sending. */
-async function shrink(file: File): Promise<{ data: string; mime: string; name: string }> {
-  const toB64 = (buf: ArrayBuffer) => {
-    let s = "";
-    const b = new Uint8Array(buf);
-    for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode(...b.subarray(i, i + 0x8000));
-    return btoa(s);
-  };
-  if (!file.type.startsWith("image/") || typeof createImageBitmap === "undefined") return { data: toB64(await file.arrayBuffer()), mime: file.type, name: file.name };
-  const img = await createImageBitmap(file);
-  const scale = Math.min(1, 1600 / Math.max(img.width, img.height));
-  const c = document.createElement("canvas");
-  c.width = Math.round(img.width * scale);
-  c.height = Math.round(img.height * scale);
-  c.getContext("2d")!.drawImage(img, 0, 0, c.width, c.height);
-  const blob = await new Promise<Blob>((ok) => c.toBlob((b) => ok(b!), "image/jpeg", 0.82));
-  return { data: toB64(await blob.arrayBuffer()), mime: "image/jpeg", name: file.name.replace(/\.\w+$/, "") + ".jpg" };
-}
-
-async function attach(path: string, file: File) {
-  const f = await shrink(file);
-  return bridge.api<Entry>("POST", path, { file_name: f.name, mime: f.mime, data: f.data });
-}
-
 // ---------- one entry ----------
 
 export function EntryView({ id, onClose, onChanged }: { id: string | null; onClose: () => void; onChanged: () => void }) {
@@ -368,7 +413,6 @@ export function EntryView({ id, onClose, onChanged }: { id: string | null; onClo
   const [confirming, setConfirming] = useState(false);
   const cfg = useLoad<MoneySettings>(id ? s.ws("/money/settings") : null);
   const tally = useLoad<{ link: { company_name: string | null } | null }>(confirming ? s.ws("/tally") : null);
-  const fileRef = useRef<HTMLInputElement>(null);
   useEffect(() => (setError(null), setCancelling(false), setReason(""), setConfirming(false)), [id]);
   const d = e.data && e.data.id === id ? e.data : null;
 
@@ -431,6 +475,7 @@ export function EntryView({ id, onClose, onChanged }: { id: string | null; onClo
               <span className="num">{inr(d.amount_paise)}</span>
               <EntryState e={d} />
               {d.offline ? <Badge tone="info">Written offline</Badge> : null}
+              <FilesBadge count={d.attachments_count} />
             </div>
             <dl className="kv">
               {d.party ? <><dt>{d.kind === "receipt" ? "From" : "To"}</dt><dd><PartyLink party={d.party} /></dd></> : null}
@@ -445,19 +490,7 @@ export function EntryView({ id, onClose, onChanged }: { id: string | null; onClo
               {d.checked_by ? <><dt>Checked by</dt><dd>{d.checked_by.name}</dd></> : null}
               {d.cancel_reason ? <><dt>Cancelled</dt><dd>{d.cancel_reason}</dd></> : null}
             </dl>
-            <div>
-              <div className="toolbar"><h3 className="card-title">Files</h3>{d.status !== "cancelled" ? <Button size="sm" icon="attachment" onClick={() => fileRef.current?.click()}>Add photo or PDF</Button> : null}</div>
-              <input ref={fileRef} type="file" accept="image/*,application/pdf" hidden onChange={async (ev) => {
-                const f = ev.target.files?.[0];
-                ev.target.value = "";
-                if (!f) return;
-                setBusy("file");
-                try { e.setData(await attach(s.ws(`/money/entries/${d.id}/attachments`), f)); } catch (err) { setError((err as Error).message); } finally { setBusy(null); }
-              }} />
-              {d.attachments?.length ? (
-                <ul className="plain-list">{d.attachments.map((a) => <li key={a.id}><FileLink path={s.ws(`/money/attachments/${a.id}`)} name={a.file_name} /></li>)}</ul>
-              ) : <p className="muted">No files.</p>}
-            </div>
+            <Attachments kind="money_entry" targetId={d.id} onCount={(n) => { if (d.attachments_count != null && n !== d.attachments_count) void e.reload(); }} />
             {cancelling ? (
               <Card title="Cancel this entry">
                 <div className="form">
@@ -495,26 +528,6 @@ export function EntryView({ id, onClose, onChanged }: { id: string | null; onClo
       ) : null}
       <EntryDialog open={editing} entry={d} onClose={() => setEditing(false)} onSaved={(x) => { e.setData(x); onChanged(); }} />
     </>
-  );
-}
-
-/** Files need the sign-in token, so they are fetched and opened as a blob. */
-function FileLink({ path, name }: { path: string; name: string }) {
-  const [busy, setBusy] = useState(false);
-  return (
-    <button type="button" className="link-btn" disabled={busy} onClick={async () => {
-      setBusy(true);
-      try {
-        const blob = await bridge.download(path);
-        const url = URL.createObjectURL(blob);
-        window.open(url, "_blank", "noopener");
-        setTimeout(() => URL.revokeObjectURL(url), 60_000);
-      } finally {
-        setBusy(false);
-      }
-    }}>
-      <Icon name="attachment" size={16} /> {name}
-    </button>
   );
 }
 

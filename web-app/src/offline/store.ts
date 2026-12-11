@@ -8,7 +8,8 @@
 // password unlocks it again. Each entry carries an ID made on the phone, so sending it twice
 // still makes one entry.
 
-import { Api, flushOutbox, FlushResult, OutboxItem, SentItem, withItem, withoutItem } from "./outbox";
+import { Api, flushOutbox, FlushResult, OutboxItem, SentItem, Upload, withItem, withoutItemAndFollowers } from "./outbox";
+import { isPhoto, PHOTO_MIME, withPhoto, withReplacedDoc } from "./photos";
 import type { SalesPack } from "./salesPack";
 import { CheckIn, LocalVisit, OutcomeChange, prunedVisits, VisitsPack, withCheckIn, withOutcomeChange, withoutVisitItems } from "./visitsPack";
 import { createSignal } from "./sync";
@@ -96,6 +97,23 @@ async function del(key: string): Promise<void> {
   });
 }
 
+/** Several puts and deletes in one transaction: all happen, or none. */
+type Op = { key: string; value: unknown } | { key: string; del: true };
+async function writeAll(ops: Op[]): Promise<void> {
+  const d = await db();
+  return new Promise((ok, fail) => {
+    const t = d.transaction(STORE, "readwrite");
+    const s = t.objectStore(STORE);
+    for (const o of ops) {
+      if ("del" in o) s.delete(o.key);
+      else s.put(o.value, o.key);
+    }
+    t.oncomplete = () => ok();
+    t.onerror = () => fail(t.error);
+    t.onabort = () => fail(t.error ?? new Error("Not saved on this phone."));
+  });
+}
+
 async function delPrefix(prefix: string): Promise<void> {
   const d = await db();
   return new Promise((ok, fail) => {
@@ -144,7 +162,8 @@ export async function prepare(login: string, password: string): Promise<void> {
         // The password changed since: the old copy cannot be read with the new password.
       }
       // Work still waiting to be sent is never thrown away: it is kept, locked with the old
-      // password, until the person opens it with that password (see unlockOld).
+      // password, until the person opens it with that password (see unlockOld). Offline photos
+      // (photo:<login>:<id>) stay too, sealed with the old key until then.
       const old = await get<Blob_>(`data:${l}`);
       if (old) await put(`locked:${l}:${Date.now()}`, { meta, data: old });
       await del(`data:${l}`);
@@ -272,6 +291,8 @@ export async function unlockOld(login: string, oldPassword: string): Promise<num
       const old = JSON.parse(await open_(key, v.data)) as OfflineData;
       opened = true;
       const items = old.outbox ?? [];
+      // Photos come back sealed with the key in use now (they are kept until then).
+      for (const it of items) if (isPhoto(it)) await resealPhoto(it.id, key).catch(() => undefined);
       await update((d) => items.reduce((acc, it) => (acc.outbox.some((x) => x.id === it.id) ? acc : withItem(acc, it) as OfflineData), d));
       back += items.length;
       await del(k);
@@ -282,20 +303,30 @@ export async function unlockOld(login: string, oldPassword: string): Promise<num
   return opened ? back : null;
 }
 
-async function save(d: OfflineData) {
+/** Save the copy. In the same transaction: new photo bytes (`extra`), and the bytes of photos that
+ *  just left the outbox (sent, or removed by the person) are deleted, so the two never disagree. */
+async function save(d: OfflineData, before: OfflineData, extra: Op[] = []) {
   const c = await current();
   if (!c) throw new Error("Offline work is locked. Sign in again.");
-  await put(`data:${c.login}`, await seal(c.key, JSON.stringify(d)));
+  const keep = new Set(d.outbox.filter(isPhoto).map((x) => x.id));
+  const gone: Op[] = before.outbox.filter((x) => isPhoto(x) && !keep.has(x.id)).map((x) => ({ key: photoKey(c.login, x.id), del: true }));
   const refused = d.outbox.filter((x) => x.error).length;
-  await put(`pending:${c.login}`, { waiting: d.outbox.length - refused, refused } satisfies Pending).catch(() => undefined);
+  await writeAll([
+    { key: `data:${c.login}`, value: await seal(c.key, JSON.stringify(d)) },
+    { key: `pending:${c.login}`, value: { waiting: d.outbox.length - refused, refused } satisfies Pending },
+    ...extra,
+    ...gone,
+  ]);
 }
 
 // One change at a time, so two quick saves never lose each other.
 let chain: Promise<unknown> = Promise.resolve();
-export function update(f: (d: OfflineData) => OfflineData): Promise<OfflineData> {
+export function update(f: (d: OfflineData) => OfflineData, extra?: (d: OfflineData, login: string, key: CryptoKey) => Promise<Op[]>): Promise<OfflineData> {
   const next = chain.then(async () => {
-    const d = f(await loadStrict());
-    await save(d);
+    const before = await loadStrict();
+    const d = f(before);
+    const c = await current();
+    await save(d, before, extra && c ? await extra(d, c.login, c.key) : []);
     return d;
   });
   chain = next.catch(() => undefined);
@@ -359,10 +390,62 @@ export function offlinePrice(cat: CataloguePack, productId: string, partyId: str
   return null;
 }
 export const addToOutbox = (item: OutboxItem) => update((d) => withItem(d, item) as OfflineData);
-export const removeFromOutbox = (id: string) => update((d) => withoutItem(d, id) as OfflineData);
+/** Remove an item and what waits on it (its photos), which the person confirmed. */
+export const removeFromOutbox = (id: string) => update((d) => withoutItemAndFollowers(d, id) as OfflineData);
+/** A refused sales document fixed under a new ID: its photos follow it. */
+export const replaceSalesDoc = (oldId: string, item: OutboxItem) => update((d) => withReplacedDoc(d, oldId, item) as OfflineData);
+
+// Offline photos: each sealed on its own (not inside the copy), saved in the same transaction as
+// its outbox item, deleted in the same transaction as the item leaves.
+const photoKey = (login: string, id: string) => `photo:${login}:${id}`;
+
+/** Save a photo (already shrunk and re-encoded) and its outbox item together. Throws, saving
+ *  nothing, when it does not fit (the message says so plainly). */
+export function savePhoto(item: OutboxItem, bytes: Blob): Promise<OfflineData> {
+  return update(
+    (d) => withPhoto(d, item) as OfflineData,
+    async (d, login, key) => {
+      if (!d.outbox.some((x) => x.id === item.id)) return [];
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const data = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, await bytes.arrayBuffer());
+      return [{ key: photoKey(login, item.id), value: { iv: [...iv], data } satisfies SealedBytes }];
+    },
+  );
+}
+
+/** A photo's bytes, or null when they are not on this phone or cannot be opened. */
+export async function getPhoto(id: string): Promise<Blob | null> {
+  const c = await current();
+  if (!c) return null;
+  const b = await get<SealedBytes>(photoKey(c.login, id)).catch(() => undefined);
+  if (!b) return null;
+  try {
+    return new Blob([await crypto.subtle.decrypt({ name: "AES-GCM", iv: new Uint8Array(b.iv) }, c.key, b.data)], { type: PHOTO_MIME });
+  } catch {
+    return null;
+  }
+}
+
+/** A photo kept from before a password change: open it with the old key, seal it with today's. */
+async function resealPhoto(id: string, oldKey: CryptoKey): Promise<void> {
+  const c = await current();
+  if (!c) return;
+  const k = photoKey(c.login, id);
+  const b = await get<SealedBytes>(k);
+  if (!b) return;
+  let plain: ArrayBuffer;
+  try {
+    plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: new Uint8Array(b.iv) }, oldKey, b.data);
+  } catch {
+    return; // Already sealed with today's key (an earlier try got this far), or not this copy.
+  }
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  await put(k, { iv: [...iv], data: await crypto.subtle.encrypt({ name: "AES-GCM", iv }, c.key, plain) } satisfies SealedBytes);
+}
 
 /** Send what was written offline, oldest first, for the businesses this person can open (see
- *  outbox.ts for the rules). `force` skips the wait after a failed try ("Send now"). */
-export function flush(api: Api, workspaces: string[] | null, force = false): Promise<FlushResult> {
-  return flushOutbox({ read: loadStrict, update: (f) => update((d) => f(d) as OfflineData) }, api, { workspaces, force });
+ *  outbox.ts for the rules). `force` skips the wait after a failed try ("Send now"). Photos go
+ *  only when `upload` is given (the file as the raw body); otherwise they wait. */
+export function flush(api: Api, workspaces: string[] | null, force = false, upload?: Upload): Promise<FlushResult> {
+  return flushOutbox({ read: loadStrict, update: (f) => update((d) => f(d) as OfflineData) }, api, { workspaces, force, upload, photo: upload ? getPhoto : undefined });
 }

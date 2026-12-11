@@ -1,6 +1,7 @@
 import { FormEvent, useEffect, useState } from "react";
 import { bridge, BridgeError } from "../../bridge";
 import { Badge, Banner, Button, Card, Dialog, EmptyState, Field, formatDateTime, Icon, Loading, PageHeader, Select, Tabs, TextInput, CopyButton } from "../../ui/kit";
+import { Attachments } from "./attachments/Attachments";
 import { IconName } from "../../ui/icons";
 import { dmy, drCr, percent, qty, rupees } from "../../ui/money";
 import { useSession } from "../session";
@@ -334,6 +335,8 @@ function StockItems() {
 type VoucherRow = { guid: string; date: string; voucher_type: string; number: string | null; party: string | null; amount_paise: number; is_cancelled: boolean; is_optional: boolean };
 type VoucherDetail = VoucherRow & {
   narration: string | null; reference: string | null; deleted_in_tally: boolean;
+  /** Phase 5d: files kept in Vahikosha for this voucher (by its GUID); null without attachments.view. */
+  attachments_count?: number | null;
   ledger_lines: { ledger: string; amount_paise: number }[];
   item_lines: { item: string; qty: number; unit: string | null; rate_paise: number | null; amount_paise: number; discount_bp: number | null; godown: string | null }[];
 };
@@ -402,6 +405,13 @@ function Vouchers() {
               {detail.data.reference ? <><dt>Reference</dt><dd>{detail.data.reference}</dd></> : null}
               {detail.data.narration ? <><dt>Narration</dt><dd>{detail.data.narration}</dd></> : null}
             </dl>
+            {detail.data.attachments_count !== null ? (
+              <div className="stack-sm">
+                <Attachments kind="tally_voucher" targetId={detail.data.guid} title="Files in Vahikosha"
+                  emptyText="No files yet. Add a photo or PDF of the bill copy." />
+                <p className="cell-sub">Kept in Vahikosha with this voucher. Nothing is written into Tally.</p>
+              </div>
+            ) : null}
             {detail.data.item_lines.length ? (
               <div className="table-wrap">
                 <table className="table">

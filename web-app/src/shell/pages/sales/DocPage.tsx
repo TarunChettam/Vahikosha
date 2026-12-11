@@ -14,6 +14,7 @@ import { FreeStock, Money, ProgressBadge, StatusBadge } from "./shared";
 import type { Doc, DocPart, Invoices } from "./types";
 import { cancelBlockedBy, lineDispatch, liveInvoiceNumbers, undeliveredCount } from "../dispatch/logic";
 import { DispatchProgressBadge, DsStatusBadge, TallyInvoiceChip } from "../dispatch/shared";
+import { Attachments, FilesBadge } from "../attachments/Attachments";
 
 type Act = "submit" | "approve" | "convert_quotation" | "convert_order" | "revise" | "lose" | "cancel" | "receive" | "close";
 
@@ -102,6 +103,7 @@ export function DocPage({ id, onBack, onOpen, onEdit }: { id: string; onBack: ()
         <DispatchProgressBadge p={d.dispatch_progress} status={d.status} />
         {d.offline ? <Badge tone="info">Made on a phone offline</Badge> : null}
         {d.parts.length > 1 ? <Badge>{d.parts.length} companies</Badge> : null}
+        <FilesBadge count={d.attachments_count} />
       </div>
       {d.kind === "order" && d.status === "confirmed" && !c.cancel && s.can("sales", "approve") && cancelBlockedBy(d.parts) ? (
         <p className="cell-sub info-note"><Icon name="status-info" size={16} /> Cannot be cancelled: {cancelBlockedBy(d.parts)}</p>
@@ -149,6 +151,8 @@ export function DocPage({ id, onBack, onOpen, onEdit }: { id: string; onBack: ()
       ) : !totals && d.parts.length ? <p className="cell-sub">Prices are not shown for your role.</p> : null}
 
       {d.notes ? <Card title="Notes"><p className="pre-wrap">{d.notes}</p></Card> : null}
+
+      <DocFiles d={d} onCount={() => void doc.reload()} />
 
       {(d.kind === "order" || d.kind === "return") && !["draft", "cancelled"].includes(d.status) ? <InvoicesPanel key={`${d.status}|${d.version}`} doc={d} onChanged={() => void doc.reload()} /> : null}
 
@@ -404,4 +408,25 @@ function InvoicesPanel({ doc, onChanged }: { doc: Doc; onChanged: () => void }) 
 function longDate(iso: string) {
   const d = new Date(`${iso}T00:00:00`);
   return Number.isNaN(d.getTime()) ? dmy(iso) : new Intl.DateTimeFormat("en-IN", { day: "numeric", month: "short", year: "numeric" }).format(d);
+}
+
+/**
+ * Files on the document, kept per company of its parts (photos of a signed order copy, a return's
+ * damaged goods). One section per company this person sees a part of; files never go into Tally.
+ */
+function DocFiles({ d, onCount }: { d: Doc; onCount: () => void }) {
+  const seen = new Set<string>();
+  const companies = d.parts.filter((p) => p.attachments_count !== null && !seen.has(p.company.id) && seen.add(p.company.id));
+  if (!companies.length) return null;
+  const many = companies.length > 1;
+  return (
+    <>
+      {companies.map((p) => (
+        <Attachments key={p.company.id} frame="card" kind="sales_doc" targetId={d.id} ws={p.company.id}
+          title={many ? `Files · ${p.company.name ?? "Company"}` : "Files"}
+          emptyText={d.kind === "return" ? "No files yet. Add photos of the returned goods or the bill." : undefined}
+          onCount={(n) => { if (n !== (p.attachments_count ?? 0)) onCount(); }} />
+      ))}
+    </>
+  );
 }

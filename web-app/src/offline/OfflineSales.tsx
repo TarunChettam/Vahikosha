@@ -14,7 +14,7 @@ import {
   aboveMrp, draftQuotes, findCompany, invoiceProducts, lineDiscount, lineRate, offlineProblems, offlineTotals, OfflineQuote, outboxItemFor, packAge,
   PackCompany, PackParty, PackProduct, SalesPack,
 } from "./salesPack";
-import { addToOutbox, removeFromOutbox } from "./store";
+import { addToOutbox, replaceSalesDoc } from "./store";
 
 const when = (ms: number) => new Intl.DateTimeFormat("en-IN", { dateStyle: "medium", timeStyle: "short" }).format(ms);
 
@@ -118,8 +118,9 @@ function OfflineDocForm({ pack, initial, createdAt, note, replaces, onDone, onCa
     setError(null);
     try {
       const item = cleared(outboxItemFor(pack, d, toPaise, Date.now(), createdAt));
-      await addToOutbox(item);
-      if (replaces && replaces !== item.id) await removeFromOutbox(replaces);
+      // Fixed under a new ID: the old item goes and its photos follow the new one, in one step.
+      if (replaces && replaces !== item.id) await replaceSalesDoc(replaces, item);
+      else await addToOutbox(item);
       onDone();
     } catch (e) {
       setError(`Not saved on this phone: ${(e as Error).message}. What you typed is still here.`);
