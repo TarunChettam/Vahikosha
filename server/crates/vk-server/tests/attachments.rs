@@ -74,14 +74,21 @@ async fn upload(b: &Books, token: &str, query: &str, mime: &str, bytes: Vec<u8>)
     upload_ws(b, &b.ws, token, query, mime, bytes).await
 }
 
+/// `file_name=` and `caption=` in `query` are sent as the X-Vk-File-Name and X-Vk-Caption headers
+/// (already percent-encoded), the rest as the query string.
 async fn upload_ws(b: &Books, ws: &str, token: &str, query: &str, mime: &str, bytes: Vec<u8>) -> (StatusCode, Value) {
-    let req = Request::builder()
-        .method(Method::POST)
-        .uri(format!("/api/v1/w/{ws}/attachments?{query}"))
-        .header("authorization", format!("Bearer {token}"))
-        .header("content-type", mime)
-        .body(Body::from(bytes))
-        .unwrap();
+    let mut req = Request::builder().method(Method::POST).header("authorization", format!("Bearer {token}")).header("content-type", mime);
+    let mut rest = Vec::new();
+    for part in query.split('&') {
+        if let Some(v) = part.strip_prefix("file_name=") {
+            req = req.header("x-vk-file-name", v);
+        } else if let Some(v) = part.strip_prefix("caption=") {
+            req = req.header("x-vk-caption", v);
+        } else {
+            rest.push(part);
+        }
+    }
+    let req = req.uri(format!("/api/v1/w/{ws}/attachments?{}", rest.join("&"))).body(Body::from(bytes)).unwrap();
     let resp = b.h.app.clone().oneshot(req).await.unwrap();
     let st = resp.status();
     let body = resp.into_body().collect().await.unwrap().to_bytes();
@@ -129,7 +136,11 @@ fn stored_bytes(b: &Books, aid: &str) -> (Vec<u8>, String) {
     b.h.state
         .0
         .store
-        .read(|c| c.query_row("SELECT bytes, sha256 FROM attachment WHERE id = ?1", [aid], |r| Ok((r.get(0)?, r.get(1)?))))
+        .read(|c| {
+            c.query_row("SELECT b.bytes, a.sha256 FROM attachment a JOIN attachment_blob b ON b.attachment_id = a.id WHERE a.id = ?1", [aid], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+        })
         .unwrap()
 }
 
@@ -299,6 +310,24 @@ async fn a_resend_is_kept_once_and_the_same_file_is_never_stored_twice() {
     let (st, _) = upload(b, &b.owner, &q("&id=bad%20id%21"), "image/png", png(Some("x"))).await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
+    // A resend of a file someone else removed: only that it is removed, never why or by whom.
+    let (_, ws_t) = b.member("gopal", "Gopal Stores", "warehouse_staff").await;
+    let o = order(&e, &b.owner, &e.lakshmi).await;
+    let (st, ds) = b.post("/dispatch", &b.owner, json!({ "part_id": o["parts"][0]["id"], "lines": [{ "sales_line_id": o["parts"][0]["lines"][0]["id"], "qty": 1000 }] })).await;
+    assert_eq!(st, StatusCode::OK, "{ds}");
+    let dq = format!("target_kind=dispatch&target_id={}&id=store-photo-0001", id(&ds));
+    let sent = ok_upload(b, &ws_t, &dq, "image/png", png(Some("store"))).await;
+    let (st, _) = b.post(&format!("/attachments/{}/remove", id(&sent)), &acct, json!({ "reason": "Private paper in view" })).await;
+    assert_eq!(st, StatusCode::OK);
+    let again = ok_upload(b, &ws_t, &dq, "image/png", png(Some("store"))).await;
+    assert_eq!(again, json!({ "id": "store-photo-0001", "target_kind": "dispatch", "target_id": id(&ds), "status": "removed" }));
+
+    // An ID used in another business answers the same way, saying nothing about where.
+    let (_, w) = b.h.post("/workspaces", Some(&b.owner), json!({ "name": "Vamana Enterprises" })).await;
+    let (_, vp) = b.h.post(&format!("/w/{}/parties", id(&w)), Some(&b.owner), json!({ "name": "Shree Metals" })).await;
+    let (st, v) = upload_ws(b, &id(&w), &b.owner, &format!("target_kind=party&target_id={}&id=phone-photo-0001", id(&vp)), "image/png", png(Some("v"))).await;
+    assert_eq!((st, v["message"].as_str()), (StatusCode::CONFLICT, Some("this file ID is already used")), "{v}");
+
     // At most 20 active files on one thing.
     for n in 0..19 {
         ok_upload(b, &b.owner, &q(""), "application/pdf", pdf(n)).await;
@@ -409,6 +438,8 @@ async fn who_may_see_add_and_remove() {
     assert_eq!((l["can_add"].clone(), l["can_remove"].clone()), (json!(false), json!(false)));
     let (st, _) = upload(b, &viewer, &mq, "application/pdf", pdf(3)).await;
     assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = upload(b, &viewer, &mq, "application/pdf", pdf(11 * 1024 * 1024)).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "refused before the body is read, not 413");
     let (st, _, _) = file(b, &b.ws, &viewer, &id(&a)).await;
     assert_eq!(st, StatusCode::OK);
     let (st, l) = b.get(&format!("/attachments?target_kind=visit&target_id={}", id(&v)), &viewer).await;
@@ -443,6 +474,7 @@ async fn who_may_see_add_and_remove() {
     assert_eq!(l["attachments"][0]["remove_reason"], "Blurred photo");
     let (st, _, _) = file(b, &b.ws, &b.owner, &id(&a)).await;
     assert_eq!(st, StatusCode::OK);
+    assert_eq!(audit_detail(b, "attachment.removed_file_opened", &id(&a))["file_name"], a["file_name"], "opening a removed file is audited");
     let (_, d) = b.get(&format!("/sales/docs/{}", id(&mine)), &e.sp).await;
     assert_eq!(d["attachments_count"], 0);
 
@@ -479,94 +511,6 @@ async fn another_business_never_sees_the_files() {
 }
 
 #[tokio::test]
-async fn phase_3_money_files_move_to_the_new_table_and_both_routes_serve_them() {
-    let e = env().await;
-    let b = &e.b;
-    let (st, entry) = b
-        .post("/money/entries", &b.owner, json!({ "kind": "expense", "expense_ledger": "Fuel", "amount_paise": 100, "mode": "cash", "cash_bank_ledger": "Cash" }))
-        .await;
-    assert_eq!(st, StatusCode::OK, "{entry}");
-    let eid = id(&entry);
-    let owner_id: String = b.h.state.0.store.read(|c| c.query_row("SELECT created_by FROM money_entry WHERE id = ?1", [&eid], |r| r.get(0))).unwrap();
-    // Two Phase 3 rows (the second a copy of the first), then the upgrade's copy step.
-    let sql = include_str!("../../vk-store/migrations/0020_attachments.sql");
-    b.h.state
-        .0
-        .store
-        .write(|tx| {
-            for (aid, at) in [("legacy-file-0001", 1_000), ("legacy-file-0002", 2_000)] {
-                tx.execute(
-                    "INSERT INTO money_attachment (id, workspace_id, entry_id, file_name, mime, size_bytes, sha256, bytes, created_at, created_by)
-                     VALUES (?1, ?2, ?3, 'old bill.png', 'image/png', 7, ?4, ?5, ?6, ?7)",
-                    rusqlite::params![aid, b.ws, eid, "a".repeat(64), vec![0x89u8, b'P', b'N', b'G', 1, 2, 3], at, owner_id],
-                )?;
-            }
-            // The test database already has the unique index; the upgrade makes it after the copy.
-            tx.execute_batch("DROP INDEX ux_attachment_file")?;
-            for stmt in sql.split(';') {
-                let s: String = stmt.lines().filter(|l| !l.trim_start().starts_with("--")).collect::<Vec<_>>().join("\n");
-                let s = s.trim();
-                if s.starts_with("INSERT INTO attachment") || s.starts_with("UPDATE attachment") || s.starts_with("CREATE UNIQUE INDEX ux_attachment_file") {
-                    tx.execute_batch(s)?;
-                }
-            }
-            Ok::<_, vk_store::Error>(())
-        })
-        .unwrap();
-    // The upgrade gives existing businesses' built-in roles exactly what the templates give new ones.
-    let grants = |b: &Books| -> Vec<(String, String, String)> {
-        b.h.state
-            .0
-            .store
-            .read(|c| {
-                c.prepare("SELECT r.code, rp.action, rp.scope FROM role_permission rp JOIN role r ON r.id = rp.role_id WHERE rp.module = 'attachments' ORDER BY 1, 2")?
-                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-            })
-            .unwrap()
-    };
-    let from_templates = grants(b);
-    assert!(!from_templates.iter().any(|(code, _, _)| code == "support"));
-    b.h.state
-        .0
-        .store
-        .write(|tx| {
-            tx.execute("DELETE FROM role_permission WHERE module = 'attachments'", [])?;
-            for stmt in sql.split(';') {
-                let s: String = stmt.lines().filter(|l| !l.trim_start().starts_with("--")).collect::<Vec<_>>().join("\n");
-                if s.trim().starts_with("INSERT OR IGNORE INTO role_permission") {
-                    tx.execute_batch(s.trim())?;
-                }
-            }
-            Ok::<_, vk_store::Error>(())
-        })
-        .unwrap();
-    assert_eq!(grants(b), from_templates);
-
-    let (_, d) = b.get(&format!("/money/entries/{eid}"), &b.owner).await;
-    assert_eq!(d["attachments_count"], 1, "{d}");
-    assert_eq!(d["attachments"][0]["id"], "legacy-file-0001");
-    let (st, bytes) = b.h.get_bytes(&b.p("/money/attachments/legacy-file-0001"), &b.owner).await;
-    assert_eq!((st, bytes.clone()), (StatusCode::OK, vec![0x89, b'P', b'N', b'G', 1, 2, 3]));
-    let (st, _, new_bytes) = file(b, &b.ws, &b.owner, "legacy-file-0001").await;
-    assert_eq!((st, new_bytes), (StatusCode::OK, bytes));
-    let (_, l) = b.get(&format!("/attachments?target_kind=money_entry&target_id={eid}&include_removed=1"), &b.owner).await;
-    let statuses: Vec<_> = l["attachments"].as_array().unwrap().iter().map(|a| (a["id"].clone(), a["status"].clone())).collect();
-    assert_eq!(statuses, vec![(json!("legacy-file-0001"), json!("active")), (json!("legacy-file-0002"), json!("removed"))]);
-    // The old route adds through the new table too, and refuses a file of another kind there.
-    let pngb64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, png(None));
-    let (st, d) = b.post(&format!("/money/entries/{eid}/attachments"), &b.owner, json!({ "file_name": "new.png", "mime": "image/png", "data": pngb64 })).await;
-    assert_eq!(st, StatusCode::OK, "{d}");
-    assert_eq!(d["attachments_count"], 2);
-    let p = ok_upload(b, &b.owner, &format!("target_kind=party&target_id={}", e.ganesh), "application/pdf", pdf(9)).await;
-    let (st, _) = b.h.get_bytes(&b.p(&format!("/money/attachments/{}", id(&p))), &b.owner).await;
-    assert_eq!(st, StatusCode::NOT_FOUND);
-    let n: i64 = b.h.state.0.store.read(|c| c.query_row("SELECT COUNT(*) FROM money_attachment", [], |r| r.get(0))).unwrap();
-    assert_eq!(n, 2, "money_attachment is left as it was");
-    nothing_pushed(b);
-}
-
-#[tokio::test]
 async fn offline_photos_say_the_day_they_were_taken() {
     let e = env().await;
     let b = &e.b;
@@ -582,81 +526,6 @@ async fn offline_photos_say_the_day_they_were_taken() {
     // A photo whose visit has not arrived yet waits on the phone: the server says 404.
     let (st, _) = upload(b, &e.sp, "target_kind=visit&target_id=visit-not-yet-0001&offline=1", "image/png", png(None)).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
-    nothing_pushed(b);
-}
-
-#[tokio::test]
-async fn older_money_photos_lose_gps_once_at_start_up() {
-    let e = env().await;
-    let b = &e.b;
-    let (st, entry) = b
-        .post("/money/entries", &b.owner, json!({ "kind": "expense", "expense_ledger": "Fuel", "amount_paise": 100, "mode": "cash", "cash_bank_ledger": "Cash" }))
-        .await;
-    assert_eq!(st, StatusCode::OK, "{entry}");
-    let eid = id(&entry);
-    let store = &b.h.state.0.store;
-    let owner_id: String = store.read(|c| c.query_row("SELECT created_by FROM money_entry WHERE id = ?1", [&eid], |r| r.get(0))).unwrap();
-    // Phase 3 rows as migration 20 copied them: a photo with GPS, the same photo with other GPS
-    // (one file once cleaned), and bytes that are not a real PNG.
-    let first = jpeg_with_gps(7);
-    let mut second = first.clone();
-    let at = second.windows(7).position(|w| w == b"12.3052").unwrap();
-    second[at..at + 7].copy_from_slice(b"13.9999");
-    let fake = vec![0x89u8, b'P', b'N', b'G', 1, 2, 3];
-    let org: String = store.read(|c| c.query_row("SELECT organisation_id FROM workspace WHERE id = ?1", [&b.ws], |r| r.get(0))).unwrap();
-    let sql = include_str!("../../vk-store/migrations/0021_attachment_cleaning.sql");
-    store
-        .write(|tx| {
-            for (aid, mime, bytes, at) in [("legacy-gps-0001", "image/jpeg", &first, 1_000), ("legacy-gps-0002", "image/jpeg", &second, 2_000), ("legacy-bad-0003", "image/png", &fake, 3_000)] {
-                use sha2::Digest;
-                let sha = hex::encode(sha2::Sha256::digest(bytes));
-                tx.execute(
-                    "INSERT INTO money_attachment (id, workspace_id, entry_id, file_name, mime, size_bytes, sha256, bytes, created_at, created_by)
-                     VALUES (?1, ?2, ?3, 'bill', ?4, ?5, ?6, ?7, ?8, ?9)",
-                    rusqlite::params![aid, b.ws, eid, mime, bytes.len() as i64, sha, bytes, at, owner_id],
-                )?;
-                tx.execute(
-                    "INSERT INTO attachment (id, organisation_id, workspace_id, target_kind, target_id, file_name, mime, size_bytes, sha256, bytes, created_at, created_by)
-                     VALUES (?1, ?2, ?3, 'money_entry', ?4, 'bill', ?5, ?6, ?7, ?8, ?9, ?10)",
-                    rusqlite::params![aid, org, b.ws, eid, mime, bytes.len() as i64, sha, bytes, at, owner_id],
-                )?;
-            }
-            // Migration 21's marking step.
-            let update: String = sql.split(';').map(|s| s.lines().filter(|l| !l.trim_start().starts_with("--")).collect::<Vec<_>>().join("\n")).find(|s| s.trim().starts_with("UPDATE attachment")).unwrap();
-            tx.execute_batch(update.trim())?;
-            Ok::<_, vk_store::Error>(())
-        })
-        .unwrap();
-    // A file added since Phase 5d is never touched.
-    let modern = ok_upload(b, &b.owner, &format!("target_kind=money_entry&target_id={eid}"), "image/png", png(None)).await;
-
-    assert_eq!(vk_server::api::attachments::clean_legacy_images(store).unwrap(), 2);
-    let (bytes, sha) = stored_bytes(b, "legacy-gps-0001");
-    assert!(!has(&bytes, b"Exif") && !has(&bytes, b"GPS") && has(&bytes, b"JFIF"));
-    use sha2::Digest;
-    assert_eq!(sha, hex::encode(sha2::Sha256::digest(&bytes)));
-    let row = |aid: &str| -> (i64, String, i64, Option<i64>) {
-        store
-            .read(|c| c.query_row("SELECT size_bytes, status, clean_state, width FROM attachment WHERE id = ?1", [aid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))))
-            .unwrap()
-    };
-    assert_eq!(row("legacy-gps-0001"), (bytes.len() as i64, "active".into(), 0, Some(64)));
-    let (_, status, state, _) = row("legacy-gps-0002");
-    assert_eq!((status.as_str(), state), ("removed", 0), "the same photo once cleaned is kept as removed");
-    assert_eq!(stored_bytes(b, "legacy-gps-0002").0, bytes);
-    let (size, status, state, _) = row("legacy-bad-0003");
-    assert_eq!((size, status.as_str(), state), (7, "active", 2), "an unreadable file is left as it was");
-    assert_eq!(stored_bytes(b, &id(&modern)).0, png(None));
-    let audit = audit_detail(b, "attachment.legacy_cleaned", &b.ws);
-    assert_eq!((audit["cleaned"].clone(), audit["unreadable"].clone(), audit["duplicates_removed"].clone()), (json!(2), json!(1), json!(1)));
-    let (st, served) = b.h.get_bytes(&b.p("/money/attachments/legacy-gps-0001"), &b.owner).await;
-    assert_eq!((st, served), (StatusCode::OK, bytes));
-
-    // It runs once.
-    let entries = || -> i64 { store.read(|c| c.query_row("SELECT COUNT(*) FROM audit_log WHERE action = 'attachment.legacy_cleaned'", [], |r| r.get(0))).unwrap() };
-    assert_eq!(entries(), 1);
-    assert_eq!(vk_server::api::attachments::clean_legacy_images(store).unwrap(), 0);
-    assert_eq!(entries(), 1);
     nothing_pushed(b);
 }
 
@@ -678,6 +547,7 @@ async fn people_who_remove_files_reach_visit_files_without_seeing_routes() {
     assert_eq!(st, StatusCode::OK, "{l}");
     assert_eq!((l["can_add"].clone(), l["can_remove"].clone()), (json!(false), json!(true)));
     assert!(l["attachments"][0]["created_at"].is_null(), "visit times stay hidden: {l}");
+    assert!(l["attachments"][0]["written_at"].is_null() && l["attachments"][0]["offline"].is_null(), "{l}");
     let (st, _, _) = file(b, &b.ws, &acct, &id(&a)).await;
     assert_eq!(st, StatusCode::OK);
     let (st, _) = upload(b, &acct, &q, "image/png", png(None)).await;
@@ -693,5 +563,332 @@ async fn people_who_remove_files_reach_visit_files_without_seeing_routes() {
     assert_eq!(st, StatusCode::NOT_FOUND);
     let (st, _) = b.post(&format!("/attachments/{}/remove", id(&a)), &viewer, json!({ "reason": "x" })).await;
     assert_eq!(st, StatusCode::FORBIDDEN);
+    nothing_pushed(b);
+}
+
+/// Put Phase 3 money files in place as migration 20 leaves them: the original in money_attachment,
+/// the copy (photos waiting to be cleaned) in attachment and attachment_blob.
+fn legacy(b: &Books, entry: &str, files: &[(&str, &str, &[u8], i64)]) {
+    use sha2::Digest;
+    let store = &b.h.state.0.store;
+    store
+        .write(|tx| {
+            let (org, owner): (String, String) = tx.query_row(
+                "SELECT w.organisation_id, e.created_by FROM money_entry e JOIN workspace w ON w.id = e.workspace_id WHERE e.id = ?1",
+                [entry],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            for (aid, mime, bytes, at) in files {
+                let sha = hex::encode(sha2::Sha256::digest(bytes));
+                let state = if *mime == "application/pdf" { 0 } else { 1 };
+                tx.execute(
+                    "INSERT INTO money_attachment (id, workspace_id, entry_id, file_name, mime, size_bytes, sha256, bytes, created_at, created_by)
+                     VALUES (?1, ?2, ?3, 'bill', ?4, ?5, ?6, ?7, ?8, ?9)",
+                    rusqlite::params![aid, b.ws, entry, mime, bytes.len() as i64, sha, bytes, at, owner],
+                )?;
+                tx.execute(
+                    "INSERT INTO attachment (id, organisation_id, workspace_id, target_kind, target_id, file_name, mime, size_bytes, sha256, clean_state, created_at, created_by)
+                     VALUES (?1, ?2, ?3, 'money_entry', ?4, 'bill', ?5, ?6, ?7, ?8, ?9, ?10)",
+                    rusqlite::params![aid, org, b.ws, entry, mime, bytes.len() as i64, sha, state, at, owner],
+                )?;
+                tx.execute("INSERT INTO attachment_blob (attachment_id, bytes) VALUES (?1, ?2)", rusqlite::params![aid, bytes])?;
+            }
+            Ok::<_, vk_store::Error>(())
+        })
+        .unwrap();
+}
+
+fn money_original(b: &Books, aid: &str) -> Vec<u8> {
+    b.h.state.0.store.read(|c| c.query_row("SELECT bytes FROM money_attachment WHERE id = ?1", [aid], |r| r.get(0))).unwrap()
+}
+
+#[tokio::test]
+async fn phase_3_money_photos_are_cleaned_once_and_served_by_both_routes() {
+    let e = env().await;
+    let b = &e.b;
+    let (st, entry) = b
+        .post("/money/entries", &b.owner, json!({ "kind": "expense", "expense_ledger": "Fuel", "amount_paise": 100, "mode": "cash", "cash_bank_ledger": "Cash" }))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{entry}");
+    let eid = id(&entry);
+    // A photo with GPS, a later copy that is already clean (the same file once cleaned), bytes
+    // that are not a real PNG, and a PDF.
+    let first = jpeg_with_gps(7);
+    let clean_copy = vk_server::api::attachments::clean_jpeg(&first).unwrap().0;
+    let fake = vec![0x89u8, b'P', b'N', b'G', 1, 2, 3];
+    let bill = pdf(12);
+    legacy(b, &eid, &[("legacy-gps-0001", "image/jpeg", &first, 1_000), ("legacy-copy-0002", "image/jpeg", &clean_copy, 2_000), ("legacy-bad-0003", "image/png", &fake, 3_000), ("legacy-pdf-0004", "application/pdf", &bill, 4_000)]);
+    // Waiting to be cleaned: listed but not served.
+    let (st, v) = b.h.get_bytes(&b.p("/money/attachments/legacy-gps-0001"), &b.owner).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{}", String::from_utf8_lossy(&v));
+    let modern = ok_upload(b, &b.owner, &format!("target_kind=money_entry&target_id={eid}"), "image/png", png(None)).await;
+
+    let store = &b.h.state.0.store;
+    assert_eq!(vk_server::api::attachments::clean_legacy_images(store), 2);
+    let (bytes, sha) = stored_bytes(b, "legacy-gps-0001");
+    assert!(!has(&bytes, b"Exif") && !has(&bytes, b"GPS") && has(&bytes, b"JFIF"));
+    use sha2::Digest;
+    assert_eq!(sha, hex::encode(sha2::Sha256::digest(&bytes)));
+    assert_eq!(money_original(b, "legacy-gps-0001"), bytes, "the Phase 3 original is replaced by the cleaned photo");
+    let row = |aid: &str| -> (i64, String, i64, Option<String>) {
+        store
+            .read(|c| c.query_row("SELECT size_bytes, status, clean_state, remove_reason FROM attachment WHERE id = ?1", [aid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))))
+            .unwrap()
+    };
+    assert_eq!(row("legacy-gps-0001"), (bytes.len() as i64, "active".into(), 3, None), "the earlier file stays");
+    assert_eq!(row("legacy-copy-0002").1, "removed", "the later copy is the one removed");
+    let (_, status, state, reason) = row("legacy-bad-0003");
+    assert_eq!((status.as_str(), state, reason.as_deref()), ("removed", 2, Some("Could not remove photo location details")));
+    assert!(money_original(b, "legacy-bad-0003").is_empty(), "an original that could not be cleaned is blanked");
+    assert_eq!(money_original(b, "legacy-pdf-0004"), bill, "PDFs are kept as they are");
+    assert_eq!(stored_bytes(b, &id(&modern)).0, png(None), "files added since Phase 5d are never touched");
+    let audit = audit_detail(b, "attachment.legacy_cleaned", &b.ws);
+    assert_eq!(audit["cleaned_ids"], json!(["legacy-gps-0001", "legacy-copy-0002"]));
+    assert_eq!(audit["unreadable_ids"], json!(["legacy-bad-0003"]));
+    assert_eq!(audit["duplicate_ids"], json!(["legacy-copy-0002"]));
+    assert_eq!((audit["cleaned"].clone(), audit["unreadable"].clone(), audit["duplicates_removed"].clone()), (json!(2), json!(1), json!(1)));
+    let n: i64 = store.read(|c| c.query_row("SELECT COUNT(*) FROM money_attachment", [], |r| r.get(0))).unwrap();
+    assert_eq!(n, 4, "no Phase 3 rows dropped");
+    let sd: i64 = store.write(|tx| tx.query_row("PRAGMA secure_delete", [], |r| r.get(0)).map_err(vk_store::Error::from)).unwrap();
+    assert_eq!(sd, 0, "secure_delete is switched off again after the pass");
+
+    // Both routes serve the cleaned photo; the unreadable one only to people who may remove.
+    let (st, served) = b.h.get_bytes(&b.p("/money/attachments/legacy-gps-0001"), &b.owner).await;
+    assert_eq!((st, served), (StatusCode::OK, bytes.clone()));
+    let (st, _, served) = file(b, &b.ws, &b.owner, "legacy-gps-0001").await;
+    assert_eq!((st, served), (StatusCode::OK, bytes));
+    let (_, d) = b.get(&format!("/money/entries/{eid}"), &b.owner).await;
+    assert_eq!(d["attachments_count"], 3, "{d}");
+    let (_, viewer) = b.member("vera", "Vera Viewer", "viewer").await;
+    let (st, _, _) = file(b, &b.ws, &viewer, "legacy-bad-0003").await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    // The old route adds through the new table too, and refuses a file of another kind there.
+    let jpgb64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, jpeg_with_gps(55));
+    let (st, d) = b.post(&format!("/money/entries/{eid}/attachments"), &b.owner, json!({ "file_name": "new.jpg", "mime": "image/jpeg", "data": jpgb64 })).await;
+    assert_eq!(st, StatusCode::OK, "{d}");
+    assert_eq!(d["attachments_count"], 4);
+    let p = ok_upload(b, &b.owner, &format!("target_kind=party&target_id={}", e.ganesh), "application/pdf", pdf(9)).await;
+    let (st, _) = b.h.get_bytes(&b.p(&format!("/money/attachments/{}", id(&p))), &b.owner).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // It runs once.
+    let entries = || -> i64 { store.read(|c| c.query_row("SELECT COUNT(*) FROM audit_log WHERE action = 'attachment.legacy_cleaned'", [], |r| r.get(0))).unwrap() };
+    assert_eq!(entries(), 1);
+    assert_eq!(vk_server::api::attachments::clean_legacy_images(store), 0);
+    assert_eq!(entries(), 1);
+    nothing_pushed(b);
+}
+
+#[test]
+fn upgrade_from_19_copies_money_files_and_cleans_them_in_batches_across_businesses() {
+    use sha2::Digest;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("office.vkdb");
+    let key = vk_store::DbKey::from_bytes([9; 32]);
+    // A database as a Phase 5c server left it (schema version 19), with Phase 3 money files in
+    // two businesses: 20 photos with GPS in one, 13 in the other (more than one batch of 25),
+    // a pair that is the same file, an unreadable one and a PDF.
+    {
+        let mut c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch(&format!("PRAGMA key = \"x'{}'\"; PRAGMA journal_mode = WAL;", hex::encode([9u8; 32]))).unwrap();
+        c.execute_batch("CREATE TABLE schema_version (version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at INTEGER NOT NULL);").unwrap();
+        let tx = c.transaction().unwrap();
+        for m in vk_store::migrate::MIGRATIONS.iter().filter(|m| m.version <= 19) {
+            tx.execute_batch(m.sql).unwrap();
+            tx.execute(
+                "INSERT INTO schema_version VALUES (?1, ?2, ?3, 0)",
+                rusqlite::params![m.version, m.name, hex::encode(sha2::Sha256::digest(m.sql.as_bytes()))],
+            )
+            .unwrap();
+        }
+        tx.execute_batch(
+            "INSERT INTO organisation (id, name, created_at, updated_at) VALUES ('org-1', 'Demo Group', 0, 0);
+             INSERT INTO workspace (id, organisation_id, name, created_at, updated_at) VALUES ('ws-a', 'org-1', 'Demo Traders', 0, 0), ('ws-b', 'org-1', 'Vamana', 0, 0);
+             INSERT INTO app_user (id, login_id, display_name, password_hash, created_at, updated_at) VALUES ('user-1', 'owner', 'Asha', 'x', 0, 0);
+             INSERT INTO role (id, workspace_id, code, name, is_system, created_at, updated_at) VALUES
+                ('role-a-owner', 'ws-a', 'owner', 'Owner', 1, 0, 0), ('role-a-sp', 'ws-a', 'salesperson', 'Salesperson', 1, 0, 0),
+                ('role-b-support', 'ws-b', 'support', 'Support', 1, 0, 0);
+             INSERT INTO money_entry (id, workspace_id, kind, number, entry_date, amount_paise, mode, expense_ledger, status, created_at, created_by, updated_at)
+             VALUES ('entry-a', 'ws-a', 'expense', 1, '2026-01-01', 100, 'cash', 'Fuel', 'draft', 0, 'user-1', 0),
+                    ('entry-b', 'ws-b', 'expense', 1, '2026-01-01', 100, 'cash', 'Fuel', 'draft', 0, 'user-1', 0);",
+        )
+        .unwrap();
+        let put = |aid: &str, ws: &str, entry: &str, mime: &str, bytes: &[u8], at: i64| {
+            tx.execute(
+                "INSERT INTO money_attachment (id, workspace_id, entry_id, file_name, mime, size_bytes, sha256, bytes, created_at, created_by)
+                 VALUES (?1, ?2, ?3, 'bill.jpg', ?4, ?5, ?6, ?7, ?8, 'user-1')",
+                rusqlite::params![aid, ws, entry, mime, bytes.len() as i64, hex::encode(sha2::Sha256::digest(bytes)), bytes, at],
+            )
+            .unwrap();
+        };
+        for n in 0..20u8 {
+            put(&format!("a-photo-{n:04}"), "ws-a", "entry-a", "image/jpeg", &jpeg_with_gps(n), 1_000 + n as i64);
+        }
+        for n in 0..13u8 {
+            put(&format!("b-photo-{n:04}"), "ws-b", "entry-b", "image/jpeg", &jpeg_with_gps(100 + n), 1_000 + n as i64);
+        }
+        put("b-same-0001", "ws-b", "entry-b", "image/jpeg", &jpeg_with_gps(100), 5_000);
+        put("b-bad-0001", "ws-b", "entry-b", "image/png", b"\x89PNG\r\n\x1a\nbroken", 6_000);
+        put("b-pdf-0001", "ws-b", "entry-b", "application/pdf", &pdf(40), 7_000);
+        tx.commit().unwrap();
+    }
+
+    // Opening it with this server runs migration 20 through migrate::run.
+    let store = vk_store::Store::open(&path, &key, vk_store::StoreOptions::default()).unwrap();
+    assert_eq!(store.schema_version().unwrap(), 20);
+    assert_eq!(vk_store::migrate::latest_version(), 20);
+    let q = |sql: &str| -> i64 { store.read(|c| c.query_row(sql, [], |r| r.get(0))).unwrap() };
+    assert_eq!(q("SELECT COUNT(*) FROM attachment"), 36);
+    assert_eq!(q("SELECT COUNT(*) FROM attachment_blob"), 36);
+    assert_eq!(q("SELECT COUNT(*) FROM attachment WHERE clean_state = 1"), 35, "photos wait, the PDF does not");
+    assert_eq!(q("SELECT COUNT(*) FROM attachment WHERE id = 'b-same-0001' AND status = 'removed'"), 1, "the upgrade keeps the first copy");
+    assert_eq!(q("SELECT COUNT(*) FROM attachment WHERE organisation_id = 'org-1'"), 36);
+    assert_eq!(q("SELECT COUNT(*) FROM role_permission WHERE role_id = 'role-a-owner' AND module = 'attachments'"), 3);
+    assert_eq!(q("SELECT COUNT(*) FROM role_permission WHERE role_id = 'role-a-sp' AND module = 'attachments' AND scope = 'own'"), 2);
+    assert_eq!(q("SELECT COUNT(*) FROM role_permission WHERE role_id = 'role-b-support' AND module = 'attachments'"), 0);
+
+    // Stopped part-way (a crash after 30 rows): business A is done, B is not, so only A's audit.
+    let audits = || q("SELECT COUNT(*) FROM audit_log WHERE action = 'attachment.legacy_cleaned'");
+    assert_eq!(vk_server::api::attachments::clean_legacy_images_with(&store, 25, Some(30)), 30);
+    assert_eq!(q("SELECT COUNT(*) FROM attachment WHERE clean_state = 1"), 5);
+    assert_eq!(audits(), 1);
+    // The next start finishes, with counts taken from the rows.
+    assert_eq!(vk_server::api::attachments::clean_legacy_images(&store), 4);
+    assert_eq!(audits(), 2);
+    let detail = |ws: &str| -> Value {
+        let d: String = store
+            .read(|c| c.query_row("SELECT detail FROM audit_log WHERE action = 'attachment.legacy_cleaned' AND entity_id = ?1", [ws], |r| r.get(0)))
+            .unwrap();
+        serde_json::from_str(&d).unwrap()
+    };
+    assert_eq!((detail("ws-a")["cleaned"].clone(), detail("ws-a")["unreadable"].clone()), (json!(20), json!(0)));
+    let db = detail("ws-b");
+    assert_eq!((db["cleaned"].clone(), db["unreadable"].clone(), db["unreadable_ids"].clone()), (json!(14), json!(1), json!(["b-bad-0001"])));
+    assert_eq!(q("SELECT COUNT(*) FROM money_attachment"), 36, "nothing dropped");
+    let leaked: i64 = store
+        .read(|c| {
+            let mut st = c.prepare("SELECT bytes FROM money_attachment UNION ALL SELECT bytes FROM attachment_blob")?;
+            let rows = st.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+            let mut n = 0;
+            for r in rows {
+                if has(&r?, b"GPS") {
+                    n += 1;
+                }
+            }
+            Ok::<_, rusqlite::Error>(n)
+        })
+        .unwrap();
+    assert_eq!(leaked, 0, "no stored copy still has GPS");
+    store.integrity_check().unwrap();
+    assert!(store.read(vk_store::audit::verify).unwrap() > 0);
+}
+
+#[tokio::test]
+async fn cancelled_dispatches_and_documents_take_no_new_files() {
+    let e = env().await;
+    let b = &e.b;
+    let o = order(&e, &b.owner, &e.lakshmi).await;
+    let (st, ds) = b.post("/dispatch", &b.owner, json!({ "part_id": o["parts"][0]["id"], "lines": [{ "sales_line_id": o["parts"][0]["lines"][0]["id"], "qty": 1000 }] })).await;
+    assert_eq!(st, StatusCode::OK, "{ds}");
+    let (st, x) = b.post(&format!("/dispatch/{}/cancel", id(&ds)), &b.owner, json!({ "reason": "Truck broke down", "version": ds["version"] })).await;
+    assert_eq!(st, StatusCode::OK, "{x}");
+    let (st, _) = upload(b, &b.owner, &format!("target_kind=dispatch&target_id={}", id(&ds)), "image/png", png(None)).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, q) = b.post("/sales/docs", &b.owner, json!({ "kind": "quotation", "parts": [{ "party_id": e.ganesh, "lines": [{ "product_id": e.product, "qty": 1000 }] }] })).await;
+    assert_eq!(st, StatusCode::OK, "{q}");
+    let (st, x) = b.post(&format!("/sales/docs/{}/cancel", id(&q)), &b.owner, json!({ "reason": "Customer changed mind", "version": q["version"] })).await;
+    assert_eq!(st, StatusCode::OK, "{x}");
+    let (st, l) = b.get(&format!("/attachments?target_kind=sales_doc&target_id={}", id(&q)), &b.owner).await;
+    assert_eq!((st, l["can_add"].clone()), (StatusCode::OK, json!(false)));
+    let (st, _) = upload(b, &b.owner, &format!("target_kind=sales_doc&target_id={}", id(&q)), "image/png", png(None)).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    nothing_pushed(b);
+}
+
+/// Set one role's attachments rights in this business.
+async fn set_attachment_rights(b: &Books, code: &str, rights: &[(&str, &str)]) {
+    let (_, roles) = b.get("/roles", &b.owner).await;
+    let role = roles["roles"].as_array().unwrap().iter().find(|r| r["code"] == code).unwrap().clone();
+    let mut perms: Vec<Value> = role["permissions"].as_array().unwrap().iter().filter(|p| p["module"] != "attachments").cloned().collect();
+    perms.extend(rights.iter().map(|(a, s)| json!({ "module": "attachments", "action": a, "scope": s })));
+    let (st, v) = b.put(&format!("/roles/{}/permissions", role["id"].as_str().unwrap()), &b.owner, json!({ "version": role["version"], "permissions": perms })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+}
+
+#[tokio::test]
+async fn without_attachments_view_money_files_are_not_there() {
+    let e = env().await;
+    let b = &e.b;
+    let (_, acct) = b.member("acct", "Ravi Accountant", "accountant").await;
+    let (st, entry) = b
+        .post("/money/entries", &b.owner, json!({ "kind": "expense", "expense_ledger": "Fuel", "amount_paise": 100, "mode": "cash", "cash_bank_ledger": "Cash" }))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{entry}");
+    let a = ok_upload(b, &b.owner, &format!("target_kind=money_entry&target_id={}", id(&entry)), "application/pdf", pdf(2)).await;
+    set_attachment_rights(b, "accountant", &[]).await;
+    let (st, d) = b.get(&format!("/money/entries/{}", id(&entry)), &acct).await;
+    assert_eq!(st, StatusCode::OK, "{d}");
+    assert_eq!((d["attachments"].clone(), d["attachments_count"].clone()), (json!([]), Value::Null));
+    let (st, _) = b.h.get_bytes(&b.p(&format!("/money/attachments/{}", id(&a))), &acct).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _) = b.get(&format!("/attachments?target_kind=money_entry&target_id={}", id(&entry)), &acct).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    nothing_pushed(b);
+}
+
+#[tokio::test]
+async fn own_scope_removal_covers_only_ones_own_files() {
+    let e = env().await;
+    let b = &e.b;
+    set_attachment_rights(b, "salesperson", &[("view", "own"), ("create", "own"), ("delete", "own")]).await;
+    let o = order(&e, &e.sp, &e.lakshmi).await;
+    let q = format!("target_kind=sales_doc&target_id={}", id(&o));
+    let mine = ok_upload(b, &e.sp, &q, "application/pdf", pdf(1)).await;
+    let office = ok_upload(b, &b.owner, &q, "application/pdf", pdf(2)).await;
+    let (_, l) = b.get(&format!("/attachments?{q}"), &e.sp).await;
+    let can: Vec<(Value, Value)> = l["attachments"].as_array().unwrap().iter().map(|a| (a["id"].clone(), a["can_remove"].clone())).collect();
+    assert_eq!(can, vec![(mine["id"].clone(), json!(true)), (office["id"].clone(), json!(false))]);
+    let (st, v) = b.post(&format!("/attachments/{}/remove", id(&office)), &e.sp, json!({ "reason": "not mine" })).await;
+    assert_eq!((st, v["error"].as_str()), (StatusCode::FORBIDDEN, Some("not_your_file")));
+    let (st, _) = b.post(&format!("/attachments/{}/remove", id(&mine)), &e.sp, json!({ "reason": "Blurred" })).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = b.post(&format!("/attachments/{}/remove", id(&office)), &b.owner, json!({ "reason": "Old copy" })).await;
+    assert_eq!(st, StatusCode::OK);
+    // Removed files: only their own come back to them, and only their own bytes open.
+    let (_, l) = b.get(&format!("/attachments?{q}&include_removed=1"), &e.sp).await;
+    let ids: Vec<Value> = l["attachments"].as_array().unwrap().iter().map(|a| a["id"].clone()).collect();
+    assert_eq!(ids, vec![mine["id"].clone()]);
+    let (st, _, _) = file(b, &b.ws, &e.sp, &id(&mine)).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = file(b, &b.ws, &e.sp, &id(&office)).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    nothing_pushed(b);
+}
+
+#[tokio::test]
+async fn the_web_server_keeps_a_pdfs_sandbox_and_private_caching() {
+    let e = env().await;
+    let b = &e.b;
+    let a = ok_upload(b, &b.owner, &format!("target_kind=party&target_id={}", e.ganesh), "application/pdf", pdf(3)).await;
+    let web = tempfile::tempdir().unwrap();
+    std::fs::write(web.path().join("index.html"), "<!doctype html>").unwrap();
+    let app = vk_server::web::with_web(vk_server::api::router(b.h.state.clone()), web.path())
+        .layer(axum::extract::connect_info::MockConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 5000))));
+    let get = |uri: String| {
+        let app = app.clone();
+        let token = b.owner.clone();
+        async move {
+            let req = Request::builder().uri(uri).header("authorization", format!("Bearer {token}")).body(Body::empty()).unwrap();
+            app.oneshot(req).await.unwrap()
+        }
+    };
+    let resp = get(format!("/api/v1/w/{}/attachments/{}/file", b.ws, id(&a))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["content-security-policy"], "sandbox");
+    assert_eq!(resp.headers()["cache-control"], "private, no-store");
+    assert_eq!(resp.headers()["x-frame-options"], "DENY");
+    let resp = get(format!("/api/v1/w/{}/attachments?target_kind=party&target_id={}", b.ws, e.ganesh)).await;
+    assert!(resp.headers()["content-security-policy"].to_str().unwrap().starts_with("default-src 'self'"), "other answers keep the app's policy");
+    assert_eq!(resp.headers()["cache-control"], "no-store");
     nothing_pushed(b);
 }

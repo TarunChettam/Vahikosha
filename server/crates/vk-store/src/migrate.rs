@@ -118,11 +118,6 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "attachments",
         sql: include_str!("../migrations/0020_attachments.sql"),
     },
-    Migration {
-        version: 21,
-        name: "attachment cleaning",
-        sql: include_str!("../migrations/0021_attachment_cleaning.sql"),
-    },
 ];
 
 pub fn latest_version() -> i64 {

@@ -50,7 +50,8 @@ pub fn open_state(cfg: &Config) -> anyhow_like::Result<(AppState, tls::ServerCer
     std::fs::create_dir_all(db.parent().expect("db folder"))?;
     let store = Store::open(db, &db_key, StoreOptions::default())?;
     // Phase 5d: photos from before the server took metadata out are cleaned once.
-    let cleaned = api::attachments::clean_legacy_images(&store).map_err(|e| e.to_string())?;
+    // Failures are logged and retried at the next start; they never stop the server starting.
+    let cleaned = api::attachments::clean_legacy_images(&store);
     if cleaned > 0 {
         tracing::info!(cleaned, "took photo details out of older money entry photos");
     }

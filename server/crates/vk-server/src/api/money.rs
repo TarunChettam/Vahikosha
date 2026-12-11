@@ -1031,14 +1031,13 @@ pub async fn add_attachment(
         .await
 }
 
-pub async fn get_attachment(
-    State(state): State<AppState>,
-    ctx: WsCtx,
-    Path((_ws, aid)): Path<(String, String)>,
-) -> ApiResult<impl IntoResponse> {
+pub async fn get_attachment(State(state): State<AppState>, ctx: WsCtx, Path((_ws, aid)): Path<(String, String)>) -> ApiResult<impl IntoResponse> {
     ctx.require("receivables", "view")?;
-    let (mime, name, bytes) = state.db(move |s| s.store.read(|c| super::attachments::load_file(c, &ctx, &aid, Some("money_entry")))).await?;
-    Ok(super::attachments::file_response(mime, &name, bytes))
+    // This route predates attachments.view: without it the file is simply not there.
+    if !ctx.perms.allows("attachments", "view") {
+        return Err(ApiError::NotFound);
+    }
+    super::attachments::open_file(&state, ctx, aid, Some("money_entry")).await
 }
 
 // ---------- cash with collectors ----------
