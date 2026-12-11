@@ -977,7 +977,48 @@ fn links_for(c: &Connection, ids: &[String]) -> rusqlite::Result<Links> {
     Ok(out)
 }
 
-fn visit_json(acc: &Access, seen: &Seen, links: &Links, v: &VisitRow, now: i64) -> Value {
+/// Phase 5d: active files of these visits, for viewers with attachments.view in each visit's
+/// business. Times follow the visit's own rule (the person and managers only).
+type Files = HashMap<String, Vec<Value>>;
+
+fn files_for<'a>(c: &Connection, acc: &Access, rows: impl IntoIterator<Item = &'a VisitRow>) -> rusqlite::Result<Files> {
+    let mut by_ws: HashMap<String, Vec<&VisitRow>> = HashMap::new();
+    for v in rows {
+        if acc.has(&v.ws, "attachments", "view") {
+            by_ws.entry(v.ws.clone()).or_default().push(v);
+        }
+    }
+    let mut out = Files::new();
+    for (ws, vs) in by_ws {
+        let ids: Vec<String> = vs.iter().map(|v| v.id.clone()).collect();
+        let shows: HashSet<String> = vs.iter().filter(|v| details_visible(acc, v)).map(|v| v.id.clone()).collect();
+        out.extend(super::attachments::active_for(c, &ws, "visit", &ids, |id| shows.contains(id))?);
+    }
+    Ok(out)
+}
+
+/// Phase 5d: files on a visit of this business. Seeing: the visit's own rule. Adding: its person
+/// or routes.edit for it, while it is not cancelled. Times only for the person and managers.
+pub fn attachment_access(c: &Connection, ctx: &WsCtx, id: &str) -> ApiResult<super::attachments::TargetAccess> {
+    let acc = Access::load(c, ctx)?;
+    let (v, sv) = match visible_visit(c, &acc, id) {
+        Ok(x) => x,
+        // Owner's decision (11 Dec 2026): attachments.delete at Workspace scope lists and removes
+        // a visit's files in this business without routes.view. Never adds; times stay hidden.
+        Err(ApiError::NotFound) if ctx.perms.scope("attachments", "delete") == Some(Scope::Workspace) => {
+            let v = load_visit(c, id)?.filter(|v| v.ws == ctx.workspace_id).ok_or(ApiError::NotFound)?;
+            return Ok(super::attachments::TargetAccess { add: false, show_times: details_visible(&acc, &v) });
+        }
+        Err(e) => return Err(e),
+    };
+    if v.ws != ctx.workspace_id {
+        return Err(ApiError::NotFound);
+    }
+    let add = v.status == "ok" && (v.person_id == acc.me || edit_right(&acc, &sv, &v));
+    Ok(super::attachments::TargetAccess { add, show_times: details_visible(&acc, &v) })
+}
+
+fn visit_json(acc: &Access, seen: &Seen, links: &Links, files: &Files, v: &VisitRow, now: i64) -> Value {
     let show = details_visible(acc, v);
     let has_fix = v.location_status == "ok";
     let location = match (show && has_fix, v.lat, v.lng) {
@@ -1027,8 +1068,9 @@ fn visit_json(acc: &Access, seen: &Seen, links: &Links, v: &VisitRow, now: i64) 
         "cancelled_at": time(v.cancelled_at),
         "cancelled_by": person_ref(&v.cancelled_by, &v.cancelled_by_name),
         "offline": v.offline,
-        // Photos arrive with Phase 5d attachments.
-        "attachments": [],
+        // Phase 5d: active files (null count without attachments.view in its business).
+        "attachments": files.get(&v.id).cloned().unwrap_or_default(),
+        "attachments_count": if acc.has(&v.ws, "attachments", "view") { json!(files.get(&v.id).map_or(0, Vec::len)) } else { Value::Null },
         "created_at": time(Some(v.created_at)),
         "updated_at": time(Some(v.updated_at)),
         "updated_by": person_ref(&v.updated_by, &v.updated_by_name),
@@ -1042,8 +1084,9 @@ fn visits_json(c: &Connection, acc: &Access, rows: &[VisitRow]) -> rusqlite::Res
     let pairs: Vec<(String, String)> = rows.iter().map(|v| (v.ws.clone(), v.party_id.clone())).collect();
     let s = seen(c, acc, &pairs, VISIT_PERMS)?;
     let links = links_for(c, &rows.iter().map(|v| v.id.clone()).collect::<Vec<_>>())?;
+    let files = files_for(c, acc, rows)?;
     let now = now_ms();
-    Ok(rows.iter().map(|v| visit_json(acc, &s, &links, v, now)).collect())
+    Ok(rows.iter().map(|v| visit_json(acc, &s, &links, &files, v, now)).collect())
 }
 
 fn history_json(c: &Connection, id: &str, show_times: bool) -> rusqlite::Result<Vec<Value>> {
@@ -1086,7 +1129,8 @@ fn history_json(c: &Connection, id: &str, show_times: bool) -> rusqlite::Result<
 
 fn visit_detail(c: &Connection, acc: &Access, v: &VisitRow, s: &Seen) -> ApiResult<Value> {
     let links = links_for(c, std::slice::from_ref(&v.id))?;
-    let mut out = visit_json(acc, s, &links, v, now_ms());
+    let files = files_for(c, acc, std::iter::once(v))?;
+    let mut out = visit_json(acc, s, &links, &files, v, now_ms());
     out["history"] = json!(history_json(c, &v.id, details_visible(acc, v))?);
     Ok(out)
 }
@@ -1323,6 +1367,7 @@ fn plan_json(c: &Connection, acc: &Access, person_id: &str, date: &str, plan: Op
     }
     let visit_ids: Vec<String> = by_stop.values().flatten().map(|v| v.id.clone()).collect();
     let links = links_for(c, &visit_ids)?;
+    let files = files_for(c, acc, by_stop.values().flatten())?;
     let lasts = last_visits(c, &parties)?;
     let owes = receivables(c, &parties)?;
     let orders = pending_orders(c, &acc.org, &parties)?;
@@ -1331,7 +1376,7 @@ fn plan_json(c: &Connection, acc: &Access, person_id: &str, date: &str, plan: Op
     let mut stops = Vec::new();
     for st in shown {
         let visits = by_stop.get(&st.id).map(Vec::as_slice).unwrap_or(&[]);
-        let vj: Vec<Value> = visits.iter().filter(|v| visit_visible_seen(acc, &s, v)).map(|v| visit_json(acc, &s, &links, v, now)).collect();
+        let vj: Vec<Value> = visits.iter().filter(|v| visit_visible_seen(acc, &s, v)).map(|v| visit_json(acc, &s, &links, &files, v, now)).collect();
         let status = if visits.iter().any(|v| v.status == "ok") {
             visited += 1;
             "visited"

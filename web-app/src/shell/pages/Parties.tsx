@@ -1,6 +1,7 @@
 import { FormEvent, useEffect, useId, useState, type ReactNode } from "react";
 import { bridge } from "../../bridge";
 import { Badge, Banner, Button, Card, Dialog, EmptyState, Field, Icon, Loading, PageHeader, Select, Tabs, TextInput } from "../../ui/kit";
+import { Attachments } from "./attachments/Attachments";
 import { Pager, SearchBox, useDebounced } from "../../ui/list";
 import { dmy, drCr, rupees } from "../../ui/money";
 import { useSession } from "../session";
@@ -190,7 +191,7 @@ function PartyList({ switcher }: { switcher?: ReactNode }) {
 
 // ---------- one party ----------
 
-type Tab = "summary" | "bills" | "ledger" | "follow" | "activity" | "products" | "prices" | "orders" | "schemes" | "visits";
+type Tab = "summary" | "bills" | "ledger" | "follow" | "activity" | "products" | "prices" | "orders" | "schemes" | "visits" | "files";
 
 function PartyPage({ id, onBack }: { id: string; onBack: () => void }) {
   const s = useSession();
@@ -224,6 +225,7 @@ function PartyPage({ id, onBack }: { id: string; onBack: () => void }) {
     ...(s.can("prices") ? [{ id: "prices" as Tab, label: "Prices" }, { id: "schemes" as Tab, label: "Schemes" }] : []),
     { id: "follow", label: "Follow-ups" },
     ...(s.can("routes") ? [{ id: "visits" as Tab, label: "Visits" }] : []),
+    ...(s.can("attachments") ? [{ id: "files" as Tab, label: "Files" }] : []),
     { id: "activity", label: "Activity" },
   ];
   const tel = d.phone?.replace(/[^\d+]/g, "");
@@ -273,6 +275,7 @@ function PartyPage({ id, onBack }: { id: string; onBack: () => void }) {
       {tab === "follow" ? <PartyFollowUps id={id} onAdd={canFollow ? (k) => setFollow(k) : undefined} /> : null}
       {tab === "activity" ? <Activity id={id} /> : null}
       {tab === "visits" ? <PartyVisits partyId={id} /> : null}
+      {tab === "files" ? <Attachments frame="card" kind="party" targetId={id} emptyText="No files yet. Keep the party's papers here: GST certificate, cheque leaf, signed agreement, shop photo." /> : null}
       <EntryDialog open={receiving} kind="receipt" party={{ id: d.id, name: d.name }} onClose={() => setReceiving(false)} onSaved={(e) => { void p.reload(); void bills.reload(); setViewing(e.id); }} />
       {sharing ? <ShareBalanceDialog partyId={d.id} open onClose={() => setSharing(false)} /> : null}
       <EntryView id={viewing} onClose={() => setViewing(null)} onChanged={() => { void p.reload(); void bills.reload(); }} />

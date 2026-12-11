@@ -12,6 +12,7 @@ import {
   LOCATION_TEXT, dmyIso, isClash, linkCount, outcomeFormOf, outcomePatch, outcomeProblems, visitHistoryText, whereText, type OutcomeForm,
 } from "./logic";
 import type { Outcome, Visit } from "./types";
+import { Attachments } from "../attachments/Attachments";
 
 export type SheetExtras = {
   /** Take an order or record a receipt for this visit's party (saves the outcome first). */
@@ -101,6 +102,10 @@ export function OutcomeSheet({ visit, suggest, onClose, onSaved, extras }: {
         <Field label="Next visit" hint={f.outcome === "follow_up" ? "A follow-up for this date is made for the person who visited (once per visit)." : "Optional."} error={tried ? problems.next_visit_on ?? null : null}>
           {(p) => <TextInput {...p} type="date" min={today} value={f.next_visit_on} onChange={(e) => setF((x) => ({ ...x, next_visit_on: e.target.value }))} />}
         </Field>
+        {opened.attachments_count !== null && opened.status !== "cancelled" ? (
+          <Attachments kind="visit" targetId={opened.id} ws={opened.workspace_id} title="Photos" photosOnly
+            emptyText="No photos yet. Add one of the shop, the display or the stock if it helps." />
+        ) : null}
         {extras && (extras.onTakeOrder || extras.onReceipt || extras.elsewhere) ? (
           <div className="form">
             {orders || receipts ? (
@@ -165,6 +170,10 @@ export function VisitDialog({ id, onClose, onChanged }: { id: string; onClose: (
             {v.links.length ? <><dt>Linked</dt><dd>{v.links.map((l) => (l.kind === "order" ? "order" : l.kind === "money" ? "receipt" : "follow-up")).join(", ")}</dd></> : null}
           </dl>
           {v.location_status !== "ok" ? <p className="cell-sub">{LOCATION_TEXT[v.location_status]}: the visit was saved without a location.</p> : null}
+          {v.attachments_count !== null ? (
+            <Attachments kind="visit" targetId={v.id} ws={v.workspace_id} title="Photos" photosOnly
+              onCount={(n) => { if (n !== (v.attachments_count ?? 0)) { const x = { ...v, attachments_count: n }; setV(x); onChanged(x); } }} />
+          ) : null}
           {v.history?.length ? (
             <div>
               <h3 className="section-title">History</h3>

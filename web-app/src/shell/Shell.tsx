@@ -268,7 +268,8 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
     }
     let live = true;
     const send = async () => {
-      const r = await offline.flush((m, p, b) => bridge.api(m, p, b), myWorkspaces);
+      // Offline photos go as the file itself (raw body), after the thing they belong to.
+      const r = await offline.flush((m, p, b) => bridge.api(m, p, b), myWorkspaces, false, (p, b, t, h) => bridge.upload(p, b, t, h));
       if (live && (r.sent || r.refused)) {
         const numbers = r.sentItems.map((x) => x.label).filter(Boolean);
         setSentNote(

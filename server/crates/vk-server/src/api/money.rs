@@ -14,13 +14,11 @@ use std::collections::{HashMap, HashSet};
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::header;
 use axum::response::IntoResponse;
 use base64::Engine;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use vk_store::clock::now_ms;
 use vk_store::ids::new_id;
 use vk_tally::push::{DraftBill, DraftLine, VoucherDraft, explain_error, voucher_import};
@@ -40,7 +38,6 @@ pub const LEDGER_TYPE: &str = "party_ledger";
 /// Groups whose ledgers can receive or pay money.
 pub const CASH_BANK_GROUPS: &[&str] = &["Cash-in-Hand", "Bank Accounts", "Bank OD A/c", "Bank OCC A/c"];
 pub const EXPENSE_GROUPS: &[&str] = &["Indirect Expenses", "Direct Expenses"];
-const MAX_ATTACHMENT: usize = 5 * 1024 * 1024;
 
 fn prefix(kind: &str) -> &'static str {
     match kind {
@@ -300,13 +297,26 @@ fn full_entry(c: &Connection, ws: &str, id: &str, scope: &PartyScope) -> ApiResu
         .prepare("SELECT bill_name, amount_paise FROM money_allocation WHERE entry_id = ?1 ORDER BY line_no")?
         .query_map([id], |r| Ok(json!({ "bill": r.get::<_, String>(0)?, "amount_paise": r.get::<_, i64>(1)? })))?
         .collect::<rusqlite::Result<Vec<_>>>()?);
-    v["attachments"] = json!(c
-        .prepare("SELECT id, file_name, mime, size_bytes, created_at FROM money_attachment WHERE entry_id = ?1 ORDER BY created_at")?
-        .query_map([id], |r| Ok(json!({
-            "id": r.get::<_, String>(0)?, "file_name": r.get::<_, String>(1)?, "mime": r.get::<_, String>(2)?,
-            "size_bytes": r.get::<_, i64>(3)?, "created_at": r.get::<_, i64>(4)?,
-        })))?
-        .collect::<rusqlite::Result<Vec<_>>>()?);
+    // Phase 5d: files live in the attachment table (money_attachment rows were copied there).
+    // Shown with attachments.view; removed files only through GET /attachments.
+    if super::attachments::member_may_view(c, ws, &scope.user_id)? {
+        let files = c
+            .prepare(
+                "SELECT id, file_name, mime, size_bytes, created_at, width, height, caption FROM attachment
+                 WHERE workspace_id = ?1 AND target_kind = 'money_entry' AND target_id = ?2 AND status = 'active' ORDER BY created_at, id",
+            )?
+            .query_map(params![ws, id], |r| Ok(json!({
+                "id": r.get::<_, String>(0)?, "file_name": r.get::<_, String>(1)?, "mime": r.get::<_, String>(2)?,
+                "size_bytes": r.get::<_, i64>(3)?, "created_at": r.get::<_, i64>(4)?, "width": r.get::<_, Option<i64>>(5)?,
+                "height": r.get::<_, Option<i64>>(6)?, "caption": r.get::<_, Option<String>>(7)?,
+            })))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        v["attachments_count"] = json!(files.len());
+        v["attachments"] = json!(files);
+    } else {
+        v["attachments"] = json!([]);
+        v["attachments_count"] = Value::Null;
+    }
     v["push"] = push_json(c, ws, id)?;
     Ok(v)
 }
@@ -976,6 +986,18 @@ pub async fn push_entry(State(state): State<AppState>, ctx: WsCtx, Path((_ws, id
 }
 
 // ---------- attachments ----------
+//
+// Phase 5d: these two routes keep their URLs and shapes and use the shared attachments code
+// (attachment table, type check by the file's first bytes, metadata taken out of photos).
+
+/// Files on an entry: anyone who sees it (receivables.view scope). Adding: whoever may change it,
+/// and anyone who sees it once it is pushed; never on a cancelled entry.
+pub fn attachment_access(c: &Connection, ctx: &WsCtx, id: &str) -> ApiResult<super::attachments::TargetAccess> {
+    let view = PartyScope::new(ctx, ctx.perms.scope("receivables", "view").ok_or(ApiError::NotFound)?);
+    let cur = current(c, &ctx.workspace_id, id, &view)?;
+    let add = cur.status != "cancelled" && (cur.status == "pushed" || may_edit(ctx, &cur).is_ok());
+    Ok(super::attachments::TargetAccess::new(add))
+}
 
 #[derive(Deserialize)]
 pub struct AttachmentInput {
@@ -992,70 +1014,30 @@ pub async fn add_attachment(
     Json(b): Json<AttachmentInput>,
 ) -> ApiResult<Json<Value>> {
     let view = PartyScope::new(&ctx, ctx.require("receivables", "view")?);
-    if !["image/jpeg", "image/png", "image/webp", "application/pdf"].contains(&b.mime.as_str()) {
-        return Err(ApiError::BadRequest("attach a photo (JPEG, PNG or WebP) or a PDF".into()));
-    }
+    ctx.require("attachments", "create")?;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(b.data.as_bytes())
         .map_err(|_| ApiError::BadRequest("the file could not be read".into()))?;
-    if bytes.is_empty() || bytes.len() > MAX_ATTACHMENT {
-        return Err(ApiError::BadRequest("the file must be under 5 MB".into()));
-    }
-    let name: String = b.file_name.trim().chars().filter(|c| !c.is_control() && !"/\\".contains(*c)).take(120).collect();
     let ws = ctx.workspace_id.clone();
     state
         .db(move |s| {
+            let file = super::attachments::prepare(None, &b.mime, bytes, &b.file_name, &None, false, &None)?;
             s.store.write(|tx| {
-                let cur = current(tx, &ws, &id, &view)?;
-                may_edit(&ctx, &cur).or_else(|e| if cur.status == "pushed" { Ok(()) } else { Err(e) })?;
-                let n: i64 = tx.query_row("SELECT COUNT(*) FROM money_attachment WHERE entry_id = ?1", [&id], |r| r.get(0))?;
-                if n >= 5 {
-                    return Err(ApiError::BadRequest("an entry can have up to 5 files".into()));
-                }
-                let aid = new_id();
-                tx.execute(
-                    "INSERT INTO money_attachment (id, workspace_id, entry_id, file_name, mime, size_bytes, sha256, bytes, created_at, created_by)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                    params![aid, ws, id, if name.is_empty() { "file".into() } else { name }, b.mime, bytes.len() as i64, hex::encode(Sha256::digest(&bytes)), bytes, now_ms(), ctx.auth.user_id],
-                )?;
-                ctx.audit(tx, "money.attachment_added", "money_entry", Some(&id), json!({ "attachment": aid, "size": bytes.len() }))?;
+                current(tx, &ws, &id, &view)?;
+                super::attachments::add(tx, &ctx, "money_entry", &id, file)?;
                 Ok(Json(full_entry(tx, &ws, &id, &view)?))
             })
         })
         .await
 }
 
-pub async fn get_attachment(
-    State(state): State<AppState>,
-    ctx: WsCtx,
-    Path((_ws, aid)): Path<(String, String)>,
-) -> ApiResult<impl IntoResponse> {
-    let view = PartyScope::new(&ctx, ctx.require("receivables", "view")?);
-    let ws = ctx.workspace_id.clone();
-    let (mime, name, bytes) = state
-        .db(move |s| {
-            s.store.read(|c| {
-                c.query_row(
-                    &format!("SELECT a.mime, a.file_name, a.bytes FROM money_attachment a JOIN money_entry e ON e.id = a.entry_id
-                              LEFT JOIN party p ON p.id = e.party_id WHERE a.id = ?1 AND a.workspace_id = ?2 AND {}", view_sql(&view)),
-                    params![aid, ws],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Vec<u8>>(2)?)),
-                )
-                .optional()?
-                .ok_or(ApiError::NotFound)
-            })
-        })
-        .await?;
-    let safe: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || ".-_ ".contains(*c)).collect();
-    Ok((
-        [
-            (header::CONTENT_TYPE, mime),
-            (header::CONTENT_DISPOSITION, format!("inline; filename=\"{safe}\"")),
-            (header::CACHE_CONTROL, "private, no-store".into()),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
-        ],
-        bytes,
-    ))
+pub async fn get_attachment(State(state): State<AppState>, ctx: WsCtx, Path((_ws, aid)): Path<(String, String)>) -> ApiResult<impl IntoResponse> {
+    ctx.require("receivables", "view")?;
+    // This route predates attachments.view: without it the file is simply not there.
+    if !ctx.perms.allows("attachments", "view") {
+        return Err(ApiError::NotFound);
+    }
+    super::attachments::open_file(&state, ctx, aid, Some("money_entry")).await
 }
 
 // ---------- cash with collectors ----------

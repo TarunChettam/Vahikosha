@@ -1,7 +1,8 @@
 // One dispatch: its status, shipping details, lines, history and the buttons the server says
 // this person may press (the `can` flags). Packing is optional: a planned dispatch may go out
-// directly. Delivery is a date, an optional received-by name and a note; no signature, no
-// location, no photos. Nothing here writes to Tally.
+// directly. Delivery is a date, an optional received-by name and a note; no signature and no
+// location. Phase 5d: files (a signed delivery copy, damage photos) are kept on the dispatch in
+// Vahikosha, apart from the delivery itself. Nothing here writes to Tally.
 
 import { useState } from "react";
 import { bridge } from "../../../bridge";
@@ -18,6 +19,7 @@ import {
 } from "./logic";
 import { DsStatusBadge, LoadError, OfflineNote, TallyInvoiceChip, TransporterSelect } from "./shared";
 import type { Dispatch } from "./types";
+import { Attachments, FilesBadge } from "../attachments/Attachments";
 
 type Ask = "dispatch" | "deliver" | "return" | "cancel" | "edit";
 
@@ -88,6 +90,7 @@ export function DispatchPage({ id, onBack, onPrint, online }: { id: string; onBa
         <DsStatusBadge status={d.status} />
         <TallyInvoiceChip made={d.tally_invoice.made} numbers={d.tally_invoice.numbers} />
         {d.order.status === "cancelled" ? <span className="cell-sub">Order cancelled</span> : null}
+        <FilesBadge count={d.attachments_count} />
       </div>
       {!online ? <OfflineNote /> : null}
       {error ? <Banner tone="danger">{error}</Banner> : null}
@@ -152,6 +155,12 @@ export function DispatchPage({ id, onBack, onPrint, online }: { id: string; onBa
       </Card>
 
       {d.notes ? <Card title="Notes"><p className="pre-wrap">{d.notes}</p></Card> : null}
+
+      {d.attachments_count !== null ? (
+        <Attachments frame="card" kind="dispatch" targetId={d.id} ws={d.company.id}
+          emptyText="No files yet. Add a photo of the signed delivery copy or LR, or of any damage."
+          onCount={(n) => { if (n !== (d.attachments_count ?? 0)) void ds.reload(); }} />
+      ) : null}
 
       <Card title="History">
         {d.history.length ? (

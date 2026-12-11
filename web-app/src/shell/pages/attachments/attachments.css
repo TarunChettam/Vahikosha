@@ -1,0 +1,58 @@
+/* Phase 5d: files on a thing. Dense tiles on a desktop, 44px targets on a phone. Tokens only. */
+.att-section { display: grid; gap: var(--vk-space-2); min-width: 0; }
+.att { display: grid; gap: var(--vk-space-2); min-width: 0; }
+.att-head { gap: var(--vk-space-2); }
+.att-title { font-size: 1rem; }
+.att-actions { display: flex; flex-wrap: wrap; gap: var(--vk-space-2); }
+.att-show-removed { align-items: center; font: var(--vk-type-caption); color: var(--vk-color-text-muted); justify-self: start; }
+.att-note { display: flex; align-items: center; gap: var(--vk-space-1); }
+.att-empty { margin: 0; }
+.att-spacer { flex: 1; }
+
+.att-grid { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: var(--vk-space-2); }
+.att-tile { display: grid; gap: var(--vk-space-1); min-width: 0; }
+.att-thumb {
+  display: grid; place-items: center; width: 100%; aspect-ratio: 4 / 3; padding: 0; overflow: hidden; cursor: pointer;
+  border: var(--vk-border-thin) solid var(--vk-color-border); border-radius: var(--vk-radius-sm); background: var(--vk-color-surface-sunken);
+}
+.att-thumb:hover { border-color: var(--vk-color-primary); }
+.att-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.att-thumb[disabled] { cursor: progress; opacity: 0.7; }
+.att-removed .att-thumb { opacity: 0.55; border-style: dashed; }
+.att-icon { display: grid; justify-items: center; gap: 2px; color: var(--vk-color-text-muted); }
+.att-icon-label { font: var(--vk-type-caption); }
+.att-meta { display: grid; gap: 2px; min-width: 0; }
+.att-meta .badge { justify-self: start; }
+.att-name { font: var(--vk-type-caption); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.att-preview { display: grid; gap: var(--vk-space-1); justify-items: start; }
+.att-preview img { max-width: 100%; max-height: 280px; border-radius: var(--vk-radius-sm); border: var(--vk-border-thin) solid var(--vk-color-border); }
+.att-stage { display: grid; place-items: center; min-height: 200px; background: var(--vk-color-background); border-radius: var(--vk-radius-sm); }
+.att-stage img { max-width: 100%; max-height: 70vh; object-fit: contain; display: block; }
+
+/* "Take photo" opens the camera on a phone; a desktop has the file picker only. */
+@media (pointer: fine) and (min-width: 901px) {
+  .att-camera { display: none; }
+}
+
+@media (max-width: 900px) {
+  .att-grid { grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); }
+  .att-thumb { min-height: var(--vk-size-touch-target-min); }
+  .att-actions .btn { flex: 1 1 calc(50% - var(--vk-space-2)); min-height: var(--vk-size-touch-target-min); }
+  .att-show-removed { min-height: var(--vk-size-touch-target-min); }
+  .att-show-removed input { width: 22px; height: 22px; margin: 0; }
+  .att-head { align-items: stretch; }
+  .att-head .att-actions { flex-basis: 100%; }
+  .att-stage img { max-height: 60vh; }
+  /* Card frame: the buttons go under the title, full width. */
+  .att-card .card-header { flex-wrap: wrap; gap: var(--vk-space-2); }
+  .att-card .card-header .att-actions { flex-basis: 100%; }
+  /* Viewer: Previous / Next on one row, Remove / Close on the next. */
+  .dialog-footer:has(.att-spacer) { flex-wrap: wrap; }
+  .dialog-footer:has(.att-spacer) .btn { flex: 1 1 calc(50% - var(--vk-space-2)); }
+  .dialog-footer .att-spacer { display: none; }
+}
+
+/* The photo field on a new money entry. */
+.entry-file { border: 0; padding: 0; margin: 0; min-width: 0; display: grid; gap: var(--vk-space-1); }
+.entry-file legend { padding: 0; margin-bottom: var(--vk-space-1); }

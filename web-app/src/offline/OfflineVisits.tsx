@@ -12,6 +12,9 @@ import { LOCATION_WORD, Reading, takeLocationOnce } from "./geo";
 import { indiaDate } from "./outbox";
 import { packAge } from "./salesPack";
 import { saveCheckIn, saveOutcome } from "./store";
+import { AddOfflinePhoto } from "./OfflinePhotos";
+import { visitTarget } from "./photos";
+import type { OutboxItem } from "./outbox";
 import type { OfflineData } from "./store";
 import { canRecord, changeOffline, dayVisits, earlierVisits, OUTCOMES, OUTCOME_WORD, outcomeWord, PackStop, planFor, progress, ShownVisit, VisitsPack } from "./visitsPack";
 
@@ -89,7 +92,7 @@ export function OfflineVisits({ data, onChange }: { data: OfflineData; onChange:
       ) : null}
       <p className="cell-sub"><Icon name="status-info" size={16} /> Location is taken only when you check in, once, for that visit. It is never tracked.</p>
       {error ? <Banner tone="danger">{error}</Banner> : null}
-      {sheet ? <OutcomeSheet key={sheet.visit.id} visit={sheet.visit} reading={sheet.reading} onDone={() => (setSheet(null), onChange())} /> : null}
+      {sheet ? <OutcomeSheet key={sheet.visit.id} visit={sheet.visit} reading={sheet.reading} outbox={data.outbox} onPhoto={onChange} onDone={() => (setSheet(null), onChange())} /> : null}
       {!anyRecord ? <p className="cell-sub">Your role can see this plan but cannot record visits.</p> : null}
       {another && anyRecord ? <AnotherParty pack={pack} busy={checking} onPick={(t) => {
         // A party on today's plan is checked in at its stop.
@@ -99,7 +102,7 @@ export function OfflineVisits({ data, onChange }: { data: OfflineData; onChange:
       {plan && plan.stops.length ? (
         <ul className="plain-list stack-sm">
           {plan.stops.map((s) => (
-            <StopCard key={s.id} stop={s} pack={pack} many={many} visits={visits.filter((v) => v.plan_stop_id === s.id)} now={now} busy={checking === `s:${s.id}`} disabled={!!checking}
+            <StopCard key={s.id} stop={s} pack={pack} many={many} outbox={data.outbox} onPhoto={onChange} visits={visits.filter((v) => v.plan_stop_id === s.id)} now={now} busy={checking === `s:${s.id}`} disabled={!!checking}
               onCheckIn={() => void checkIn({ workspace_id: s.workspace_id, company: s.company.name, party: { id: s.party.id, name: s.party.name }, plan_stop_id: s.id }, `s:${s.id}`)}
               onOutcome={(v) => (setSheet({ visit: v }), setAnother(false))} />
           ))}
@@ -113,14 +116,14 @@ export function OfflineVisits({ data, onChange }: { data: OfflineData; onChange:
       {others.length ? (
         <Card title={`Other visits today (${others.length})`}>
           <ul className="plain-list rank-list">
-            {others.map((v) => <VisitLine key={v.id} visit={v} pack={pack} many={many} now={now} onOutcome={() => (setSheet({ visit: v }), setAnother(false))} />)}
+            {others.map((v) => <VisitLine key={v.id} visit={v} pack={pack} many={many} now={now} outbox={data.outbox} onPhoto={onChange} onOutcome={() => (setSheet({ visit: v }), setAnother(false))} />)}
           </ul>
         </Card>
       ) : null}
       {earlier.length ? (
         <Card title={`Earlier visits from this phone (${earlier.length})`}>
           <ul className="plain-list rank-list">
-            {earlier.map((v) => <VisitLine key={v.id} visit={v} pack={pack} many={many} now={now} showDay onOutcome={() => (setSheet({ visit: v }), setAnother(false))} />)}
+            {earlier.map((v) => <VisitLine key={v.id} visit={v} pack={pack} many={many} now={now} outbox={data.outbox} onPhoto={onChange} showDay onOutcome={() => (setSheet({ visit: v }), setAnother(false))} />)}
           </ul>
         </Card>
       ) : null}
@@ -128,8 +131,9 @@ export function OfflineVisits({ data, onChange }: { data: OfflineData; onChange:
   );
 }
 
-function StopCard({ stop, pack, many, visits, now, busy, disabled, onCheckIn, onOutcome }: {
+function StopCard({ stop, pack, many, visits, now, busy, disabled, onCheckIn, onOutcome, outbox, onPhoto }: {
   stop: PackStop; pack: VisitsPack; many: boolean; visits: ShownVisit[]; now: number; busy: boolean; disabled: boolean; onCheckIn: () => void; onOutcome: (v: ShownVisit) => void;
+  outbox: OutboxItem[]; onPhoto: () => void;
 }) {
   const accepted = visits.filter((v) => !v.refused);
   const notAccepted = visits.filter((v) => v.refused);
@@ -176,12 +180,15 @@ function StopCard({ stop, pack, many, visits, now, busy, disabled, onCheckIn, on
           {last && change?.ok ? <Button icon="edit" style={TOUCH} onClick={() => onOutcome(last)}>{last.outcome ? "Change outcome" : "Add outcome"}</Button> : null}
           {stop.party.phone ? <a className="btn btn-ghost" style={TOUCH} href={telHref(stop.party.phone)}><Icon name="phone" size={16} /> <span>Call</span></a> : null}
         </div>
+        {last && recordable ? <AddOfflinePhoto compact target={visitTarget(last)} outbox={outbox} onSaved={onPhoto} /> : null}
       </div>
     </li>
   );
 }
 
-function VisitLine({ visit: v, pack, many, now, showDay, onOutcome }: { visit: ShownVisit; pack: VisitsPack; many: boolean; now: number; showDay?: boolean; onOutcome: () => void }) {
+function VisitLine({ visit: v, pack, many, now, showDay, onOutcome, outbox, onPhoto }: {
+  visit: ShownVisit; pack: VisitsPack; many: boolean; now: number; showDay?: boolean; onOutcome: () => void; outbox: OutboxItem[]; onPhoto: () => void;
+}) {
   return (
     <li>
       <div>
@@ -189,6 +196,7 @@ function VisitLine({ visit: v, pack, many, now, showDay, onOutcome }: { visit: S
         <div className="cell-sub">Checked in {showDay ? `${dmy(indiaDate(v.checked_in_at))} ` : ""}{time(v.checked_in_at)} · {LOCATION_WORD[v.location_status] ?? v.location_status} · {outcomeWord(v.outcome)}</div>
         {v.refused ? <div className="cell-sub" style={{ color: "var(--vk-color-danger)" }}>Vahikosha did not accept this check-in: {v.refused}</div>
           : (() => { const c = changeOffline(v, now, pack); return c.ok ? null : <div className="cell-sub">{c.why}</div>; })()}
+        {!v.refused && canRecord(pack, v.workspace_id) ? <AddOfflinePhoto compact target={visitTarget(v)} outbox={outbox} onSaved={onPhoto} /> : null}
       </div>
       <div className="fu-actions">
         {v.refused ? <Badge tone="danger">Not accepted</Badge> : v.pending ? <Badge tone="info">Saved on phone</Badge> : <Badge tone="success">Sent</Badge>}
@@ -200,7 +208,7 @@ function VisitLine({ visit: v, pack, many, now, showDay, onOutcome }: { visit: S
 
 /** The visit's outcome: chips, a note, the next visit date. Saved as its own outbox item, sent
  *  after the check-in. */
-function OutcomeSheet({ visit, reading, onDone }: { visit: ShownVisit; reading?: Reading; onDone: () => void }) {
+function OutcomeSheet({ visit, reading, onDone, outbox, onPhoto }: { visit: ShownVisit; reading?: Reading; onDone: () => void; outbox: OutboxItem[]; onPhoto: () => void }) {
   const [outcome, setOutcome] = useState<string | null>(visit.outcome);
   const [note, setNote] = useState(visit.note ?? "");
   const [next, setNext] = useState(visit.next_visit_on ?? "");
@@ -241,6 +249,7 @@ function OutcomeSheet({ visit, reading, onDone }: { visit: ShownVisit; reading?:
         <Field label="Next visit on" hint={outcome === "follow_up" ? "A follow-up is made for this date when the visit reaches Vahikosha." : undefined}>
           {(p) => <TextInput {...p} style={TOUCH} type="date" min={today} value={next} onChange={(e) => setNext(e.target.value)} />}
         </Field>
+        <AddOfflinePhoto target={visitTarget(visit)} outbox={outbox} onSaved={onPhoto} />
         <div><Button type="submit" variant="primary" icon="approve" style={TOUCH} busy={busy}>Save on this phone</Button></div>
       </form>
     </Card>

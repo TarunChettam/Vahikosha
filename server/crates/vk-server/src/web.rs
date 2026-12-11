@@ -25,7 +25,8 @@ async fn headers(req: Request, next: Next) -> Response {
     let set = |h: &mut axum::http::HeaderMap, k: header::HeaderName, v: &'static str| {
         h.insert(k, HeaderValue::from_static(v));
     };
-    set(h, header::CONTENT_SECURITY_POLICY, CSP);
+    // A route that set its own policy (a PDF attachment: sandbox) or caching keeps it.
+    h.entry(header::CONTENT_SECURITY_POLICY).or_insert(HeaderValue::from_static(CSP));
     set(h, header::X_CONTENT_TYPE_OPTIONS, "nosniff");
     set(h, header::X_FRAME_OPTIONS, "DENY");
     set(h, header::REFERRER_POLICY, "no-referrer");
@@ -47,7 +48,7 @@ async fn headers(req: Request, next: Next) -> Response {
     } else {
         "no-cache"
     };
-    set(h, header::CACHE_CONTROL, cache);
+    h.entry(header::CACHE_CONTROL).or_insert(HeaderValue::from_static(cache));
     resp
 }
 

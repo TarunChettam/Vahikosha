@@ -49,6 +49,8 @@ export type Dispatch = DispatchRow & {
   created_by: Person; created_at: number; updated_by: Person; updated_at: number; salesperson: Person;
   tally_invoice: { made: boolean; numbers: string[] };
   lines: DispatchLine[]; part_lines: DispatchLine[]; history: DispatchHistory[]; can: DispatchCan;
+  /** Phase 5d: active files (delivery copies, damage photos); null without attachments.view. */
+  attachments_count?: number | null;
 };
 
 export type PickLine = { sales_line_id: string; product: ProductRef; unit: string | null; qty: number; free_stock: FreeStock | null };

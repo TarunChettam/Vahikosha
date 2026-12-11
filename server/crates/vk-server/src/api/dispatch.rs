@@ -470,6 +470,24 @@ fn visible(c: &Connection, acc: &Access, id: &str) -> ApiResult<Ds> {
     Ok(d)
 }
 
+/// Phase 5d: files on a dispatch of this business. Seeing: dispatch.view for its party. Adding:
+/// dispatch.create or dispatch.edit for its party; never on a cancelled dispatch.
+pub fn attachment_access(c: &Connection, ctx: &WsCtx, id: &str) -> ApiResult<super::attachments::TargetAccess> {
+    let ws = &ctx.workspace_id;
+    let d = load_ds(c, id)?.filter(|d| &d.ws == ws).ok_or(ApiError::NotFound)?;
+    let allows = |action: &str| -> rusqlite::Result<bool> {
+        match ctx.perms.scope("dispatch", action) {
+            Some(s) => PartyScope::new(ctx, s).allows_party(c, ws, &d.part.party_id),
+            None => Ok(false),
+        }
+    };
+    if !allows("view")? {
+        return Err(ApiError::NotFound);
+    }
+    let add = (allows("create")? || allows("edit")?) && d.status != "cancelled";
+    Ok(super::attachments::TargetAccess::new(add))
+}
+
 fn transporter_ref(d: &Ds) -> Value {
     match &d.transporter_id {
         Some(id) => json!({ "id": id, "name": d.transporter_name }),
@@ -619,6 +637,9 @@ fn detail_json(c: &Connection, acc: &Access, d: &Ds) -> ApiResult<Value> {
     v["part_lines"] = json!(all);
     v["history"] = json!(history_json(c, &d.id)?);
     v["can"] = can_json(c, acc, d)?;
+    // Phase 5d: active files, or null without attachments.view in its business.
+    v["attachments_count"] =
+        if acc.has(&d.ws, "attachments", "view") { json!(super::attachments::count(c, &d.ws, "dispatch", &d.id)?) } else { Value::Null };
     Ok(v)
 }
 

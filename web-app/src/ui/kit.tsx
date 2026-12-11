@@ -175,6 +175,18 @@ export function Loading({ label = "Loading" }: { label?: string }) {
   );
 }
 
+/**
+ * Whether an event on a <dialog> belongs to that dialog and not to a dialog opened from inside it.
+ * React passes `cancel`, `close` and key events up through its own tree, portals included, so
+ * Escape in a nested dialog would otherwise close the one behind it as well.
+ */
+export function ownEvent(e: { target: EventTarget | null; currentTarget: EventTarget | null }): boolean {
+  const t = e.target as (Element & { closest?: (s: string) => Element | null }) | null;
+  if (!t) return false;
+  if (t === e.currentTarget) return true;
+  return typeof t.closest === "function" && t.closest("dialog") === e.currentTarget;
+}
+
 const FOCUSABLE = 'a[href], button, input:not([type="hidden"]), select, textarea, summary, [tabindex]:not([tabindex="-1"])';
 
 /** Modal dialog built on the native <dialog> element: focus is trapped and Esc closes it. */
@@ -222,7 +234,9 @@ export function Dialog({ open, title, onClose, children, footer, size = "md" }: 
   }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
   /** Tab and Shift+Tab go round the dialog's own controls and never leave it. */
   const trap = (e: KeyboardEvent<HTMLDialogElement>) => {
-    if (e.key !== "Tab") return;
+    // Only this dialog's own keys: a dialog opened from inside it (in the DOM or through a portal)
+    // has its own trap, and React passes its events up to this one too.
+    if (e.key !== "Tab" || !ownEvent(e)) return;
     const all = [...e.currentTarget.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((el) => !el.hasAttribute("disabled") && el.getClientRects().length > 0);
     if (!all.length) return e.preventDefault();
     const first = all[0]!;
@@ -232,7 +246,7 @@ export function Dialog({ open, title, onClose, children, footer, size = "md" }: 
     else if (!e.shiftKey && (at === last || !e.currentTarget.contains(at))) (e.preventDefault(), first.focus());
   };
   return (
-    <dialog ref={ref} className={`dialog dialog-${size}`} aria-labelledby={titleId} onClose={onClose} onCancel={onClose} onKeyDown={trap}>
+    <dialog ref={ref} className={`dialog dialog-${size}`} aria-labelledby={titleId} onClose={(e) => ownEvent(e) && onClose()} onCancel={(e) => ownEvent(e) && onClose()} onKeyDown={trap}>
       {open ? (
         <>
           <header className="dialog-header">

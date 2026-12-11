@@ -17,8 +17,13 @@
 // - A visit change the server calls a conflict (409) is checked against the visit as the server
 //   has it now: if the server already has exactly this change (the answer to an earlier send was
 //   lost), it counts as sent. Otherwise it stays, refused, until the person decides.
+// - A photo (photos.ts) goes as the file itself (a raw body, not JSON), after the order, return
+//   request or visit it belongs to has reached the server. If the server cannot find that thing
+//   (404) while it still waits in the outbox, the photo keeps waiting: it is not refused.
 
-export type OutboxType = "receipt" | "follow_up" | "sales_doc" | "visit" | "visit_change";
+export type OutboxType = "receipt" | "follow_up" | "sales_doc" | "visit" | "visit_change" | "photo";
+
+import { photoBody, photoHeaders, photoPath, PHOTO_MIME, PHOTO_TIMEOUT_MS, targetStillWaiting } from "./photos";
 
 export type OutboxItem = {
   id: string;
@@ -69,6 +74,7 @@ export function pathFor(it: Pick<OutboxItem, "type" | "workspace_id"> & { visit_
   if (it.type === "follow_up") return `${ws}/follow-ups`;
   if (it.type === "visit") return `${ws}/visits`;
   if (it.type === "visit_change") return `${ws}/visits/${encodeURIComponent(it.visit_id ?? "")}`;
+  if (it.type === "photo") return `${ws}/attachments`;
   return `${ws}/sales/docs`;
 }
 
@@ -123,6 +129,9 @@ export function backoffMs(attempts: number): number {
 
 export type ApiError = { code?: string; message?: string; status?: number };
 
+/** A photo whose bytes the phone could not read back: kept, refused, for the person to see. */
+export const PHOTO_UNREADABLE = "photo_unreadable";
+
 /** Will trying again later help ("retry"), or did the server refuse the item itself ("refused")? */
 export function classify(e: unknown): "retry" | "refused" {
   const err = (e ?? {}) as ApiError;
@@ -139,6 +148,12 @@ export function refusalText(e: unknown, type?: OutboxType): string {
   const msg = (err.message ?? "").trim();
   const bare = !msg || /^(not found|forbidden|conflict|bad request|error)$/i.test(msg);
   if (!bare) return msg;
+  if (type === "photo") {
+    if (err.status === 404) return "Vahikosha could not find the order, return request or visit this photo belongs to for you. It may have been removed, cancelled or given to someone else.";
+    if (err.status === 403) return "Your role cannot add photos to this any more. Ask your Owner.";
+    if (err.status === 409) return "Vahikosha already has a different file with this photo's ID. Remove this photo and take it again.";
+    if (err.status === 413) return "This photo is too large for Vahikosha. Remove it and take it again.";
+  }
   if (type === "visit_change" && err.status === 403) return "Your own visit's outcome can be changed only on the day of the visit (a manager can change it up to 3 days later from a phone). Ask your manager.";
   if ((type === "visit" || type === "visit_change") && err.status === 404) return "Vahikosha could not find this party or visit for you. The party may have been given to someone else, or archived.";
   if (err.status === 404) return "Vahikosha could not find the party or a product for you. It may have been given to someone else, or removed.";
@@ -194,7 +209,15 @@ export type Store = {
   update(f: (d: OutboxData) => OutboxData): Promise<unknown>;
 };
 export type Api = (method: "POST" | "PATCH" | "GET", path: string, body?: unknown) => Promise<unknown>;
-export type FlushResult = { sent: number; refused: number; waiting: number; stopped: boolean; sentItems: SentItem[] };
+/** POST with the file itself as the body (photos), not JSON. */
+export type Upload = (path: string, body: Blob, contentType: string, headers?: Record<string, string>) => Promise<unknown>;
+/** The encrypted store's photo bytes, by the photo item's ID (null when they cannot be read). */
+export type PhotoReader = (id: string) => Promise<Blob | null>;
+export type FlushResult = {
+  sent: number; refused: number; waiting: number; stopped: boolean; sentItems: SentItem[];
+  /** Photos the server could not file yet because their thing still waits in the outbox. */
+  held: number;
+};
 
 function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
   if (!ms) return p;
@@ -210,7 +233,12 @@ function sentRecord(it: OutboxItem, answer: unknown, now: number): SentItem {
   return { id: it.id, type: it.type, kind: it.kind, label, status: typeof a.status === "string" ? a.status : null, party: it.party.name, at: now };
 }
 
-export type FlushOptions = { workspaces?: string[] | null; now?: () => number; timeoutMs?: number; force?: boolean };
+export type FlushOptions = {
+  workspaces?: string[] | null; now?: () => number; timeoutMs?: number; force?: boolean;
+  /** Photos are sent only when both are given; without them they wait (never dropped). */
+  upload?: Upload; photo?: PhotoReader;
+  photoTimeoutMs?: number;
+};
 
 let running: Promise<FlushResult> | null = null;
 
@@ -244,8 +272,18 @@ type Attempt = { ok: true; answer: unknown } | { ok: false; err: unknown };
 
 /** Send one item. A visit change the person chose to send over the latest first reads the latest
  *  version; a visit change refused as a conflict is checked against the server's copy. */
-async function attempt(api: Api, it: OutboxItem, timeoutMs: number): Promise<Attempt> {
+async function attempt(api: Api, it: OutboxItem, timeoutMs: number, opts: FlushOptions): Promise<Attempt> {
   const call = (m: "POST" | "PATCH" | "GET", p: string, b?: unknown) => withTimeout(api(m, p, b), timeoutMs);
+  if (it.type === "photo") {
+    try {
+      const blob = await opts.photo!(it.id);
+      if (!blob) return { ok: false, err: { status: 0, code: PHOTO_UNREADABLE, message: "The photo could not be read on this phone. Remove it and take it again." } };
+      const b = photoBody(it);
+      return { ok: true, answer: await withTimeout(opts.upload!(photoPath(it), blob, b.mime || PHOTO_MIME, photoHeaders(it)), opts.photoTimeoutMs ?? PHOTO_TIMEOUT_MS) };
+    } catch (e) {
+      return { ok: false, err: e };
+    }
+  }
   try {
     let body = requestBody(it);
     if (it.type === "visit_change" && it.rebase) {
@@ -286,7 +324,7 @@ export function afterSent(d: OutboxData, it: OutboxItem, answer: unknown, rec: S
 async function run(store: Store, api: Api, opts: FlushOptions): Promise<FlushResult> {
   const now = opts.now ?? Date.now;
   const timeoutMs = opts.timeoutMs ?? REQUEST_TIMEOUT_MS;
-  const out: FlushResult = { sent: 0, refused: 0, waiting: 0, stopped: false, sentItems: [] };
+  const out: FlushResult = { sent: 0, refused: 0, waiting: 0, stopped: false, sentItems: [], held: 0 };
   const { outbox } = await store.read();
   for (const planned of due(outbox, now(), opts.workspaces ?? null, opts.force)) {
     // Read it again: an earlier item may have given it its version, or the person removed it.
@@ -295,7 +333,9 @@ async function run(store: Store, api: Api, opts: FlushOptions): Promise<FlushRes
     if (!it || it.error) continue;
     // The item it follows has not reached the server (refused in this run, or still waiting).
     if (it.after && fresh.outbox.some((x) => x.id === it.after)) continue;
-    const r = await attempt(api, it, timeoutMs);
+    // A photo needs the raw-body sender; without one it waits (it is never dropped).
+    if (it.type === "photo" && (!opts.upload || !opts.photo)) continue;
+    const r = await attempt(api, it, timeoutMs, opts);
     if (r.ok) {
       const rec = sentRecord(it, r.answer, now());
       await store.update((d) => afterSent(d, it, r.answer, rec));
@@ -304,6 +344,23 @@ async function run(store: Store, api: Api, opts: FlushOptions): Promise<FlushRes
       continue;
     }
     const err = (r.err ?? {}) as ApiError;
+    // The photo's order, return request or visit has not reached the server yet: keep waiting.
+    if (it.type === "photo" && err.status === 404) {
+      const cur = await store.read();
+      if (targetStillWaiting(cur.outbox, it)) {
+        await store.update((d) => ({
+          ...d,
+          outbox: d.outbox.map((x) => (x.id === it.id ? { ...x, last_problem: "Waits for the order, return request or visit it belongs to to reach Vahikosha.", after: photoBody(x).target_id } : x)),
+        }));
+        out.held++;
+        continue;
+      }
+    }
+    if (err.code === PHOTO_UNREADABLE) {
+      out.refused++;
+      await store.update((d) => ({ ...d, outbox: d.outbox.map((x) => (x.id === it.id ? { ...x, error: err.message, error_code: err.code, next_at: undefined } : x)) }));
+      continue;
+    }
     if (classify(r.err) === "retry") {
       const t = now();
       await store.update((d) => ({

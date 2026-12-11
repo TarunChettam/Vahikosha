@@ -90,6 +90,9 @@ pub const MODULES: &[(&str, &[&str])] = &[
     ("business", &["view", "edit"]),
     ("data", &["view", "create", "export", "manage"]),
     ("licence", &["view", "manage"]),
+    // Photos and bill copies on entries, orders, dispatches, visits, parties and Tally vouchers.
+    // Phase 5d. Seeing a file also needs the thing it belongs to; delete hides it (never erased).
+    ("attachments", &["view", "create", "delete"]),
 ];
 
 pub fn is_valid(module: &str, action: &str) -> bool {
@@ -179,6 +182,7 @@ pub const ROLE_TEMPLATES: &[RoleTemplate] = &[
                 grant("communication", &["view", "create"], Workspace),
                 grant("business", &["view"], Workspace),
                 grant("audit", &["view"], Workspace),
+                grant("attachments", &["view", "create", "delete"], Workspace),
             ]
             .concat()
         },
@@ -198,6 +202,7 @@ pub const ROLE_TEMPLATES: &[RoleTemplate] = &[
                 grant("prices", &["view"], Workspace),
                 grant("routes", &["view"], Own),
                 grant("communication", &["view", "create"], Own),
+                grant("attachments", &["view", "create"], Own),
             ]
             .concat()
         },
@@ -213,6 +218,7 @@ pub const ROLE_TEMPLATES: &[RoleTemplate] = &[
                 grant("receivables", &["view", "create"], Own),
                 grant("routes", &["view", "edit"], Own),
                 grant("communication", &["view", "create"], Own),
+                grant("attachments", &["view", "create"], Own),
             ]
             .concat()
         },
@@ -228,6 +234,7 @@ pub const ROLE_TEMPLATES: &[RoleTemplate] = &[
                 grant("dispatch", &["view", "create", "edit"], Branch),
                 grant("sales", &["view"], Branch),
                 grant("parties", &["view"], Branch),
+                grant("attachments", &["view", "create"], Branch),
             ]
             .concat()
         },
@@ -242,6 +249,7 @@ pub const ROLE_TEMPLATES: &[RoleTemplate] = &[
                 grant("service", &["view", "edit"], Own),
                 grant("parties", &["view"], Own),
                 grant("inventory", &["view"], Workspace),
+                grant("attachments", &["view", "create"], Own),
             ]
             .concat()
         },
@@ -261,6 +269,7 @@ pub const ROLE_TEMPLATES: &[RoleTemplate] = &[
                 "routes",
                 "service",
                 "reports",
+                "attachments",
             ]
             .iter()
             .map(|m| (*m, "view", Workspace))
@@ -282,6 +291,7 @@ pub const ROLE_TEMPLATES: &[RoleTemplate] = &[
                 grant("tally", &["view"], Workspace),
                 grant("audit", &["view", "export"], Workspace),
                 grant("business", &["view"], Workspace),
+                grant("attachments", &["view"], Workspace),
             ]
             .concat()
         },
@@ -368,6 +378,24 @@ mod tests {
             assert!(!has(code, "costs", "view"), "{code} must not see cost");
         }
         assert!(has("salesperson", "prices", "view"));
+    }
+
+    #[test]
+    fn only_owner_administrator_and_accountant_remove_files() {
+        let has = |code: &str, a: &str| {
+            let t = ROLE_TEMPLATES.iter().find(|t| t.code == code).unwrap();
+            (t.grants)().iter().any(|(m, aa, _)| *m == "attachments" && *aa == a)
+        };
+        for code in ["owner", "administrator", "accountant"] {
+            assert!(has(code, "view") && has(code, "create") && has(code, "delete"), "{code}");
+        }
+        for code in ["salesperson", "collection_executive", "warehouse_staff", "service_technician"] {
+            assert!(has(code, "view") && has(code, "create") && !has(code, "delete"), "{code}");
+        }
+        for code in ["viewer", "outside_ca"] {
+            assert!(has(code, "view") && !has(code, "create") && !has(code, "delete"), "{code}");
+        }
+        assert!(!has("support", "view"), "Vahikosha Support never sees customers' files");
     }
 
     #[test]
