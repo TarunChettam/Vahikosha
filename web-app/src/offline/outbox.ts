@@ -23,7 +23,7 @@
 
 export type OutboxType = "receipt" | "follow_up" | "sales_doc" | "visit" | "visit_change" | "photo";
 
-import { photoBody, photoPath, PHOTO_MIME, PHOTO_TIMEOUT_MS, targetStillWaiting } from "./photos";
+import { photoBody, photoHeaders, photoPath, PHOTO_MIME, PHOTO_TIMEOUT_MS, targetStillWaiting } from "./photos";
 
 export type OutboxItem = {
   id: string;
@@ -210,7 +210,7 @@ export type Store = {
 };
 export type Api = (method: "POST" | "PATCH" | "GET", path: string, body?: unknown) => Promise<unknown>;
 /** POST with the file itself as the body (photos), not JSON. */
-export type Upload = (path: string, body: Blob, contentType: string) => Promise<unknown>;
+export type Upload = (path: string, body: Blob, contentType: string, headers?: Record<string, string>) => Promise<unknown>;
 /** The encrypted store's photo bytes, by the photo item's ID (null when they cannot be read). */
 export type PhotoReader = (id: string) => Promise<Blob | null>;
 export type FlushResult = {
@@ -279,7 +279,7 @@ async function attempt(api: Api, it: OutboxItem, timeoutMs: number, opts: FlushO
       const blob = await opts.photo!(it.id);
       if (!blob) return { ok: false, err: { status: 0, code: PHOTO_UNREADABLE, message: "The photo could not be read on this phone. Remove it and take it again." } };
       const b = photoBody(it);
-      return { ok: true, answer: await withTimeout(opts.upload!(photoPath(it), blob, b.mime || PHOTO_MIME), opts.photoTimeoutMs ?? PHOTO_TIMEOUT_MS) };
+      return { ok: true, answer: await withTimeout(opts.upload!(photoPath(it), blob, b.mime || PHOTO_MIME, photoHeaders(it)), opts.photoTimeoutMs ?? PHOTO_TIMEOUT_MS) };
     } catch (e) {
       return { ok: false, err: e };
     }

@@ -13,8 +13,8 @@ import { useSession } from "../../session";
 import { useOnline } from "../dispatch/shared";
 import { checkChosen, formatBytes, newClientId, prepareFile, PrepareError, type Prepared } from "./image";
 import {
-  MAX_CAPTION, MAX_REASON, addState, addedText, countLabel, explain, fileFacts, isImage, isPdf, limitsOf, removedText, sentence, stepImage,
-  type Attachment, type TargetKind,
+  MAX_CAPTION, MAX_REASON, PREPARING, addState, addedText, countLabel, isPreparing, isRemovedResend, rowCanRemove, explain, fileFacts, isImage, isPdf, limitsOf, removedText, sentence, stepImage,
+  type Attachment, type RemovedResend, type TargetKind,
 } from "./logic";
 import { openPdf, uploadFile, useAttachments, useFileUrls } from "./useAttachments";
 import "./attachments.css";
@@ -155,12 +155,14 @@ export function Attachments({ kind, targetId, ws: wsIn, title = "Files", frame =
           onClose={() => setAdding(null)}
           onDone={(a) => {
             setAdding(null);
-            setSaid(`${isPdf(a) ? "PDF" : "Photo"} ${a.file_name} attached.`);
+            // A resend of a file someone else removed meanwhile: done, nothing new was stored.
+            if (isRemovedResend(a)) setNotice("This file was already removed.");
+            else setSaid(`${isPdf(a) ? "PDF" : "Photo"} ${a.file_name} attached.`);
             void list.reload();
           }} />
       ) : null}
       {view ? (
-        <Viewer a={view} all={shown} urlFor={urls.urlFor} canRemove={!!d?.can_remove && online}
+        <Viewer a={view} all={shown} urlFor={urls.urlFor} canRemove={rowCanRemove(view, d) && online}
           onStep={(id) => setViewing(id)} onClose={() => setViewing(null)} onRemove={() => setRemoving(view)} />
       ) : null}
       {removing ? (
@@ -200,17 +202,18 @@ export function Attachments({ kind, targetId, ws: wsIn, title = "Files", frame =
 /** A photo's thumbnail (fetched with the sign-in), or a PDF / missing-file icon. */
 function Thumb({ a, urlFor }: { a: Attachment; urlFor: (a: Attachment) => Promise<string> }) {
   const [url, setUrl] = useState<string | null>(null);
-  const [failed, setFailed] = useState(false);
+  const [failed, setFailed] = useState<false | "preparing" | "error">(false);
   useEffect(() => {
     if (!isImage(a)) return;
     let live = true;
     setFailed(false);
-    urlFor(a).then((u) => live && setUrl(u), () => live && setFailed(true));
+    urlFor(a).then((u) => live && setUrl(u), (e) => live && setFailed(isPreparing(e) ? "preparing" : "error"));
     return () => {
       live = false;
     };
   }, [a.id]); // eslint-disable-line react-hooks/exhaustive-deps
   if (isPdf(a)) return <span className="att-icon"><Icon name="sales-invoice" size={32} /><span className="att-icon-label">PDF</span></span>;
+  if (failed === "preparing") return <span className="att-icon" title={PREPARING}><Icon name="sync-pending" size={24} /><span className="att-icon-label">Being prepared</span></span>;
   if (failed) return <span className="att-icon"><Icon name="stale-data" size={24} /><span className="att-icon-label">Not loaded</span></span>;
   if (!url) return <span className="att-icon att-loading" aria-hidden><span className="spinner" /></span>;
   return <img src={url} alt="" decoding="async" />;
@@ -220,7 +223,7 @@ function Thumb({ a, urlFor }: { a: Attachment; urlFor: (a: Attachment) => Promis
 
 function AddDialog({ file, ws, kind, targetId, photosOnly, limits, onClose, onDone }: {
   file: File; ws: string; kind: TargetKind; targetId: string; photosOnly?: boolean; limits: ReturnType<typeof limitsOf>;
-  onClose: () => void; onDone: (a: Attachment) => void;
+  onClose: () => void; onDone: (a: Attachment | RemovedResend) => void;
 }) {
   // Made once per chosen file: pressing Try again sends the same ID, so the server keeps one file.
   const [clientId] = useState(newClientId);
@@ -310,6 +313,7 @@ function Viewer({ a, all, urlFor, canRemove, onStep, onClose, onRemove }: {
 }) {
   const [url, setUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [tries, setTries] = useState(0);
   useEffect(() => {
     let live = true;
     setUrl(null);
@@ -318,7 +322,7 @@ function Viewer({ a, all, urlFor, canRemove, onStep, onClose, onRemove }: {
     return () => {
       live = false;
     };
-  }, [a.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [a.id, tries]); // eslint-disable-line react-hooks/exhaustive-deps
   const prev = stepImage(all, a.id, -1);
   const next = stepImage(all, a.id, 1);
   useEffect(() => {
@@ -347,7 +351,9 @@ function Viewer({ a, all, urlFor, canRemove, onStep, onClose, onRemove }: {
       <div className="form">
         {a.status === "removed" ? <Banner tone="warning" title="Removed">{removedText(a, formatDateTime)}. Kept in history; only people who can remove files see it.</Banner> : null}
         <div className="att-stage">
-          {error ? <Banner tone="danger">{error}</Banner> : url ? <img src={url} alt={a.caption || a.file_name} /> : <Loading label="Opening photo" />}
+          {error === PREPARING ? (
+            <Banner tone="info" action={<Button size="sm" icon="refresh" onClick={() => setTries((n) => n + 1)}>Try again</Button>}>{error}</Banner>
+          ) : error ? <Banner tone="danger">{error}</Banner> : url ? <img src={url} alt={a.caption || a.file_name} /> : <Loading label="Opening photo" />}
         </div>
         <p className="cell-sub">
           {total > 1 ? `${pos} of ${total} · ` : ""}{a.file_name} · {fileFacts(a)}

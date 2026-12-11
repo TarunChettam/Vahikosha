@@ -18,8 +18,14 @@ export type Attachment = {
   width: number | null; height: number | null; caption: string | null; status: "active" | "removed";
   /** Null when this person may not see when it was added (visits hide times from most people). */
   created_at: number | null; created_by: Who; removed_at: number | null; removed_by: Who | null; remove_reason: string | null;
-  offline: boolean; written_at: string | null; url: string;
+  /** Null when visit times are hidden from this person. */
+  offline: boolean | null; written_at: string | null; url: string;
+  /** May this person remove this file (attachments.delete; with Own scope, only files they added). */
+  can_remove?: boolean;
 };
+
+/** A resend of a file that someone else removed meanwhile: the server answers only this. */
+export type RemovedResend = { id: string; target_kind: TargetKind; target_id: string; status: "removed" };
 
 export type Listing = {
   attachments: Attachment[]; active_count: number; can_add: boolean; can_remove: boolean; max_files: number; limits: Limits;
@@ -35,14 +41,38 @@ export function listPath(ws: string, kind: TargetKind, id: string, includeRemove
   return `/w/${enc(ws)}/attachments?target_kind=${kind}&target_id=${enc(id)}${includeRemoved ? "&include_removed=1" : ""}`;
 }
 
-/** POST path for one file: everything but the bytes goes in the query string. */
-export function uploadPath(ws: string, kind: TargetKind, id: string, p: { clientId: string; fileName: string; caption?: string | null; offline?: boolean; writtenAt?: string | null }): string {
-  const q = new URLSearchParams({ target_kind: kind, target_id: id, id: p.clientId, file_name: p.fileName });
-  const caption = p.caption?.trim();
-  if (caption) q.set("caption", caption);
+/** POST path for one file: where it goes and its device-made ID. The name and caption go in
+ *  headers (uploadHeaders), never in the URL, so they stay out of logs. */
+export function uploadPath(ws: string, kind: TargetKind, id: string, p: { clientId: string; offline?: boolean; writtenAt?: string | null }): string {
+  const q = new URLSearchParams({ target_kind: kind, target_id: id, id: p.clientId });
   if (p.offline) q.set("offline", "1");
   if (p.writtenAt) q.set("written_at", p.writtenAt);
   return `/w/${enc(ws)}/attachments?${q}`;
+}
+
+export const FILE_NAME_HEADER = "X-Vk-File-Name";
+export const CAPTION_HEADER = "X-Vk-Caption";
+
+/** The file name and caption as headers, percent-encoded UTF-8; both left out when empty. */
+export function uploadHeaders(fileName?: string | null, caption?: string | null): Record<string, string> {
+  const h: Record<string, string> = {};
+  const n = fileName?.trim();
+  const c = caption?.trim();
+  if (n) h[FILE_NAME_HEADER] = encodeURIComponent(n);
+  if (c) h[CAPTION_HEADER] = encodeURIComponent(c);
+  return h;
+}
+
+/** Did the upload answer "already removed by someone else" (a resend)? It counts as done. */
+export function isRemovedResend(v: unknown): v is RemovedResend {
+  const o = v as Partial<Attachment> | null;
+  return !!o && o.status === "removed" && typeof o.id === "string" && o.file_name === undefined;
+}
+
+/** May this person remove this one file? The row's own flag; older answers had only the list's. */
+export function rowCanRemove(a: Attachment, l: Listing | null): boolean {
+  if (a.status !== "active") return false;
+  return a.can_remove ?? !!l?.can_remove;
 }
 
 export function removePath(ws: string, id: string): string {
@@ -104,15 +134,24 @@ export function explain(err: unknown, doing: "load" | "add" | "remove" | "open")
       : "Vahikosha cannot be reached. Check the connection and try again.";
   }
   if (e?.code === "not_signed_in") return "Please sign in again.";
+  if (e?.code === "not_your_file") return "You can remove only files you added. The Owner, an Admin or an Accountant can remove others.";
+  if (e?.code === "too_large" || e?.status === 413) return "This file is too large to send. A photo must be 5 MB or smaller and a PDF 10 MB or smaller.";
+  if (e?.status === 409 && doing === "open") return PREPARING;
   if (e?.status === 403) {
     return doing === "remove" ? "Your role cannot remove files. The Owner, an Admin or an Accountant can."
       : doing === "add" ? "Your role cannot add files here." : "Your role does not show files here.";
   }
   if (e?.status === 404) return doing === "open" ? "This file is no longer available to you." : "This was not found, or your role cannot see it.";
-  if (e?.status === 413) return "This file is too large to send. A photo must be 5 MB or smaller and a PDF 10 MB or smaller.";
   if (e?.status === 409 && doing === "remove") return "This file was already removed. The list shows the latest.";
   if (e?.status === 409 && doing === "add") return "This file was already sent differently. Close this and choose the file again.";
   return sentence(e?.message || "Something went wrong. Try again.");
+}
+
+export const PREPARING = "This photo is still being prepared. Try again in a minute.";
+
+/** Whether a fetch of a file failed only because the server is still cleaning it. */
+export function isPreparing(err: unknown): boolean {
+  return (err as Partial<BridgeError>)?.status === 409;
 }
 
 /** Whether a load error means "your role does not show files here" rather than a failure to retry. */

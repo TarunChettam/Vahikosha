@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { BridgeError } from "../../../bridge/types";
 import {
-  activeOf, addState, addedText, apiPathOf, countLabel, explain, fileFacts, isDenied, limitsOf, listPath, removePath, removedText, sentence, stepImage,
-  uploadPath, type Attachment, type Listing,
+  PREPARING, activeOf, addState, addedText, apiPathOf, countLabel, explain, fileFacts, isDenied, isPreparing, isRemovedResend, limitsOf, listPath, removePath,
+  removedText, rowCanRemove, sentence, stepImage, uploadHeaders, uploadPath, type Attachment, type Listing,
 } from "./logic";
 import { ObjectUrls } from "./urls";
 
@@ -21,15 +21,21 @@ describe("paths", () => {
     expect(listPath("ws1", "sales_doc", "d1", false)).toBe("/w/ws1/attachments?target_kind=sales_doc&target_id=d1");
     expect(listPath("ws1", "visit", "v1", true)).toBe("/w/ws1/attachments?target_kind=visit&target_id=v1&include_removed=1");
   });
-  it("puts everything but the bytes in the query string, with the device-made ID", () => {
-    const p = uploadPath("ws1", "tally_voucher", "guid-1:2", { clientId: "abc12345-x", fileName: "bill copy.jpg", caption: "  front  " });
+  it("keeps only where the file goes and its device-made ID in the URL", () => {
+    const p = uploadPath("ws1", "tally_voucher", "guid-1:2", { clientId: "abc12345-x" });
     const q = new URL(p, "http://x").searchParams;
     expect(p.startsWith("/w/ws1/attachments?")).toBe(true);
-    expect(Object.fromEntries(q)).toEqual({ target_kind: "tally_voucher", target_id: "guid-1:2", id: "abc12345-x", file_name: "bill copy.jpg", caption: "front" });
+    expect(Object.fromEntries(q)).toEqual({ target_kind: "tally_voucher", target_id: "guid-1:2", id: "abc12345-x" });
   });
-  it("leaves out an empty caption and marks offline photos with their day", () => {
-    const q = new URL(uploadPath("ws1", "visit", "v1", { clientId: "abcdefgh", fileName: "p.jpg", caption: " ", offline: true, writtenAt: "2026-12-10" }), "http://x").searchParams;
-    expect(q.has("caption")).toBe(false);
+  it("sends the name and caption as percent-encoded headers, never in the URL", () => {
+    expect(uploadHeaders("Bill अ copy.pdf", "  front & back  ")).toEqual({ "X-Vk-File-Name": "Bill%20%E0%A4%85%20copy.pdf", "X-Vk-Caption": "front%20%26%20back" });
+    expect(uploadHeaders("p.jpg", " ")).toEqual({ "X-Vk-File-Name": "p.jpg" });
+    expect(uploadHeaders(null, null)).toEqual({});
+    expect(decodeURIComponent(uploadHeaders("नमस्ते.jpg")["X-Vk-File-Name"]!)).toBe("नमस्ते.jpg");
+  });
+  it("marks offline photos with their day", () => {
+    const q = new URL(uploadPath("ws1", "visit", "v1", { clientId: "abcdefgh", offline: true, writtenAt: "2026-12-10" }), "http://x").searchParams;
+    expect([...q.keys()].sort()).toEqual(["id", "offline", "target_id", "target_kind", "written_at"]);
     expect(q.get("offline")).toBe("1");
     expect(q.get("written_at")).toBe("2026-12-10");
   });
@@ -54,6 +60,14 @@ describe("what the person may do", () => {
     expect(limitsOf(null).max_files).toBe(20);
     expect(limitsOf(listing({ limits: { image_bytes: 1, pdf_bytes: 2, mimes: [], max_files: 5 } })).max_files).toBe(5);
   });
+  it("offers Remove per file from the row's own flag (Own scope: only my files)", () => {
+    const l = listing({ can_remove: true });
+    expect(rowCanRemove(att("mine", { can_remove: true }), l)).toBe(true);
+    expect(rowCanRemove(att("theirs", { can_remove: false }), l)).toBe(false);
+    expect(rowCanRemove(att("old"), l)).toBe(true); // an older answer without the row flag
+    expect(rowCanRemove(att("old"), listing())).toBe(false);
+    expect(rowCanRemove(att("gone", { status: "removed", can_remove: true }), l)).toBe(false);
+  });
   it("keeps removed files out of the active list", () => {
     const l = listing({ attachments: [att("a"), att("b", { status: "removed" })] });
     expect(activeOf(l).map((a) => a.id)).toEqual(["a"]);
@@ -67,6 +81,19 @@ describe("messages", () => {
   it("names who may remove files when a remove is refused", () => {
     expect(explain(new BridgeError("forbidden", "forbidden", 403), "remove")).toMatch(/Owner, an Admin or an Accountant/);
   });
+  it("explains someone else's file, a too large file and a photo still being cleaned", () => {
+    expect(explain(new BridgeError("not_your_file", "you may remove only files you added", 403), "remove")).toMatch(/only files you added/);
+    expect(explain(new BridgeError("too_large", "the file is too large", 413), "add")).toMatch(/5 MB or smaller and a PDF 10 MB/);
+    expect(explain(new BridgeError("conflict", "waiting", 409), "open")).toBe(PREPARING);
+    expect(PREPARING).toBe("This photo is still being prepared. Try again in a minute.");
+    expect(isPreparing(new BridgeError("conflict", "x", 409))).toBe(true);
+  });
+  it("treats the short answer for a file removed meanwhile as done, not as a new file", () => {
+    expect(isRemovedResend({ id: "a1", target_kind: "visit", target_id: "v1", status: "removed" })).toBe(true);
+    expect(isRemovedResend(att("a1", { status: "removed" }))).toBe(false);
+    expect(isRemovedResend(att("a1"))).toBe(false);
+    expect(isRemovedResend(null)).toBe(false);
+  });
   it("tells permission apart from failure on load", () => {
     expect(isDenied(new BridgeError("forbidden", "x", 403))).toBe(true);
     expect(isDenied(new BridgeError("network", "x"))).toBe(false);
@@ -79,6 +106,11 @@ describe("messages", () => {
   it("says who removed a file, when and why", () => {
     const a = att("a", { status: "removed", removed_by: { id: "u2", name: "Asha" }, removed_at: 1, remove_reason: "wrong bill" });
     expect(removedText(a, () => "11 Dec")).toBe("Removed by Asha on 11 Dec: wrong bill");
+  });
+  it("never shows 'null' when a visit's times, offline mark and day are hidden", () => {
+    const a = att("a", { created_at: null, offline: null, written_at: null });
+    expect(addedText(a, () => "T", (d) => d)).toBe("Added by Ravi");
+    expect(addedText(att("b", { created_at: null, offline: null, written_at: null, created_by: { id: "u", name: null } }), () => "T", (d) => d)).toBe("Added by someone");
   });
   it("leaves out the time when the server hides it, and notes offline photos", () => {
     const a = att("a", { created_at: null, offline: true, written_at: "2026-12-10" });

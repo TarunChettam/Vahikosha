@@ -86,8 +86,9 @@ export interface Bridge {
   api<T = unknown>(method: Method, path: string, body?: unknown): Promise<T>;
   /** A file from the API (needs the sign-in), for opening or saving. */
   download(path: string): Promise<Blob>;
-  /** Send a file's raw bytes with its own type (POST, needs the sign-in). Errors as for api(). */
-  upload<T = unknown>(path: string, body: Blob, contentType: string): Promise<T>;
+  /** Send a file's raw bytes with its own type (POST, needs the sign-in), plus optional extra
+   *  headers (the file name and caption, percent-encoded). Errors as for api(). */
+  upload<T = unknown>(path: string, body: Blob, contentType: string, headers?: Record<string, string>): Promise<T>;
   /** Forget this browser's link to Vahikosha (a new pairing code is needed to use it again). */
   forgetDevice(): Promise<void>;
 }

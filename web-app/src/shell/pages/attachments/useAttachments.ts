@@ -4,11 +4,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { bridge } from "../../../bridge";
 import type { Prepared } from "./image";
-import { apiPathOf, explain, isDenied, listPath, removePath, uploadPath, type Attachment, type Listing, type TargetKind } from "./logic";
+import { apiPathOf, explain, isDenied, listPath, removePath, uploadHeaders, uploadPath, type Attachment, type Listing, type RemovedResend, type TargetKind } from "./logic";
 import { ObjectUrls } from "./urls";
 
-export async function uploadFile(ws: string, kind: TargetKind, targetId: string, f: Prepared, clientId: string, caption: string | null): Promise<Attachment> {
-  return bridge.upload<Attachment>(uploadPath(ws, kind, targetId, { clientId, fileName: f.name, caption }), f.blob, f.mime);
+/** Send one file. A resend of a file someone else removed meanwhile answers RemovedResend. */
+export async function uploadFile(ws: string, kind: TargetKind, targetId: string, f: Prepared, clientId: string, caption: string | null): Promise<Attachment | RemovedResend> {
+  return bridge.upload<Attachment | RemovedResend>(uploadPath(ws, kind, targetId, { clientId }), f.blob, f.mime, uploadHeaders(f.name, caption));
 }
 
 export function useAttachments(ws: string, kind: TargetKind, targetId: string, showRemoved: boolean) {

@@ -141,9 +141,9 @@ const setToken = (t: string | null) => {
 /** Called when the server says the sign-in is no longer valid. */
 export const onSignedOut = { handler: null as null | (() => void) };
 
-async function http<T>(method: string, path: string, body?: unknown, auth = true, raw?: { body: Blob; type: string }): Promise<T> {
+async function http<T>(method: string, path: string, body?: unknown, auth = true, raw?: { body: Blob; type: string; headers?: Record<string, string> }): Promise<T> {
   const headers: Record<string, string> = {};
-  if (raw) headers["content-type"] = raw.type;
+  if (raw) Object.assign(headers, raw.headers ?? {}, { "content-type": raw.type });
   else if (body !== undefined) headers["content-type"] = "application/json";
   const token = getToken();
   if (auth && token) headers.authorization = `Bearer ${token}`;
@@ -280,9 +280,9 @@ export const webBridge: Bridge = {
     if (!resp.ok) throw new BridgeError("error", "The file could not be opened.", resp.status);
     return resp.blob();
   },
-  upload: (path, body, contentType) => {
+  upload: (path, body, contentType, extra) => {
     if (!getToken()) return Promise.reject(new BridgeError("not_signed_in", "Please sign in again."));
-    return http("POST", path, undefined, true, { body, type: contentType });
+    return http("POST", path, undefined, true, { body, type: contentType, headers: extra });
   },
   async forgetDevice() {
     setToken(null);

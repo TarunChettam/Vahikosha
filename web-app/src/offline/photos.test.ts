@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { flushOutbox, OutboxData, OutboxItem, PHOTO_UNREADABLE, refusalText, waitingOnRefused, withoutItemAndFollowers } from "./outbox";
 import {
-  createItemOf, photoBody, photoBytes, photoItemFor, photoPath, photoRoomProblem, PHOTO_MAX_BYTES, PHOTOS_TOTAL_MAX_BYTES, photosFor, salesTarget,
+  createItemOf, photoBody, photoBytes, photoHeaders, photoItemFor, photoPath, photoRoomProblem, PHOTO_MAX_BYTES, PHOTOS_TOTAL_MAX_BYTES, photosFor, salesTarget,
   targetStillWaiting, visitTarget, withPhoto, withReplacedDoc,
 } from "./photos";
 import { withCheckIn, withoutVisitItems } from "./visitsPack";
@@ -34,15 +34,17 @@ function fakeServer() {
   const docs = new Set<string>();
   const files = new Map<string, { target: string; size: number }>();
   const calls: string[] = [];
+  const headers = new Map<string, Record<string, string> | undefined>();
   const api = async (_m: string, _p: string, b: unknown) => {
     const id = (b as { id: string }).id;
     calls.push(`doc#${id}`);
     docs.add(id);
     return { id, label: `SO/${docs.size}`, status: "confirmed" };
   };
-  const upload = async (p: string, body: Blob, type: string) => {
+  const upload = async (p: string, body: Blob, type: string, h?: Record<string, string>) => {
     const u = new URL(p, "http://x");
     const id = u.searchParams.get("id")!;
+    headers.set(id, h);
     const target = u.searchParams.get("target_id")!;
     calls.push(`file#${id}`);
     if (type !== "image/jpeg" || !(body instanceof Blob)) throw { status: 400, message: "attach a photo" };
@@ -52,7 +54,7 @@ function fakeServer() {
     files.set(id, { target, size: body.size });
     return { id, status: "active" };
   };
-  return { docs, files, calls, api, upload };
+  return { docs, files, calls, headers, api, upload };
 }
 const net = { code: "network", message: "Cannot reach Vahikosha." };
 
@@ -71,7 +73,10 @@ describe("a photo follows the thing it belongs to", () => {
     expect(srv.files.get("ph1")).toMatchObject({ target: "d1" });
     const u = new URL(photoPath(ph), "http://x");
     expect(u.pathname).toBe("/w/ws1/attachments");
-    expect(Object.fromEntries(u.searchParams)).toEqual({ target_kind: "sales_doc", target_id: "d1", id: "ph1", file_name: "shelf.jpg", offline: "1", written_at: "2026-12-11" });
+    expect(Object.fromEntries(u.searchParams)).toEqual({ target_kind: "sales_doc", target_id: "d1", id: "ph1", offline: "1", written_at: "2026-12-11" });
+    // The name and caption go as percent-encoded headers, never in the URL.
+    expect(photoHeaders(ph)).toEqual({ "X-Vk-File-Name": "shelf.jpg" });
+    expect(srv.headers.get("ph1")).toEqual({ "X-Vk-File-Name": "shelf.jpg" });
     // Nothing about where the photo was taken travels with it.
     expect(JSON.stringify(ph)).not.toMatch(/lat|lng|location|gps/i);
   });
@@ -116,6 +121,19 @@ describe("no signal, lost answers and duplicates", () => {
     expect(r.sent).toBe(1);
     expect(srv.calls.filter((c) => c === "doc#d1")).toHaveLength(1);
     expect(st.get().outbox).toEqual([]);
+  });
+
+  it("a resend of a photo someone removed meanwhile counts as sent and is never tried again", async () => {
+    const st = memStore({ outbox: [photo([], "ph1", "d1")] });
+    const srv = fakeServer();
+    srv.docs.add("d1");
+    let tries = 0;
+    const upload = async () => (tries++, { id: "ph1", target_kind: "sales_doc", target_id: "d1", status: "removed" });
+    const r = await flushOutbox(st, srv.api, { now: () => T0, upload, photo: st.photo });
+    expect(r.sent).toBe(1);
+    expect(st.get().outbox).toEqual([]);
+    await flushOutbox(st, srv.api, { now: () => T0 + 60_000, upload, photo: st.photo });
+    expect(tries).toBe(1);
   });
 
   it("the answer was lost: the photo is sent again with the same ID and the server keeps one file", async () => {

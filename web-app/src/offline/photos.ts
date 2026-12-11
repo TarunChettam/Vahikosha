@@ -16,6 +16,7 @@
 
 import { groupByCompany, type Draft } from "../shell/pages/sales/logic";
 import { formatBytes } from "../shell/pages/attachments/image";
+import { uploadHeaders, uploadPath } from "../shell/pages/attachments/logic";
 import { indiaDate, OutboxData, OutboxItem } from "./outbox";
 
 export const PHOTO_MAX_BYTES = 5 * 1024 * 1024;
@@ -101,14 +102,17 @@ export function withPhoto(d: OutboxData, item: OutboxItem): OutboxData {
   return { ...d, outbox: [...d.outbox, item] };
 }
 
-/** POST /attachments for a photo item: the file goes as the raw body. */
+/** POST /attachments for a photo item: the file goes as the raw body; the name and caption go in
+ *  headers (photoHeaders), never in the URL. */
 export function photoPath(it: OutboxItem): string {
   const b = photoBody(it);
-  const q = new URLSearchParams({
-    target_kind: b.target_kind, target_id: b.target_id, id: it.id, file_name: b.file_name, offline: "1", written_at: b.written_at,
-  });
-  if (b.caption) q.set("caption", b.caption);
-  return `/w/${it.workspace_id}/attachments?${q.toString()}`;
+  return uploadPath(it.workspace_id, b.target_kind, b.target_id, { clientId: it.id, offline: true, writtenAt: b.written_at });
+}
+
+/** The photo's name and caption as percent-encoded headers. */
+export function photoHeaders(it: OutboxItem): Record<string, string> {
+  const b = photoBody(it);
+  return uploadHeaders(b.file_name, b.caption);
 }
 
 /** Does the thing this photo belongs to still wait in the outbox (not on the server yet)? */
