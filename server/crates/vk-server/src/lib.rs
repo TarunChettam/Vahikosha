@@ -49,6 +49,11 @@ pub fn open_state(cfg: &Config) -> anyhow_like::Result<(AppState, tls::ServerCer
     let db = db_path(&cfg.data_dir);
     std::fs::create_dir_all(db.parent().expect("db folder"))?;
     let store = Store::open(db, &db_key, StoreOptions::default())?;
+    // Phase 5d: photos from before the server took metadata out are cleaned once.
+    let cleaned = api::attachments::clean_legacy_images(&store).map_err(|e| e.to_string())?;
+    if cleaned > 0 {
+        tracing::info!(cleaned, "took photo details out of older money entry photos");
+    }
     let cert = tls::load_or_create(&cfg.data_dir, &db_key, &local_hostnames())?;
     let state = AppState::new(
         store,

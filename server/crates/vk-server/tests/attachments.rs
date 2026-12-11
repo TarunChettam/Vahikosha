@@ -584,3 +584,114 @@ async fn offline_photos_say_the_day_they_were_taken() {
     assert_eq!(st, StatusCode::NOT_FOUND);
     nothing_pushed(b);
 }
+
+#[tokio::test]
+async fn older_money_photos_lose_gps_once_at_start_up() {
+    let e = env().await;
+    let b = &e.b;
+    let (st, entry) = b
+        .post("/money/entries", &b.owner, json!({ "kind": "expense", "expense_ledger": "Fuel", "amount_paise": 100, "mode": "cash", "cash_bank_ledger": "Cash" }))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{entry}");
+    let eid = id(&entry);
+    let store = &b.h.state.0.store;
+    let owner_id: String = store.read(|c| c.query_row("SELECT created_by FROM money_entry WHERE id = ?1", [&eid], |r| r.get(0))).unwrap();
+    // Phase 3 rows as migration 20 copied them: a photo with GPS, the same photo with other GPS
+    // (one file once cleaned), and bytes that are not a real PNG.
+    let first = jpeg_with_gps(7);
+    let mut second = first.clone();
+    let at = second.windows(7).position(|w| w == b"12.3052").unwrap();
+    second[at..at + 7].copy_from_slice(b"13.9999");
+    let fake = vec![0x89u8, b'P', b'N', b'G', 1, 2, 3];
+    let org: String = store.read(|c| c.query_row("SELECT organisation_id FROM workspace WHERE id = ?1", [&b.ws], |r| r.get(0))).unwrap();
+    let sql = include_str!("../../vk-store/migrations/0021_attachment_cleaning.sql");
+    store
+        .write(|tx| {
+            for (aid, mime, bytes, at) in [("legacy-gps-0001", "image/jpeg", &first, 1_000), ("legacy-gps-0002", "image/jpeg", &second, 2_000), ("legacy-bad-0003", "image/png", &fake, 3_000)] {
+                use sha2::Digest;
+                let sha = hex::encode(sha2::Sha256::digest(bytes));
+                tx.execute(
+                    "INSERT INTO money_attachment (id, workspace_id, entry_id, file_name, mime, size_bytes, sha256, bytes, created_at, created_by)
+                     VALUES (?1, ?2, ?3, 'bill', ?4, ?5, ?6, ?7, ?8, ?9)",
+                    rusqlite::params![aid, b.ws, eid, mime, bytes.len() as i64, sha, bytes, at, owner_id],
+                )?;
+                tx.execute(
+                    "INSERT INTO attachment (id, organisation_id, workspace_id, target_kind, target_id, file_name, mime, size_bytes, sha256, bytes, created_at, created_by)
+                     VALUES (?1, ?2, ?3, 'money_entry', ?4, 'bill', ?5, ?6, ?7, ?8, ?9, ?10)",
+                    rusqlite::params![aid, org, b.ws, eid, mime, bytes.len() as i64, sha, bytes, at, owner_id],
+                )?;
+            }
+            // Migration 21's marking step.
+            let update: String = sql.split(';').map(|s| s.lines().filter(|l| !l.trim_start().starts_with("--")).collect::<Vec<_>>().join("\n")).find(|s| s.trim().starts_with("UPDATE attachment")).unwrap();
+            tx.execute_batch(update.trim())?;
+            Ok::<_, vk_store::Error>(())
+        })
+        .unwrap();
+    // A file added since Phase 5d is never touched.
+    let modern = ok_upload(b, &b.owner, &format!("target_kind=money_entry&target_id={eid}"), "image/png", png(None)).await;
+
+    assert_eq!(vk_server::api::attachments::clean_legacy_images(store).unwrap(), 2);
+    let (bytes, sha) = stored_bytes(b, "legacy-gps-0001");
+    assert!(!has(&bytes, b"Exif") && !has(&bytes, b"GPS") && has(&bytes, b"JFIF"));
+    use sha2::Digest;
+    assert_eq!(sha, hex::encode(sha2::Sha256::digest(&bytes)));
+    let row = |aid: &str| -> (i64, String, i64, Option<i64>) {
+        store
+            .read(|c| c.query_row("SELECT size_bytes, status, clean_state, width FROM attachment WHERE id = ?1", [aid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))))
+            .unwrap()
+    };
+    assert_eq!(row("legacy-gps-0001"), (bytes.len() as i64, "active".into(), 0, Some(64)));
+    let (_, status, state, _) = row("legacy-gps-0002");
+    assert_eq!((status.as_str(), state), ("removed", 0), "the same photo once cleaned is kept as removed");
+    assert_eq!(stored_bytes(b, "legacy-gps-0002").0, bytes);
+    let (size, status, state, _) = row("legacy-bad-0003");
+    assert_eq!((size, status.as_str(), state), (7, "active", 2), "an unreadable file is left as it was");
+    assert_eq!(stored_bytes(b, &id(&modern)).0, png(None));
+    let audit = audit_detail(b, "attachment.legacy_cleaned", &b.ws);
+    assert_eq!((audit["cleaned"].clone(), audit["unreadable"].clone(), audit["duplicates_removed"].clone()), (json!(2), json!(1), json!(1)));
+    let (st, served) = b.h.get_bytes(&b.p("/money/attachments/legacy-gps-0001"), &b.owner).await;
+    assert_eq!((st, served), (StatusCode::OK, bytes));
+
+    // It runs once.
+    let entries = || -> i64 { store.read(|c| c.query_row("SELECT COUNT(*) FROM audit_log WHERE action = 'attachment.legacy_cleaned'", [], |r| r.get(0))).unwrap() };
+    assert_eq!(entries(), 1);
+    assert_eq!(vk_server::api::attachments::clean_legacy_images(store).unwrap(), 0);
+    assert_eq!(entries(), 1);
+    nothing_pushed(b);
+}
+
+#[tokio::test]
+async fn people_who_remove_files_reach_visit_files_without_seeing_routes() {
+    let e = env().await;
+    let b = &e.b;
+    let (_, acct) = b.member("acct", "Ravi Accountant", "accountant").await;
+    let (_, store) = b.member("gopal", "Gopal Stores", "warehouse_staff").await;
+    let (_, viewer) = b.member("vera", "Vera Viewer", "viewer").await;
+    let (st, v) = b.post("/visits", &e.sp, json!({ "party_id": e.lakshmi, "location_status": "denied" })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (st, _) = b.get(&format!("/visits/{}", id(&v)), &acct).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "the Accountant still cannot open the visit itself");
+    let q = format!("target_kind=visit&target_id={}", id(&v));
+    let a = ok_upload(b, &e.sp, &q, "image/jpeg", jpeg_with_gps(8)).await;
+
+    let (st, l) = b.get(&format!("/attachments?{q}"), &acct).await;
+    assert_eq!(st, StatusCode::OK, "{l}");
+    assert_eq!((l["can_add"].clone(), l["can_remove"].clone()), (json!(false), json!(true)));
+    assert!(l["attachments"][0]["created_at"].is_null(), "visit times stay hidden: {l}");
+    let (st, _, _) = file(b, &b.ws, &acct, &id(&a)).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = upload(b, &acct, &q, "image/png", png(None)).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "listing and removing only, never adding");
+    let (st, r) = b.post(&format!("/attachments/{}/remove", id(&a)), &acct, json!({ "reason": "Customer's face in the photo" })).await;
+    assert_eq!(st, StatusCode::OK, "{r}");
+    assert!(r["removed_at"].is_null());
+    let (_, l) = b.get(&format!("/attachments?{q}&include_removed=1"), &acct).await;
+    assert_eq!(l["attachments"][0]["status"], "removed");
+
+    // Nobody else gets wider access: no routes.view and no attachments.delete is still 404.
+    let (st, _) = b.get(&format!("/attachments?{q}"), &store).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _) = b.post(&format!("/attachments/{}/remove", id(&a)), &viewer, json!({ "reason": "x" })).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    nothing_pushed(b);
+}

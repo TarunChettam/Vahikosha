@@ -1001,7 +1001,16 @@ fn files_for<'a>(c: &Connection, acc: &Access, rows: impl IntoIterator<Item = &'
 /// or routes.edit for it, while it is not cancelled. Times only for the person and managers.
 pub fn attachment_access(c: &Connection, ctx: &WsCtx, id: &str) -> ApiResult<super::attachments::TargetAccess> {
     let acc = Access::load(c, ctx)?;
-    let (v, sv) = visible_visit(c, &acc, id)?;
+    let (v, sv) = match visible_visit(c, &acc, id) {
+        Ok(x) => x,
+        // Owner's decision (11 Dec 2026): attachments.delete at Workspace scope lists and removes
+        // a visit's files in this business without routes.view. Never adds; times stay hidden.
+        Err(ApiError::NotFound) if ctx.perms.scope("attachments", "delete") == Some(Scope::Workspace) => {
+            let v = load_visit(c, id)?.filter(|v| v.ws == ctx.workspace_id).ok_or(ApiError::NotFound)?;
+            return Ok(super::attachments::TargetAccess { add: false, show_times: details_visible(&acc, &v) });
+        }
+        Err(e) => return Err(e),
+    };
     if v.ws != ctx.workspace_id {
         return Err(ApiError::NotFound);
     }

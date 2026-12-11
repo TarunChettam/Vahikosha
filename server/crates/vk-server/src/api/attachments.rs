@@ -617,6 +617,85 @@ pub async fn remove(
         .await
 }
 
+// ---------- cleaning Phase 3 photos (once, at start-up) ----------
+
+/// Photos copied from money_attachment (migration 20) were stored before metadata was taken out.
+/// Migration 21 marks them (clean_state 1); this cleans each one, works out its SHA-256 and size
+/// again, and writes one audit entry per business with the counts, all in one transaction per
+/// business. A photo that cannot be read is left as it was (clean_state 2) and counted. If two
+/// photos on one entry turn out to be the same once cleaned, the later one is kept as removed.
+/// Rows are never marked again, so this runs once. Returns how many photos were cleaned.
+pub fn clean_legacy_images(store: &vk_store::Store) -> ApiResult<usize> {
+    let businesses: Vec<String> = store.read(|c| {
+        c.prepare("SELECT DISTINCT workspace_id FROM attachment WHERE clean_state = 1 ORDER BY 1")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()
+    })?;
+    let mut total = 0;
+    for ws in businesses {
+        total += store.write(|tx| -> ApiResult<usize> {
+            let rows: Vec<(String, String, String, Vec<u8>)> = tx
+                .prepare("SELECT id, target_id, mime, bytes FROM attachment WHERE workspace_id = ?1 AND clean_state = 1 ORDER BY created_at, id")?
+                .query_map([&ws], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let (mut cleaned, mut unreadable, mut duplicates) = (0usize, Vec::new(), 0usize);
+            for (id, target, mime, bytes) in rows {
+                let out = match mime.as_str() {
+                    "image/jpeg" if sniff(&bytes) == Some("image/jpeg") => clean_jpeg(&bytes),
+                    "image/png" if sniff(&bytes) == Some("image/png") => clean_png(&bytes),
+                    "image/webp" if sniff(&bytes) == Some("image/webp") => clean_webp(&bytes),
+                    _ => None,
+                };
+                let Some((clean, dims)) = out.filter(|(b, _)| !b.is_empty()) else {
+                    tx.execute("UPDATE attachment SET clean_state = 2 WHERE id = ?1", [&id])?;
+                    unreadable.push(id);
+                    continue;
+                };
+                let sha = hex::encode(Sha256::digest(&clean));
+                let same: Option<String> = tx
+                    .query_row(
+                        "SELECT id FROM attachment WHERE workspace_id = ?1 AND target_kind = 'money_entry' AND target_id = ?2
+                           AND sha256 = ?3 AND status = 'active' AND id <> ?4",
+                        params![ws, target, sha, id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if same.is_some() {
+                    tx.execute(
+                        "UPDATE attachment SET status = 'removed', removed_at = ?1,
+                            remove_reason = 'Same file already attached (found while taking photo details out)'
+                         WHERE id = ?2 AND status = 'active'",
+                        params![now_ms(), id],
+                    )?;
+                    duplicates += 1;
+                }
+                tx.execute(
+                    "UPDATE attachment SET bytes = ?1, sha256 = ?2, size_bytes = ?3, width = COALESCE(width, ?4), height = COALESCE(height, ?5),
+                        clean_state = 0 WHERE id = ?6",
+                    params![clean, sha, clean.len() as i64, dims.map(|d| d.0 as i64), dims.map(|d| d.1 as i64), id],
+                )?;
+                cleaned += 1;
+            }
+            vk_store::audit::append(
+                tx,
+                &vk_store::audit::AuditEntry {
+                    workspace_id: Some(&ws),
+                    action: "attachment.legacy_cleaned",
+                    entity_type: "workspace",
+                    entity_id: Some(&ws),
+                    detail: json!({
+                        "cleaned": cleaned, "unreadable": unreadable.len(), "unreadable_ids": unreadable,
+                        "duplicates_removed": duplicates, "why": "photo details (EXIF, GPS) taken out of money entry photos from before Phase 5d",
+                    }),
+                    ..Default::default()
+                },
+            )?;
+            Ok(cleaned)
+        })?;
+    }
+    Ok(total)
+}
+
 // ---------- errors ----------
 
 /// A bad `written_at` is a 400 with its own code (like sales and visits).
