@@ -35,9 +35,9 @@
 -- taken before the upgrade (with the server stopped). By hand, after a backup:
 --   DROP TABLE attachment_blob; DROP TABLE attachment;
 --   DELETE FROM role_permission WHERE module = 'attachments';
---   DELETE FROM schema_version WHERE version = 20;
+--   DELETE FROM schema_version WHERE version = 21;
 -- That loses files added after the upgrade, and money_attachment keeps only cleaned or blanked
--- bytes once the start-up pass has run. An older server refuses a database at version 20.
+-- bytes once the start-up pass has run. An older server refuses a database at version 21.
 
 CREATE TABLE attachment (
     id               TEXT PRIMARY KEY,

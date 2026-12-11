@@ -1,4 +1,4 @@
-import { FormEvent, useState } from "react";
+import { FormEvent, useRef, useState } from "react";
 import { bridge, BridgeError } from "../../../bridge";
 import { Badge, Banner, Button, Dialog, EmptyState, Field, Loading, PasswordInput, Select, TextInput } from "../../../ui/kit";
 import { loginIdError, passwordError } from "../../../validate";
@@ -13,6 +13,8 @@ export function Users() {
   const [adding, setAdding] = useState(false);
   const [editing, setEditing] = useState<Member | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
+  // After a change the person's row may be gone, so focus moves to the result message.
+  const msgRef = useRef<HTMLDivElement>(null);
 
   if (members.error) return <Banner tone="danger">{members.error}</Banner>;
   if (!members.data) return <Loading />;
@@ -24,7 +26,7 @@ export function Users() {
         <p className="muted">{list.filter((m) => m.status === "active").length} active people in {s.workspace.name}</p>
         {s.can("users", "create") ? <Button variant="primary" icon="add" onClick={() => setAdding(true)}>Add person</Button> : null}
       </div>
-      {msg ? <Banner tone="success">{msg}</Banner> : null}
+      <div ref={msgRef} tabIndex={-1} className="focus-target">{msg ? <Banner tone="success">{msg}</Banner> : null}</div>
       {list.length === 0 ? (
         <EmptyState icon="users" title="No people yet" />
       ) : (
@@ -40,10 +42,10 @@ export function Users() {
                   <td className="mono">{m.login_id}</td>
                   <td>{m.role_name}</td>
                   <td>{m.app_code_enabled ? <Badge tone="success">On</Badge> : ["owner", "administrator"].includes(m.role_code) ? <Badge tone="warning">Not set up</Badge> : <span className="muted">—</span>}</td>
-                  <td>{m.status === "active" ? <Badge tone="success">Active</Badge> : <Badge>Removed</Badge>}</td>
+                  <td>{m.status !== "active" ? <Badge>Removed</Badge> : m.sign_in_blocked ? <Badge tone="danger">Sign-in blocked</Badge> : <Badge tone="success">Active</Badge>}</td>
                   <td className="actions">
-                    {s.can("users", "edit") && m.role_code !== "owner" && m.user_id !== s.me.user.id ? (
-                      <Button size="sm" variant="ghost" icon="edit" onClick={() => setEditing(m)}>Change</Button>
+                    {(s.can("users", "edit") || s.can("users", "delete")) && m.role_code !== "owner" && m.user_id !== s.me.user.id ? (
+                      <Button size="sm" variant="ghost" icon="edit" aria-label={`Change ${m.display_name}`} onClick={() => setEditing(m)}>Change</Button>
                     ) : null}
                   </td>
                 </tr>
@@ -53,7 +55,7 @@ export function Users() {
         </div>
       )}
       <AddPerson open={adding} roles={roles.data?.roles ?? []} onClose={() => setAdding(false)} onAdded={(name) => { setAdding(false); setMsg(`${name} was added. Give them their user ID and temporary password, and a pairing code for their device.`); void members.reload(); }} />
-      {editing ? <EditPerson member={editing} roles={roles.data?.roles ?? []} onClose={() => setEditing(null)} onSaved={() => { setEditing(null); void members.reload(); }} /> : null}
+      {editing ? <EditPerson member={editing} roles={roles.data?.roles ?? []} onClose={() => setEditing(null)} onSaved={(text) => { setEditing(null); setMsg(text); void members.reload().then(() => msgRef.current?.focus()); }} /> : null}
     </div>
   );
 }
@@ -136,64 +138,89 @@ function AddPerson({ open, roles, onClose, onAdded }: { open: boolean; roles: Ro
   );
 }
 
-function EditPerson({ member, roles, onClose, onSaved }: { member: Member; roles: Role[]; onClose: () => void; onSaved: () => void }) {
+function EditPerson({ member, roles, onClose, onSaved }: { member: Member; roles: Role[]; onClose: () => void; onSaved: (message: string) => void }) {
   const s = useSession();
   const [role, setRole] = useState(member.role_code);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [confirmRemove, setConfirmRemove] = useState(false);
+  // Only one question at a time: take them out ("remove"), or block their sign-in ("block").
+  const [confirm, setConfirm] = useState<"remove" | "block" | null>(null);
+  const isOwner = s.workspace.role_code === "owner";
+  const canDelete = s.can("users", "delete");
+  const canEdit = s.can("users", "edit");
+  const name = member.display_name;
 
-  async function save(body: Record<string, unknown>) {
+  async function send(method: "POST" | "PATCH", path: string, body: Record<string, unknown>, done: string) {
     setBusy(true);
     setError(null);
     try {
-      await bridge.api("PATCH", s.ws(`/members/${member.member_id}`), { version: member.version, ...body });
-      onSaved();
+      await bridge.api(method, s.ws(path), { version: member.version, ...body });
+      onSaved(done);
     } catch (err) {
       const be = err as BridgeError;
       setError(be.code === "conflict" ? "Someone else changed this person meanwhile. Close and open again." : be.message);
-    } finally {
       setBusy(false);
     }
   }
+  const act = (action: "revoke" | "restore" | "delete", done: string) => send("POST", `/members/${member.member_id}/${action}`, {}, done);
+  const save = (body: Record<string, unknown>, done: string) => send("PATCH", `/members/${member.member_id}`, body, done);
+
+  const cancel = <Button size="sm" onClick={() => setConfirm(null)} disabled={busy}>Cancel</Button>;
 
   return (
     <Dialog
       open
-      title={member.display_name}
+      title={name}
       onClose={onClose}
       footer={
-        member.status === "active" ? (
-          <>
-            {s.can("users", "delete") ? <Button variant="danger" icon="delete" onClick={() => setConfirmRemove(true)} disabled={busy}>Remove from business</Button> : null}
-            <span style={{ flex: 1 }} />
-            <Button onClick={onClose}>Cancel</Button>
-            <Button variant="primary" busy={busy} disabled={role === member.role_code} onClick={() => save({ role_code: role })}>Save</Button>
-          </>
-        ) : (
-          <>
-            <Button onClick={onClose}>Cancel</Button>
-            <Button variant="primary" busy={busy} onClick={() => save({ status: "active" })}>Add back</Button>
-          </>
-        )
+        <>
+          {canDelete && member.status === "active" ? <Button variant="danger" icon="delete" onClick={() => setConfirm("remove")} disabled={busy}>Remove…</Button> : null}
+          {canDelete && member.status !== "active" && isOwner ? <Button variant="danger" icon="delete" onClick={() => setConfirm("remove")} disabled={busy}>Delete…</Button> : null}
+          {isOwner && canDelete && member.sign_in_blocked ? <Button icon="approve" onClick={() => act("restore", `${name} can sign in again.`)} busy={busy}>Allow sign-in again</Button> : null}
+          {isOwner && canDelete && !member.sign_in_blocked && member.status === "active" ? <Button variant="danger" icon="lock" onClick={() => setConfirm("block")} disabled={busy}>Block sign-in</Button> : null}
+          <span style={{ flex: 1 }} />
+          <Button onClick={onClose}>Cancel</Button>
+          {member.status === "active"
+            ? canEdit ? <Button variant="primary" busy={busy} disabled={role === member.role_code} onClick={() => save({ role_code: role }, `${name}'s role was changed.`)}>Save</Button> : null
+            : canEdit ? <Button variant="primary" busy={busy} onClick={() => save({ status: "active" }, `${name} was added back.`)}>Add back</Button> : null}
+        </>
       }
     >
       {error ? <Banner tone="danger">{error}</Banner> : null}
-      {confirmRemove ? (
-        <Banner tone="warning" title={`Remove ${member.display_name}?`} action={<Button variant="danger" size="sm" busy={busy} onClick={() => save({ status: "removed" })}>Yes, remove</Button>}>
-          They will be signed out everywhere and cannot sign in to this business. Their past work stays in the records.
+      {confirm === "remove" ? (
+        <Banner tone="danger" title={member.status === "active" ? `Remove ${name}?` : `Delete ${name}?`} action={cancel}>
+          {member.status === "active" ? (
+            <div className="choice">
+              <p><strong>Remove from business:</strong> they can no longer use this business and their devices here are detached and signed out. They stay on the list as Removed, and you can add them back later.</p>
+              <Button variant="danger" size="sm" busy={busy} autoFocus onClick={() => save({ status: "removed" }, `${name} was removed from this business.`)}>Yes, remove from business</Button>
+            </div>
+          ) : null}
+          {isOwner ? (
+            <div className="choice">
+              <p><strong>Delete person:</strong> the same, and they are also taken off the Users and Devices lists. Their name stays on past entries and in the audit log. Adding the same user ID again brings them back.</p>
+              <Button variant="danger" size="sm" busy={busy} autoFocus={member.status !== "active"} onClick={() => act("delete", `${name} was deleted from this business.`)}>Yes, delete person</Button>
+            </div>
+          ) : null}
         </Banner>
       ) : null}
+      {confirm === "block" ? (
+        <Banner tone="danger" title={`Block ${name}'s sign-in?`} action={<>{cancel}<Button variant="danger" size="sm" busy={busy} autoFocus onClick={() => act("revoke", `${name}'s sign-in is blocked.`)}>Yes, block</Button></>}>
+          They are signed out on every device at once and cannot sign in to any business. They stay on the list, and you can allow their sign-in again later.
+        </Banner>
+      ) : null}
+      {member.sign_in_blocked ? <Banner tone="danger">Their sign-in is blocked: they cannot sign in.</Banner> : null}
       {member.status === "active" ? (
-        <Field label="Role" hint="A new role applies the next time they sign in.">
-          {(p) => (
-            <Select {...p} value={role} onChange={(e) => setRole(e.target.value)}>
-              {assignable(roles, s.workspace.role_code).map((r) => <option key={r.code} value={r.code}>{r.name}</option>)}
-            </Select>
-          )}
-        </Field>
+        canEdit ? (
+          <Field label="Role" hint="A new role applies the next time they sign in.">
+            {(p) => (
+              <Select {...p} value={role} onChange={(e) => setRole(e.target.value)}>
+                {assignable(roles, s.workspace.role_code).map((r) => <option key={r.code} value={r.code}>{r.name}</option>)}
+              </Select>
+            )}
+          </Field>
+        ) : null
       ) : (
-        <p>{member.display_name} was removed from this business. You can add them back with their previous role.</p>
+        <p>{name} was removed from this business. You can add them back with their previous role.</p>
       )}
     </Dialog>
   );

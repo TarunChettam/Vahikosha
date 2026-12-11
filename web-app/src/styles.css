@@ -135,7 +135,10 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .dialog-header { display: flex; justify-content: space-between; align-items: center; padding: var(--vk-space-4) var(--vk-space-5); border-bottom: var(--vk-border-thin) solid var(--vk-color-border); }
 .dialog-title { font: var(--vk-type-section-title); }
 .dialog-body { padding: var(--vk-space-5); display: grid; gap: var(--vk-space-4); max-height: 70vh; overflow: auto; }
-.dialog-footer { display: flex; justify-content: flex-end; gap: var(--vk-space-2); padding: var(--vk-space-4) var(--vk-space-5); border-top: var(--vk-border-thin) solid var(--vk-color-border); }
+.dialog-footer { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--vk-space-2); padding: var(--vk-space-4) var(--vk-space-5); border-top: var(--vk-border-thin) solid var(--vk-color-border); }
+
+/* One option inside a confirm message: what it does, then its button. */
+.choice { display: grid; gap: var(--vk-space-2); justify-items: start; margin-top: var(--vk-space-2); }
 
 /* ---------- tables ---------- */
 .table-wrap { overflow: auto; border: var(--vk-border-thin) solid var(--vk-color-border); border-radius: var(--vk-radius-md); background: var(--vk-color-surface); }
@@ -679,7 +682,7 @@ a.btn { text-decoration: none; }
   .link-btn { min-height: var(--vk-size-touch-target-min); display: inline-flex; align-items: center; }
   .check { min-height: var(--vk-size-touch-target-min); align-items: center; }
   .check input { width: 22px; height: 22px; margin: 0; }
-  .dialog-footer .btn { flex: 1; }
+  .dialog-footer .btn { flex: 1 1 auto; }
   .picked .btn, .line-changed .btn { min-height: var(--vk-size-touch-target-min); }
   .rejected summary { min-height: var(--vk-size-touch-target-min); }
 }

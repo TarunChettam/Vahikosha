@@ -731,7 +731,7 @@ pub async fn remove(
 
 // ---------- cleaning Phase 3 photos (once, at start-up) ----------
 
-/// Photos copied from money_attachment (migration 20, clean_state 1) were stored before metadata
+/// Photos copied from money_attachment (migration 21, clean_state 1) were stored before metadata
 /// was taken out. This cleans them in batches of CLEAN_BATCH, each batch its own transaction:
 /// the cleaned bytes replace the copy and the original in money_attachment, the SHA-256 and size
 /// are worked out again (clean_state 3). A photo that cannot be read is marked removed with

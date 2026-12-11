@@ -733,10 +733,10 @@ fn upgrade_from_19_copies_money_files_and_cleans_them_in_batches_across_business
         tx.commit().unwrap();
     }
 
-    // Opening it with this server runs migration 20 through migrate::run.
+    // Opening it with this server runs migrations 20 and 21 through migrate::run.
     let store = vk_store::Store::open(&path, &key, vk_store::StoreOptions::default()).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 20);
-    assert_eq!(vk_store::migrate::latest_version(), 20);
+    assert_eq!(store.schema_version().unwrap(), 21);
+    assert_eq!(vk_store::migrate::latest_version(), 21);
     let q = |sql: &str| -> i64 { store.read(|c| c.query_row(sql, [], |r| r.get(0))).unwrap() };
     assert_eq!(q("SELECT COUNT(*) FROM attachment"), 36);
     assert_eq!(q("SELECT COUNT(*) FROM attachment_blob"), 36);
