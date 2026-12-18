@@ -2,7 +2,9 @@
 // src/ui/icons.test.ts fails if the two drift apart. Import icons only through <Icon name=...>.
 
 import {
+  ArrowDown,
   ArrowLeft,
+  ArrowUp,
   BadgeCheck,
   BadgeIndianRupee,
   Ban,
@@ -72,6 +74,7 @@ import {
   RefreshCwOff,
   RotateCw,
   Route,
+  ScanText,
   ScrollText,
   Search,
   Server,
@@ -91,6 +94,8 @@ import {
   WifiOff,
   Wrench,
   X,
+  ZoomIn,
+  ZoomOut,
   type LucideIcon,
 } from "lucide-react";
 
@@ -188,6 +193,11 @@ export const ICONS = {
   "history": History,
   "upload": Upload,
   "all-companies": Layers,
+  "purchase": ScanText,
+  "zoom-in": ZoomIn,
+  "zoom-out": ZoomOut,
+  "move-up": ArrowUp,
+  "move-down": ArrowDown,
 } satisfies Record<string, LucideIcon>;
 
 export type IconName = keyof typeof ICONS;
