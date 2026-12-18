@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use vk_store::{DbKey, Store};
 
+use crate::bill_read::{BillReader, ClaudeReader};
 use crate::error::{ApiError, ApiResult};
 use crate::keys::{KeyStore, derive_subkey};
 
@@ -24,6 +25,8 @@ pub struct Inner {
     pub tally_wake: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     /// Running as the online server (behind the web proxy): setup needs the one-time setup code.
     pub online: std::sync::atomic::AtomicBool,
+    /// Reads supplier bills (Claude through the official SDK; a stand-in in tests).
+    pub bill_reader: RwLock<Arc<dyn BillReader>>,
 }
 
 impl AppState {
@@ -45,7 +48,18 @@ impl AppState {
             cert_fingerprint,
             tally_wake: Mutex::new(HashMap::new()),
             online: std::sync::atomic::AtomicBool::new(false),
+            bill_reader: RwLock::new(Arc::new(ClaudeReader)),
         }))
+    }
+
+    /// The bill reader in use.
+    pub fn bill_reader(&self) -> Arc<dyn BillReader> {
+        self.0.bill_reader.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Replace the bill reader (tests use a stand-in that never calls the network).
+    pub fn set_bill_reader(&self, reader: Arc<dyn BillReader>) {
+        *self.0.bill_reader.write().unwrap_or_else(|p| p.into_inner()) = reader;
     }
 
     /// Run blocking database work off the async runtime.

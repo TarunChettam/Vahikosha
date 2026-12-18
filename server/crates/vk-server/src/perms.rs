@@ -93,6 +93,12 @@ pub const MODULES: &[(&str, &[&str])] = &[
     // Photos and bill copies on entries, orders, dispatches, visits, parties and Tally vouchers.
     // Phase 5d. Seeing a file also needs the thing it belongs to; delete hides it (never erased).
     ("attachments", &["view", "create", "delete"]),
+    // Supplier bills scanned and read (purchase bill by scan, P1). Approve will mean "push to
+    // Tally" in P2: Owner and Accountant only, as for tally.approve.
+    (
+        "purchases",
+        &["view", "create", "edit", "delete", "approve", "export"],
+    ),
 ];
 
 pub fn is_valid(module: &str, action: &str) -> bool {
@@ -146,6 +152,7 @@ pub const ROLE_TEMPLATES: &[RoleTemplate] = &[
                             | ("licence", "manage")
                             | ("data", "manage")
                             | ("tally", "approve")
+                            | ("purchases", "approve")
                     )
                 })
                 .collect()
@@ -183,6 +190,11 @@ pub const ROLE_TEMPLATES: &[RoleTemplate] = &[
                 grant("business", &["view"], Workspace),
                 grant("audit", &["view"], Workspace),
                 grant("attachments", &["view", "create", "delete"], Workspace),
+                grant(
+                    "purchases",
+                    &["view", "create", "edit", "delete", "approve", "export"],
+                    Workspace,
+                ),
             ]
             .concat()
         },
@@ -235,6 +247,8 @@ pub const ROLE_TEMPLATES: &[RoleTemplate] = &[
                 grant("sales", &["view"], Branch),
                 grant("parties", &["view"], Branch),
                 grant("attachments", &["view", "create"], Branch),
+                // Photograph supplier bills as goods arrive; checking them is the office's job.
+                grant("purchases", &["view", "create"], Workspace),
             ]
             .concat()
         },
@@ -396,6 +410,23 @@ mod tests {
             assert!(has(code, "view") && !has(code, "create") && !has(code, "delete"), "{code}");
         }
         assert!(!has("support", "view"), "Vahikosha Support never sees customers' files");
+    }
+
+    #[test]
+    fn purchases_grants_match_the_owner_decision() {
+        let acts = |code: &str| -> Vec<&str> {
+            let t = ROLE_TEMPLATES.iter().find(|t| t.code == code).unwrap();
+            let mut v: Vec<&str> = (t.grants)().into_iter().filter(|(m, _, _)| *m == "purchases").map(|(_, a, _)| a).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(acts("owner"), ["approve", "create", "delete", "edit", "export", "view"]);
+        assert_eq!(acts("accountant"), ["approve", "create", "delete", "edit", "export", "view"]);
+        assert_eq!(acts("administrator"), ["create", "delete", "edit", "export", "view"]);
+        assert_eq!(acts("warehouse_staff"), ["create", "view"]);
+        for code in ["salesperson", "collection_executive", "service_technician", "viewer", "outside_ca", "support"] {
+            assert!(acts(code).is_empty(), "{code} gets no purchases permission");
+        }
     }
 
     #[test]
