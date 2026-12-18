@@ -6,7 +6,7 @@ import { useState } from "react";
 import { Banner, Button, Card } from "../ui/kit";
 import { newClientId } from "../shell/pages/attachments/image";
 import { PagePicker, type Page } from "../shell/pages/purchases/PagePicker";
-import { offlineProblem, sourceOf } from "../shell/pages/purchases/scan";
+import { offlineProblem, sourceOf } from "../shell/pages/purchases/scanRules";
 import { purchaseScanItems } from "./purchaseScan";
 import { savePurchaseScan, type PurchaseScanPlace } from "./store";
 

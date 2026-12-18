@@ -8,7 +8,7 @@ import { Banner, Button, Card, Field, Loading, PasswordInput, Select, TextInput 
 import { useSession } from "../../session";
 import { useLoad } from "../../useLoad";
 import { explain } from "./logic";
-import { DEFAULT_MODEL, keyProblem, settingsBody, type SettingsForm } from "./settings";
+import { DEFAULT_MODEL, keyProblem, settingsBody, type SettingsForm } from "./settingsRules";
 import type { Settings as SettingsT } from "./types";
 
 export function PurchaseSettings() {

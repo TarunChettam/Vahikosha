@@ -6,7 +6,7 @@
 import { useEffect, useRef, useState, type DragEvent } from "react";
 import { Badge, Button, Icon } from "../../../ui/kit";
 import { BILL_PAGE_MAX_SIDE, DEFAULT_LIMITS, browserPainter, formatBytes, kindOf, newClientId, prepareFile, PrepareError, type Prepared } from "../attachments/image";
-import { movePage, pageProblem, MAX_PAGES } from "./scan";
+import { movePage, pageProblem, MAX_PAGES } from "./scanRules";
 
 export type Page = { id: string; prepared: Prepared; from: "camera" | "upload" };
 

@@ -17,7 +17,7 @@ import { BillHeader, Totals } from "./BillForm";
 import { Lines } from "./Lines";
 import { billTitle, explain, headerOf, lineFlags, patchBody, readyState, splitChecks, STATUS, type Header } from "./logic";
 import { PageViewer } from "./PageViewer";
-import { MAX_PAGES } from "./scan";
+import { MAX_PAGES } from "./scanRules";
 import type { Bill, Check, Column, Line } from "./types";
 
 const POLL_MS = 3_000;

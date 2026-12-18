@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { MAX_PAGES, movePage, nextStep, NO_PROGRESS, offlineProblem, pageProblem, sourceOf } from "./scan";
-import { keyProblem, settingsBody } from "./settings";
+import { MAX_PAGES, movePage, nextStep, NO_PROGRESS, offlineProblem, pageProblem, sourceOf } from "./scanRules";
+import { keyProblem, settingsBody } from "./settingsRules";
 import type { Settings } from "./types";
 
 describe("pages of a bill", () => {

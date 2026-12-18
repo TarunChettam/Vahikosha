@@ -15,7 +15,7 @@ import { uploadFile } from "../attachments/useAttachments";
 import { explain as explainFile } from "../attachments/logic";
 import { explain, KIND_LABEL } from "./logic";
 import { PagePicker, type Page } from "./PagePicker";
-import { NO_PROGRESS, nextStep, offlineProblem, sourceOf, type Progress } from "./scan";
+import { NO_PROGRESS, nextStep, offlineProblem, sourceOf, type Progress } from "./scanRules";
 import { newClientId } from "../attachments/image";
 import type { Bill, BillKind } from "./types";
 
