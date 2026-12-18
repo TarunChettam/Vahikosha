@@ -1243,6 +1243,8 @@ fn summary_json(
         "total": b.m("total"),
         "page_count": pages,
         "checks_summary": summary_of(checks),
+        "read_error": if b.status == "read_failed" { json!(b.read_error) } else { Value::Null },
+        "discard_reason": if b.status == "discarded" { json!(b.discard_reason) } else { Value::Null },
         "created_by": person(c, Some(&b.created_by))?,
         "created_at": b.created_at,
         "version": b.version,

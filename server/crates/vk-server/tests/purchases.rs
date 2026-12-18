@@ -591,6 +591,8 @@ async fn read_check_remember_and_ready() {
         .await;
     assert_eq!(st, StatusCode::OK, "{d}");
     assert_eq!(d["discarded"]["reason"], "same bill photographed twice");
+    let (_, list) = e.get("/purchases/bills?status=discarded", &e.owner).await;
+    assert_eq!(list["bills"][0]["discard_reason"], "same bill photographed twice", "{list}");
 
     // Reopen a ready bill: back to checking.
     let (st, r2) = e
