@@ -21,6 +21,8 @@ import { MAX_PAGES } from "./scan";
 import type { Bill, Check, Column, Line } from "./types";
 
 const POLL_MS = 3_000;
+/// A reading not finished after this long may be started again (the server allows it).
+const STALE_READ_MS = 5 * 60 * 1000;
 
 export function Review({ id, onBack, onOpen }: { id: string; onBack: () => void; onOpen: (id: string) => void }) {
   const s = useSession();
@@ -76,6 +78,15 @@ export function Review({ id, onBack, onOpen }: { id: string; onBack: () => void;
       clearInterval(t);
     };
   }, [reading, path, reset]);
+
+  // A reading that has taken over five minutes: offer to start it again.
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!reading) return;
+    const t = setInterval(() => setNow(Date.now()), 15_000);
+    return () => clearInterval(t);
+  }, [reading]);
+  const stuck = reading && !!bill?.can.read && bill.read.started_at != null && now - bill.read.started_at > STALE_READ_MS;
 
   const body = bill && h ? patchBody(bill, h, lines, columns) : null;
   const dirty = !!body;
@@ -184,6 +195,12 @@ export function Review({ id, onBack, onOpen }: { id: string; onBack: () => void;
               <p className="muted">This usually takes under a minute. You can leave this screen: the bill moves to To check when it is done.</p>
               {bill.read.started_by?.name ? <p className="cell-sub">Started by {bill.read.started_by.name}{bill.read.started_at ? `, ${formatDateTime(bill.read.started_at)}` : ""}.</p> : null}
             </div>
+            {stuck ? (
+              <div className="stack-sm">
+                <p>This reading has taken more than five minutes. You can start it again.</p>
+                <div><Button size="sm" icon="refresh" busy={busy === "Starting to read"} disabled={!online || !!busy} onClick={() => void act("read", {}, "Reading again.")}>Read again</Button></div>
+              </div>
+            ) : null}
           </Card>
         </div>
       ) : (
