@@ -23,8 +23,25 @@ pub const MAX_READ_BYTES: usize = 24 * 1024 * 1024;
 
 /// The fields a printed column can mean.
 pub const FIELDS: &[&str] = &[
-    "description", "hsn", "qty", "unit", "rate", "discount", "gst_rate", "taxable", "tax", "amount", "batch", "expiry", "mrp",
-    "free_qty", "serial", "model", "colour", "size", "extra",
+    "description",
+    "hsn",
+    "qty",
+    "unit",
+    "rate",
+    "discount",
+    "gst_rate",
+    "taxable",
+    "tax",
+    "amount",
+    "batch",
+    "expiry",
+    "mrp",
+    "free_qty",
+    "serial",
+    "model",
+    "colour",
+    "size",
+    "extra",
 ];
 
 /// One page of the bill: a photo (JPEG, PNG or WebP) or a PDF.
@@ -122,10 +139,25 @@ fn nullable_string() -> Value {
 /// The JSON schema of the reply (structured outputs).
 pub fn output_schema() -> Value {
     let mut props = serde_json::Map::new();
-    props.insert("kind".into(), json!({ "type": "string", "enum": ["goods", "expense"] }));
+    props.insert(
+        "kind".into(),
+        json!({ "type": "string", "enum": ["goods", "expense"] }),
+    );
     for f in [
-        "supplier_name", "supplier_gstin", "buyer_gstin", "bill_no", "bill_date", "irn", "taxable", "cgst", "sgst", "igst", "cess",
-        "other_charges", "round_off", "total",
+        "supplier_name",
+        "supplier_gstin",
+        "buyer_gstin",
+        "bill_no",
+        "bill_date",
+        "irn",
+        "taxable",
+        "cgst",
+        "sgst",
+        "igst",
+        "cess",
+        "other_charges",
+        "round_off",
+        "total",
     ] {
         props.insert(f.into(), nullable_string());
     }
@@ -156,7 +188,10 @@ pub fn output_schema() -> Value {
             }
         }),
     );
-    props.insert("unsure_fields".into(), json!({ "type": "array", "items": { "type": "string" } }));
+    props.insert(
+        "unsure_fields".into(),
+        json!({ "type": "array", "items": { "type": "string" } }),
+    );
     let required: Vec<String> = props.keys().cloned().collect();
     json!({ "type": "object", "properties": props, "required": required, "additionalProperties": false })
 }
@@ -174,8 +209,9 @@ impl BillReader for ClaudeReader {
 
 async fn read_with_claude(req: ReadRequest) -> Result<ReadBill, ReadFailure> {
     use anthropic::types::messages::{
-        Base64ImageSourceMediaType, ContentBlock, ContentBlockParam, DocumentBlockParam, DocumentBlockParamSource, EffortLevel,
-        ImageBlockParam, ImageBlockParamSource, JsonOutputFormat, MessageCreateParams, MessageParam, OutputConfig, StopReason,
+        Base64ImageSourceMediaType, ContentBlock, ContentBlockParam, DocumentBlockParam,
+        DocumentBlockParamSource, EffortLevel, ImageBlockParam, ImageBlockParamSource,
+        JsonOutputFormat, MessageCreateParams, MessageParam, OutputConfig, StopReason,
         TextBlockParam, ThinkingConfigAdaptive,
     };
 
@@ -195,10 +231,24 @@ async fn read_with_claude(req: ReadRequest) -> Result<ReadBill, ReadFailure> {
     for p in &req.pages {
         let data = b64.encode(&p.bytes);
         let block: ContentBlockParam = match p.mime.as_str() {
-            "application/pdf" => DocumentBlockParam::new(DocumentBlockParamSource::base64(data)).into(),
-            "image/png" => ImageBlockParam::new(ImageBlockParamSource::base64(data, Base64ImageSourceMediaType::Png)).into(),
-            "image/webp" => ImageBlockParam::new(ImageBlockParamSource::base64(data, Base64ImageSourceMediaType::WebP)).into(),
-            _ => ImageBlockParam::new(ImageBlockParamSource::base64(data, Base64ImageSourceMediaType::Jpeg)).into(),
+            "application/pdf" => {
+                DocumentBlockParam::new(DocumentBlockParamSource::base64(data)).into()
+            }
+            "image/png" => ImageBlockParam::new(ImageBlockParamSource::base64(
+                data,
+                Base64ImageSourceMediaType::Png,
+            ))
+            .into(),
+            "image/webp" => ImageBlockParam::new(ImageBlockParamSource::base64(
+                data,
+                Base64ImageSourceMediaType::WebP,
+            ))
+            .into(),
+            _ => ImageBlockParam::new(ImageBlockParamSource::base64(
+                data,
+                Base64ImageSourceMediaType::Jpeg,
+            ))
+            .into(),
         };
         content.push(block);
     }
@@ -207,19 +257,37 @@ async fn read_with_claude(req: ReadRequest) -> Result<ReadBill, ReadFailure> {
     let params = MessageCreateParams::new(req.model.as_str(), [MessageParam::user(content)], 16000)
         .system(SYSTEM_PROMPT)
         .thinking(ThinkingConfigAdaptive::new())
-        .output_config(OutputConfig::new().effort(EffortLevel::Medium).format(JsonOutputFormat::new(output_schema())));
+        .output_config(
+            OutputConfig::new()
+                .effort(EffortLevel::Medium)
+                .format(JsonOutputFormat::new(output_schema())),
+        );
 
-    let message = match tokio::time::timeout(READ_TIMEOUT + Duration::from_secs(35), client.messages().create(params)).await {
-        Err(_) => return Err(ReadFailure("Reading took too long and was stopped. Try reading it again.".into())),
+    let message = match tokio::time::timeout(
+        READ_TIMEOUT + Duration::from_secs(35),
+        client.messages().create(params),
+    )
+    .await
+    {
+        Err(_) => {
+            return Err(ReadFailure(
+                "Reading took too long and was stopped. Try reading it again.".into(),
+            ));
+        }
         Ok(Err(e)) => return Err(call_failure(&e)),
         Ok(Ok(m)) => m,
     };
     match message.stop_reason {
         Some(StopReason::Refusal) => {
-            return Err(ReadFailure("Claude declined to read this bill. Enter it by hand, or try clearer photos.".into()));
+            return Err(ReadFailure(
+                "Claude declined to read this bill. Enter it by hand, or try clearer photos."
+                    .into(),
+            ));
         }
         Some(StopReason::MaxTokens) => {
-            return Err(ReadFailure("The bill has too many lines to read in one go. Enter the rest by hand.".into()));
+            return Err(ReadFailure(
+                "The bill has too many lines to read in one go. Enter the rest by hand.".into(),
+            ));
         }
         _ => {}
     }
@@ -231,7 +299,8 @@ async fn read_with_claude(req: ReadRequest) -> Result<ReadBill, ReadFailure> {
             _ => None,
         })
         .collect();
-    serde_json::from_str::<ReadBill>(&text).map_err(|_| ReadFailure("The reading came back incomplete. Try reading it again.".into()))
+    serde_json::from_str::<ReadBill>(&text)
+        .map_err(|_| ReadFailure("The reading came back incomplete. Try reading it again.".into()))
 }
 
 /// A plain message for a failed call, by kind only (an error's own text is never shown or logged,
@@ -240,17 +309,28 @@ fn call_failure(e: &anthropic::CallError) -> ReadFailure {
     use anthropic::{ApiErrorKind, CallError};
     let msg = match e {
         CallError::Api(api) => {
-            tracing::warn!(status = api.status().as_u16(), "bill reading: the Claude API returned an error");
+            tracing::warn!(
+                status = api.status().as_u16(),
+                "bill reading: the Claude API returned an error"
+            );
             match api.kind() {
                 ApiErrorKind::Authentication | ApiErrorKind::PermissionDenied => {
                     "The API key was refused. The Owner can save a new key in purchase settings."
                 }
-                ApiErrorKind::PaymentRequired => "The Claude account has no credit left. The Owner can check the account's billing.",
-                ApiErrorKind::NotFound => "The model in purchase settings was not found. The Owner can choose another model.",
-                ApiErrorKind::RateLimit | ApiErrorKind::Overloaded | ApiErrorKind::ServiceUnavailable => {
+                ApiErrorKind::PaymentRequired => {
+                    "The Claude account has no credit left. The Owner can check the account's billing."
+                }
+                ApiErrorKind::NotFound => {
+                    "The model in purchase settings was not found. The Owner can choose another model."
+                }
+                ApiErrorKind::RateLimit
+                | ApiErrorKind::Overloaded
+                | ApiErrorKind::ServiceUnavailable => {
                     "Claude is busy right now. Try reading it again in a few minutes."
                 }
-                ApiErrorKind::ContentTooLarge => "The pages are too large to read. Use smaller photos or fewer pages.",
+                ApiErrorKind::ContentTooLarge => {
+                    "The pages are too large to read. Use smaller photos or fewer pages."
+                }
                 ApiErrorKind::BadRequest | ApiErrorKind::UnprocessableEntity => {
                     "Claude could not read these pages. Check that they are clear photos or a proper PDF, then try again."
                 }
@@ -303,7 +383,9 @@ pub fn decode_einvoice_qr(text: &str) -> Option<QrInvoice> {
     if parts.next().is_some() {
         return None;
     }
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload.trim_end_matches('='))
+        .ok()?;
     let claims: Value = serde_json::from_slice(&bytes).ok()?;
     let data: Value = match &claims["data"] {
         Value::String(s) => serde_json::from_str(s).ok()?,
@@ -347,7 +429,8 @@ pub fn dmy_to_iso(s: &str) -> Option<String> {
     let (d, m, y): (u32, u32, i32) = (p[0].parse().ok()?, p[1].parse().ok()?, p[2].parse().ok()?);
     if p[0].len() == 4 {
         // Already year first.
-        let (y, m, d): (i32, u32, u32) = (p[0].parse().ok()?, p[1].parse().ok()?, p[2].parse().ok()?);
+        let (y, m, d): (i32, u32, u32) =
+            (p[0].parse().ok()?, p[1].parse().ok()?, p[2].parse().ok()?);
         return valid_ymd(y, m, d);
     }
     valid_ymd(y, m, d)
@@ -361,7 +444,9 @@ fn valid_ymd(y: i32, m: u32, d: u32) -> Option<String> {
 
 /// Find QR codes in an image and return their texts. Images that cannot be decoded give none.
 pub fn qr_texts(bytes: &[u8]) -> Vec<String> {
-    let Ok(img) = image::load_from_memory(bytes) else { return Vec::new() };
+    let Ok(img) = image::load_from_memory(bytes) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
     // Very large photos: try a smaller copy too, which finds codes the full size misses (and is
     // faster when the code is big).
@@ -418,7 +503,11 @@ pub fn parse_scaled(s: &str, digits: u32) -> Option<i64> {
         t = t[1..t.len() - 1].to_string();
     }
     let t = t.replace(['₹', ',', ' ', '\u{a0}'], "");
-    let t = t.trim_start_matches("Rs.").trim_start_matches("Rs").trim_start_matches("INR").trim();
+    let t = t
+        .trim_start_matches("Rs.")
+        .trim_start_matches("Rs")
+        .trim_start_matches("INR")
+        .trim();
     let mut t = t.to_string();
     if t.ends_with('-') {
         neg = !neg;
@@ -434,7 +523,10 @@ pub fn parse_scaled(s: &str, digits: u32) -> Option<i64> {
         Some((a, b)) => (a, b),
         None => (t.as_str(), ""),
     };
-    if (int.is_empty() && frac.is_empty()) || !int.bytes().all(|b| b.is_ascii_digit()) || !frac.bytes().all(|b| b.is_ascii_digit()) {
+    if (int.is_empty() && frac.is_empty())
+        || !int.bytes().all(|b| b.is_ascii_digit())
+        || !frac.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     if int.len() > 15 {
@@ -459,7 +551,9 @@ pub fn parse_scaled(s: &str, digits: u32) -> Option<i64> {
 /// A quantity as printed ("10", "2.5 KG", "12 Nos") -> thousandths and the unit after it.
 pub fn parse_qty(s: &str) -> (Option<i64>, Option<String>) {
     let t = s.trim();
-    let end = t.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == ',')).unwrap_or(t.len());
+    let end = t
+        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == ','))
+        .unwrap_or(t.len());
     let unit = t[end..].trim().trim_start_matches('.').trim();
     let unit = (!unit.is_empty() && unit.len() <= 30).then(|| unit.to_string());
     (parse_scaled(&t[..end], 3), unit)
@@ -493,11 +587,52 @@ mod tests {
         assert_eq!(dmy_to_iso("31/02/2026"), None);
     }
 
+    fn jwt(data: &Value) -> String {
+        let b = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let claims = json!({ "iss": "NIC", "data": data.to_string() });
+        format!(
+            "{}.{}.{}",
+            b.encode(br#"{"alg":"RS256","typ":"JWT"}"#),
+            b.encode(claims.to_string()),
+            b.encode(b"signature")
+        )
+    }
+
+    #[test]
+    fn einvoice_qr_payload_decodes() {
+        let data = json!({
+            "SellerGstin": "29abcde1234f1z5", "BuyerGstin": "27AAPFU0939F1ZV", "DocNo": "INV/0042", "DocTyp": "INV",
+            "DocDt": "05/12/2026", "TotInvVal": 23600.5, "ItemCnt": 2, "MainHsnCode": "8414", "Irn": "abc123", "IrnDt": "2026-12-05 10:00:00"
+        });
+        let q = decode_einvoice_qr(&jwt(&data)).unwrap();
+        assert_eq!(q.seller_gstin.as_deref(), Some("29ABCDE1234F1Z5"));
+        assert_eq!(q.buyer_gstin.as_deref(), Some("27AAPFU0939F1ZV"));
+        assert_eq!(q.doc_no.as_deref(), Some("INV/0042"));
+        assert_eq!(q.doc_date.as_deref(), Some("2026-12-05"));
+        assert_eq!(q.total, Some(2_360_050));
+        assert_eq!(q.item_count, Some(2));
+        assert_eq!(q.irn.as_deref(), Some("abc123"));
+        assert_eq!(q.raw["MainHsnCode"], "8414");
+        // Not an e-invoice: a UPI link, a JWT about something else, rubbish.
+        assert!(decode_einvoice_qr("upi://pay?pa=shop@bank").is_none());
+        assert!(decode_einvoice_qr(&jwt(&json!({ "hello": 1 }))).is_none());
+        assert!(decode_einvoice_qr("a.b.c").is_none());
+    }
+
     #[test]
     fn schema_lists_every_field_as_required() {
         let s = output_schema();
         assert_eq!(s["additionalProperties"], false);
-        assert_eq!(s["required"].as_array().unwrap().len(), s["properties"].as_object().unwrap().len());
-        assert_eq!(s["properties"]["columns"]["items"]["properties"]["field"]["enum"].as_array().unwrap().len(), FIELDS.len());
+        assert_eq!(
+            s["required"].as_array().unwrap().len(),
+            s["properties"].as_object().unwrap().len()
+        );
+        assert_eq!(
+            s["properties"]["columns"]["items"]["properties"]["field"]["enum"]
+                .as_array()
+                .unwrap()
+                .len(),
+            FIELDS.len()
+        );
     }
 }

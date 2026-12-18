@@ -1,5 +1,6 @@
 //! Attachments: photos and bill copies on money entries, sales documents, dispatches, visits,
-//! parties and Tally vouchers, kept in Vahikosha only.
+//! parties and Tally vouchers, kept in Vahikosha only. Also the pages of scanned supplier bills
+//! (purchase_bill, see purchases.rs).
 //!
 //! Tarun's answers (Phase 5 plan Q9 and Q10, re-explained 11 Dec 2026), binding here:
 //! - Files stay in Vahikosha and are never written into Tally. Nothing here writes to Tally.
@@ -42,7 +43,7 @@ use crate::perms::Scope;
 use crate::state::AppState;
 use crate::ws::WsCtx;
 
-pub const TARGET_KINDS: &[&str] = &["money_entry", "sales_doc", "dispatch", "visit", "tally_voucher", "party"];
+pub const TARGET_KINDS: &[&str] = &["money_entry", "sales_doc", "dispatch", "visit", "tally_voucher", "party", "purchase_bill"];
 pub const MIMES: &[&str] = &["image/jpeg", "image/png", "image/webp", "application/pdf"];
 pub const MAX_IMAGE: usize = 5 * 1024 * 1024;
 pub const MAX_PDF: usize = 10 * 1024 * 1024;
@@ -117,6 +118,7 @@ fn target_access(c: &Connection, ctx: &WsCtx, kind: &str, id: &str) -> ApiResult
         "visit" => super::routes::attachment_access(c, ctx, id),
         "party" => party_access(c, ctx, id),
         "tally_voucher" => voucher_access(c, ctx, id),
+        "purchase_bill" => super::purchases::attachment_access(c, ctx, id),
         _ => Err(ApiError::NotFound),
     }
 }

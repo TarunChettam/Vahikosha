@@ -56,6 +56,10 @@ pub fn open_state(cfg: &Config) -> anyhow_like::Result<(AppState, tls::ServerCer
     if cleaned > 0 {
         tracing::info!(cleaned, "took photo details out of older money entry photos");
     }
+    let interrupted = api::purchases::recover_interrupted_reads(&store);
+    if interrupted > 0 {
+        tracing::info!(interrupted, "marked bill readings cut off by the restart as failed");
+    }
     let cert = tls::load_or_create(&cfg.data_dir, &db_key, &local_hostnames())?;
     let state = AppState::new(
         store,
