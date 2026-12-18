@@ -9,7 +9,7 @@
 import type { BridgeError } from "../../../bridge/types";
 import { DEFAULT_LIMITS, formatBytes, kindOf, type Limits } from "./image";
 
-export type TargetKind = "money_entry" | "sales_doc" | "dispatch" | "visit" | "tally_voucher" | "party";
+export type TargetKind = "money_entry" | "sales_doc" | "dispatch" | "visit" | "tally_voucher" | "party" | "purchase_bill";
 
 export type Who = { id: string; name: string | null };
 

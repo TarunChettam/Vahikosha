@@ -20,10 +20,14 @@
 // - A photo (photos.ts) goes as the file itself (a raw body, not JSON), after the order, return
 //   request or visit it belongs to has reached the server. If the server cannot find that thing
 //   (404) while it still waits in the outbox, the photo keeps waiting: it is not refused.
+// - A supplier bill scanned with no signal (Purchases) goes in three steps, all with IDs made on
+//   the phone: the bill itself, then each page (a photo item, in page order), then "read it". The
+//   read step goes only once no page of that bill waits on the phone; while a page is refused it
+//   waits with it, so a bill is never read with a page missing unless the person removes it.
 
-export type OutboxType = "receipt" | "follow_up" | "sales_doc" | "visit" | "visit_change" | "photo";
+export type OutboxType = "receipt" | "follow_up" | "sales_doc" | "visit" | "visit_change" | "photo" | "purchase_bill" | "purchase_read";
 
-import { photoBody, photoHeaders, photoPath, PHOTO_MIME, PHOTO_TIMEOUT_MS, targetStillWaiting } from "./photos";
+import { isPhoto, photoBody, photoHeaders, photoPath, PHOTO_MIME, PHOTO_TIMEOUT_MS, targetStillWaiting } from "./photos";
 
 export type OutboxItem = {
   id: string;
@@ -75,7 +79,24 @@ export function pathFor(it: Pick<OutboxItem, "type" | "workspace_id"> & { visit_
   if (it.type === "visit") return `${ws}/visits`;
   if (it.type === "visit_change") return `${ws}/visits/${encodeURIComponent(it.visit_id ?? "")}`;
   if (it.type === "photo") return `${ws}/attachments`;
+  if (it.type === "purchase_bill") return `${ws}/purchases/bills`;
+  if (it.type === "purchase_read") return `${purchaseBillPath(it)}/read`;
   return `${ws}/sales/docs`;
+}
+
+/** The supplier bill a "read it" item is for, as a path (GET it to see whether reading started). */
+export function purchaseBillPath(it: Pick<OutboxItem, "workspace_id"> & { body?: Record<string, unknown> }): string {
+  return `/w/${it.workspace_id}/purchases/bills/${encodeURIComponent(billOfRead(it))}`;
+}
+
+/** The bill a "read it" item is for. */
+export function billOfRead(it: { body?: Record<string, unknown> }): string {
+  return String(it.body?.bill_id ?? "");
+}
+
+/** The pages of a supplier bill that still wait on the phone (sent pages have left the outbox). */
+export function pagesWaiting(items: OutboxItem[], billId: string): OutboxItem[] {
+  return items.filter((x) => isPhoto(x) && photoBody(x).target_kind === "purchase_bill" && photoBody(x).target_id === billId);
 }
 
 /** How an item is sent: a visit change changes the visit (PATCH); everything else is new. */
@@ -95,6 +116,11 @@ export function waitingOnRefused(items: OutboxItem[]): Set<string> {
   const byId = new Map(items.map((x) => [x.id, x]));
   const out = new Set<string>();
   for (const it of items) {
+    // "Read the bill" waits while one of its pages is refused (or waits on a refused item).
+    if (it.type === "purchase_read" && pagesWaiting(items, billOfRead(it)).some((p) => p.error)) {
+      out.add(it.id);
+      continue;
+    }
     const seen = new Set<string>([it.id]);
     let p = it.after ? byId.get(it.after) : undefined;
     while (p) {
@@ -154,6 +180,11 @@ export function refusalText(e: unknown, type?: OutboxType): string {
     if (err.status === 409) return "Vahikosha already has a different file with this photo's ID. Remove this photo and take it again.";
     if (err.status === 413) return "This photo is too large for Vahikosha. Remove it and take it again.";
   }
+  if (type === "purchase_bill" || type === "purchase_read") {
+    if (err.status === 404) return "Vahikosha could not find this supplier bill for you. It may have been discarded.";
+    if (err.status === 403) return "Your role cannot scan supplier bills in this company any more. Ask your Owner.";
+    if (err.status === 409) return "Vahikosha already has a different bill with this ID. Remove this one and scan the bill again.";
+  }
   if (type === "visit_change" && err.status === 403) return "Your own visit's outcome can be changed only on the day of the visit (a manager can change it up to 3 days later from a phone). Ask your manager.";
   if ((type === "visit" || type === "visit_change") && err.status === 404) return "Vahikosha could not find this party or visit for you. The party may have been given to someone else, or archived.";
   if (err.status === 404) return "Vahikosha could not find the party or a product for you. It may have been given to someone else, or removed.";
@@ -190,7 +221,7 @@ export function indiaDate(ms: number): string {
 export function requestBody(it: OutboxItem): Record<string, unknown> {
   // A visit change goes to the visit's own address; its outbox ID is the phone's, not the visit's.
   const out: Record<string, unknown> = it.type === "visit_change" ? { ...it.body, offline: true } : { ...it.body, id: it.id, offline: true };
-  if ((it.type === "sales_doc" || it.type === "visit" || it.type === "visit_change") && typeof out.written_at !== "string") out.written_at = indiaDate(it.created_at);
+  if ((it.type === "sales_doc" || it.type === "visit" || it.type === "visit_change" || it.type === "purchase_bill") && typeof out.written_at !== "string") out.written_at = indiaDate(it.created_at);
   return out;
 }
 
@@ -284,6 +315,17 @@ async function attempt(api: Api, it: OutboxItem, timeoutMs: number, opts: FlushO
       return { ok: false, err: e };
     }
   }
+  if (it.type === "purchase_read") {
+    // Reading costs money: when the server has already started reading this bill (an earlier
+    // send whose answer was lost, or someone pressed Read), that counts as sent.
+    try {
+      const bill = (await call("GET", purchaseBillPath(it))) as { read?: { started_at?: unknown } } | null;
+      if (bill?.read?.started_at) return { ok: true, answer: bill };
+      return { ok: true, answer: await call("POST", pathFor(it), {}) };
+    } catch (e) {
+      return { ok: false, err: e };
+    }
+  }
   try {
     let body = requestBody(it);
     if (it.type === "visit_change" && it.rebase) {
@@ -335,6 +377,8 @@ async function run(store: Store, api: Api, opts: FlushOptions): Promise<FlushRes
     if (it.after && fresh.outbox.some((x) => x.id === it.after)) continue;
     // A photo needs the raw-body sender; without one it waits (it is never dropped).
     if (it.type === "photo" && (!opts.upload || !opts.photo)) continue;
+    // A bill is read only once all its pages have reached the server.
+    if (it.type === "purchase_read" && pagesWaiting(fresh.outbox, billOfRead(it)).length) continue;
     const r = await attempt(api, it, timeoutMs, opts);
     if (r.ok) {
       const rec = sentRecord(it, r.answer, now());
@@ -350,7 +394,7 @@ async function run(store: Store, api: Api, opts: FlushOptions): Promise<FlushRes
       if (targetStillWaiting(cur.outbox, it)) {
         await store.update((d) => ({
           ...d,
-          outbox: d.outbox.map((x) => (x.id === it.id ? { ...x, last_problem: "Waits for the order, return request or visit it belongs to to reach Vahikosha.", after: photoBody(x).target_id } : x)),
+          outbox: d.outbox.map((x) => (x.id === it.id ? { ...x, last_problem: "Waits for the order, return request, visit or bill it belongs to to reach Vahikosha.", after: photoBody(x).target_id } : x)),
         }));
         out.held++;
         continue;

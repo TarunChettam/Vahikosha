@@ -123,14 +123,19 @@ export function browserPainter(): Painter | null {
 
 export class PrepareError extends Error {}
 
+/** Supplier bill pages (Purchases): small print needs more pixels than a shelf photo. */
+export const BILL_PAGE_MAX_SIDE = 2400;
+
 /**
- * Get a chosen file ready: a photo is shrunk to at most 1600 px and saved again as JPEG 0.82
- * (which leaves EXIF and GPS behind); a PDF goes as it is. Throws PrepareError with a plain message.
+ * Get a chosen file ready: a photo is shrunk to at most `maxSide` px (1600 unless asked) and saved
+ * again as JPEG 0.82 (which leaves EXIF and GPS behind); a PDF goes as it is. Throws PrepareError
+ * with a plain message.
  */
 export async function prepareFile(
   file: File | (Blob & { name: string }),
   limits: Limits = DEFAULT_LIMITS,
   painter: Painter | null = browserPainter(),
+  maxSide = MAX_SIDE,
 ): Promise<Prepared> {
   const k = kindOf(file.type, file.name);
   const pre = checkChosen(file, limits, 0);
@@ -147,7 +152,7 @@ export async function prepareFile(
       throw new PrepareError("This photo could not be opened. Take it again, or choose a JPEG or PNG.");
     }
     try {
-      const size = fitWithin(img.width, img.height);
+      const size = fitWithin(img.width, img.height, maxSide);
       if (!size.width) throw new PrepareError("This photo could not be opened. Take it again, or choose a JPEG or PNG.");
       let blob: Blob;
       try {

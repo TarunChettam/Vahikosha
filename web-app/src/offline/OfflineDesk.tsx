@@ -213,7 +213,7 @@ function Thumb({ id }: { id: string | null }) {
   return <span className="cat-thumb">{url ? <img src={url} alt="" /> : <Icon name="inventory" size={20} />}</span>;
 }
 
-const TYPE_WORD: Record<OutboxItem["type"], string> = { receipt: "Receipt", follow_up: "Note", sales_doc: "Order", visit: "Visit check-in", visit_change: "Visit outcome", photo: "Photo" };
+const TYPE_WORD: Record<OutboxItem["type"], string> = { receipt: "Receipt", follow_up: "Note", sales_doc: "Order", visit: "Visit check-in", visit_change: "Visit outcome", photo: "Photo", purchase_bill: "Supplier bill", purchase_read: "Read supplier bill" };
 const isVisit = (x: OutboxItem) => x.type === "visit" || x.type === "visit_change";
 const itemWord = (x: OutboxItem) => (x.type === "sales_doc" ? (x.kind === "return" ? "Return request" : "Order") : x.type === "photo" ? x.summary ?? "Photo" : TYPE_WORD[x.type]);
 
@@ -227,10 +227,11 @@ function Outbox({ data, onChange, onFix }: { data: OfflineData; onChange: () => 
   const remove = async (x: OutboxItem) => {
     const after = followers(data.outbox, x.id).slice(1).map((id) => data.outbox.find((y) => y.id === id)).filter((y): y is OutboxItem => !!y);
     const photos = after.filter(isPhoto).length;
-    const n = after.length - photos;
+    const n = after.filter((y) => y.type === "visit_change").length;
+    const pageWord = x.type === "purchase_bill" ? "page" : "photo";
     const also = [
       n ? ` The ${n} later change${n === 1 ? "" : "s"} to this visit will be removed too.` : "",
-      photos ? ` The ${photos} photo${photos === 1 ? "" : "s"} waiting with it will be removed too.` : "",
+      photos ? ` The ${photos} ${pageWord}${photos === 1 ? "" : "s"} waiting with it will be removed too.` : "",
     ].join("");
     if (!window.confirm(`Remove this ${itemWord(x).toLowerCase()} for ${x.party.name} from the phone? It has not reached Vahikosha and cannot be brought back.${also}`)) return;
     if (isVisit(x)) await removeVisitItems(x.id);
@@ -249,7 +250,7 @@ function Outbox({ data, onChange, onFix }: { data: OfflineData; onChange: () => 
                 <div className="cell-sub">
                   Written {fmt(x.created_at)}
                   {x.type === "sales_doc" ? " · number given when sent" : ""}
-                  {!x.error && held.has(x.id) ? ` · waits for the ${isPhoto(x) ? "item it belongs to" : "visit item"} above to be accepted` : !x.error && x.after && data.outbox.some((y) => y.id === x.after) ? " · will be sent after the item it belongs to" : !x.error ? " · will be sent when online" : ""}
+                  {!x.error && held.has(x.id) ? ` · waits for the ${isPhoto(x) ? "item it belongs to" : x.type === "purchase_read" ? "page" : "visit item"} above to be accepted` : !x.error && x.type === "purchase_read" ? " · the bill is read once all its pages are sent" : !x.error && x.after && data.outbox.some((y) => y.id === x.after) ? " · will be sent after the item it belongs to" : !x.error ? " · will be sent when online" : ""}
                 </div>
                 {!x.error && x.last_problem ? <div className="cell-sub">Not sent yet ({x.attempts ?? 1} tr{(x.attempts ?? 1) === 1 ? "y" : "ies"}): {x.last_problem}{x.next_at ? ` Next try after ${fmt(x.next_at)}.` : ""}</div> : null}
                 {x.error ? <div className="cell-sub" style={{ color: "var(--vk-color-danger)" }}>{x.error_code === "photo_unreadable" ? x.error : `Vahikosha did not accept it: ${x.error}`}</div> : null}

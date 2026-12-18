@@ -25,7 +25,7 @@ export const PHOTO_MIME = "image/jpeg";
 /** A photo may take a while on a weak signal; the server keeps one file per ID if it was slow. */
 export const PHOTO_TIMEOUT_MS = 5 * 60_000;
 
-export type PhotoTargetKind = "sales_doc" | "visit";
+export type PhotoTargetKind = "sales_doc" | "visit" | "purchase_bill";
 
 /** What a photo is for, as the screen and the server need it. */
 export type PhotoTarget = {
@@ -35,7 +35,7 @@ export type PhotoTarget = {
   /** The business it is filed in (a sales document: the company of its first party with lines). */
   workspace_id: string;
   party: { id: string; name: string };
-  /** "Order", "Return request", "Visit". */
+  /** "Order", "Return request", "Visit", "Supplier bill". */
   label: string;
 };
 
@@ -72,7 +72,7 @@ export function photoRoomProblem(items: OutboxItem[], size: number): string | nu
 
 /** The item a photo for this thing follows: the thing's own create item, while it waits. */
 export function createItemOf(items: OutboxItem[], targetId: string): OutboxItem | null {
-  return items.find((x) => x.id === targetId && (x.type === "sales_doc" || x.type === "visit")) ?? null;
+  return items.find((x) => x.id === targetId && (x.type === "sales_doc" || x.type === "visit" || x.type === "purchase_bill")) ?? null;
 }
 
 /** The outbox item for a photo. The day it was taken is its `written_at`. */
