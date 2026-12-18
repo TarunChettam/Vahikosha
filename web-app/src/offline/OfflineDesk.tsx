@@ -13,9 +13,10 @@ import { cleared, followers, sendMineAnyway, waitingOnRefused } from "./outbox";
 import { OfflineSales } from "./OfflineSales";
 import { OfflineVisits } from "./OfflineVisits";
 import { AddOfflinePhoto } from "./OfflinePhotos";
+import { OfflinePurchases } from "./OfflinePurchases";
 import { isPhoto, salesTarget } from "./photos";
 
-export type DeskView = "visits" | "parties" | "sales" | "catalogue";
+export type DeskView = "visits" | "parties" | "sales" | "catalogue" | "purchases";
 
 export function OfflineDesk({ onBack, backLabel, login, initialView }: { onBack?: () => void; backLabel?: string; login?: string | null; initialView?: DeskView }) {
   const [data, setData] = useState<OfflineData | null>(null);
@@ -65,6 +66,7 @@ export function OfflineDesk({ onBack, backLabel, login, initialView }: { onBack?
     pack ? { id: "parties" as const, label: "My parties", icon: "parties" as const } : null,
     sales ? { id: "sales" as const, label: "Orders and returns", icon: "sales-order" as const } : null,
     cat ? { id: "catalogue" as const, label: "Products and prices", icon: "inventory" as const } : null,
+    data.purchase_scan ? { id: "purchases" as const, label: "Supplier bills", icon: "purchase" as const } : null,
   ].filter((t) => t !== null);
   const shownView = fixing ? "sales" : tabs.some((t) => t.id === view) ? view : tabs[0]?.id ?? "parties";
   const showCatalogue = !!cat && shownView === "catalogue";
@@ -87,6 +89,8 @@ export function OfflineDesk({ onBack, backLabel, login, initialView }: { onBack?
         <OfflineSales key={fixing?.id ?? "new"} pack={sales} editing={fixing} onDone={() => (setFixing(null), void reload())} />
       ) : showCatalogue ? (
         <OfflineCatalogue cat={cat} />
+      ) : shownView === "purchases" && data.purchase_scan ? (
+        <OfflinePurchases place={data.purchase_scan} onSaved={() => void reload()} />
       ) : !pack ? (
         <EmptyState icon="offline" title="Nothing saved for offline work yet">
           <p>Open Vahikosha once while online and signed in. Your parties, their bills, your visit plan, and for orders your products and prices are then kept on this phone.</p>

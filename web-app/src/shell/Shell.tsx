@@ -15,6 +15,7 @@ import { Receivables } from "./pages/Receivables";
 import { Inventory } from "./pages/Inventory";
 import { AllCompanies } from "./pages/AllCompanies";
 import { Sales } from "./pages/sales/Sales";
+import { Purchases } from "./pages/purchases/Purchases";
 import { Dispatch } from "./pages/dispatch/Dispatch";
 import { Visits } from "./pages/visits/Visits";
 import { GlobalSearch } from "./GlobalSearch";
@@ -242,6 +243,8 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
   const salesWork = !!session?.can("sales", "create");
   // Field visits (Phase 5c): today's plan and parties on the phone, check-ins written offline.
   const visitWork = !!session?.can("routes", "view");
+  // Supplier bills (Purchases): scanned with no signal, kept on the phone until it is back.
+  const purchaseWork = !!session?.can("purchases", "create");
   const myWorkspaces = useMemo(() => me?.workspaces.map((w) => w.id) ?? null, [me]);
   const loginId = session?.me.user.login_id ?? null;
   // What waits on this phone: shown even while the offline copy is locked (counts only).
@@ -280,8 +283,14 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
       }
     };
     const refresh = async () => {
-      if (!fieldWork && !salesWork && !visitWork) return;
+      if (!fieldWork && !salesWork && !visitWork && !purchaseWork) return;
       const cur = await offline.load();
+      // Where the offline desk files bills scanned with no signal: the business open now.
+      if (purchaseWork && cur.purchase_scan?.workspace_id !== session.workspaceId) {
+        await offline.setPurchaseScan({ workspace_id: session.workspaceId, workspace_name: session.workspace.name });
+      } else if (!purchaseWork && cur.purchase_scan?.workspace_id === session.workspaceId) {
+        await offline.setPurchaseScan(null);
+      }
       if (fieldWork && packDue(cur.pack, session.workspaceId, Date.now(), 15 * 60_000)) {
         const pack = await bridge.api<Omit<offline.Pack, "workspace_id" | "workspace_name">>("GET", session.ws("/money/offline-pack"));
         await offline.setPack({ ...pack, workspace_id: session.workspaceId, workspace_name: session.workspace.name });
@@ -302,7 +311,7 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
       live = false;
       stop();
     };
-  }, [session, loginId, fieldWork, salesWork, visitWork, online, myWorkspaces, checkPending]);
+  }, [session, loginId, fieldWork, salesWork, visitWork, purchaseWork, online, myWorkspaces, checkPending]);
 
   // Anyone who sees products: keep the catalogue, small photos and the prices they may see on the
   // phone, so it opens with no signal. Refreshed every half hour while online.
@@ -450,8 +459,8 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
         <main id="main" className="content" onClick={() => menu && setMenu(false)}>
           {!online ? (
             <div className="content-banner">
-              <Banner tone="warning" title="Vahikosha not reachable" action={(fieldWork || salesWork || visitWork || catalogueWork || pending.waiting + pending.refused > 0) && !offlineDesk ? <Button size="sm" icon="offline" onClick={() => setOfflineDesk(true)}>Work offline</Button> : undefined}>
-                Check your internet connection. {fieldWork || salesWork || visitWork ? `You can still write ${[visitWork ? "visits" : null, fieldWork ? "receipts and notes" : null, salesWork ? "orders and return requests" : null].filter(Boolean).join(", ")} offline; they are sent when you are back.` : "Changes cannot be saved until it is back."}
+              <Banner tone="warning" title="Vahikosha not reachable" action={(fieldWork || salesWork || visitWork || purchaseWork || catalogueWork || pending.waiting + pending.refused > 0) && !offlineDesk ? <Button size="sm" icon="offline" onClick={() => setOfflineDesk(true)}>Work offline</Button> : undefined}>
+                Check your internet connection. {fieldWork || salesWork || visitWork || purchaseWork ? `You can still write ${[visitWork ? "visits" : null, fieldWork ? "receipts and notes" : null, salesWork ? "orders and return requests" : null, purchaseWork ? "scanned supplier bills" : null].filter(Boolean).join(", ")} offline; they are sent when you are back.` : "Changes cannot be saved until it is back."}
               </Banner>
             </div>
           ) : null}
@@ -510,6 +519,8 @@ export function Shell({ onSignedOut, onForget }: { onSignedOut: () => void; onFo
             <Inventory />
           ) : current === "sales" ? (
             <Sales />
+          ) : current === "purchases" ? (
+            <Purchases />
           ) : current === "dispatch" ? (
             <Dispatch />
           ) : current === "routes" ? (
