@@ -37,6 +37,12 @@ rust_xlsxwriter = { version = "0.105", default-features = false }
 calamine = "0.39"
 ttf-parser = "0.25"
 flate2 = "1.1"
+# The Claude API SDK, for reading purchase bills. No default features: TLS through rustls with the
+# ring provider the server already installs (keeps aws-lc-sys, which needs NASM on Windows, out).
+anthropic = { version = "0.2.0", default-features = false, features = ["rustls-no-provider"] }
+# Pure-Rust image decoding and QR reading for e-invoice QR codes on bill photos.
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+rqrr = "0.11.0"
 
 [dev-dependencies]
 vk-connector = { path = "../vk-connector" }
@@ -44,6 +50,7 @@ http-body-util = "0.1.5"
 serde_json = "1.0.154"
 tempfile = "3.27.0"
 tower = { version = "0.5.3", features = ["util"] }
+qrcode = { version = "0.15.0", default-features = false }
 
 [target."cfg(windows)".dependencies]
 windows-service = "0.7"

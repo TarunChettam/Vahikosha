@@ -255,3 +255,60 @@ fn backup_is_a_verified_encrypted_copy_that_never_overwrites() {
     std::fs::write(&bad, bytes).unwrap();
     assert!(vk_store::verify_file(&bad, &key(7)).is_err());
 }
+
+/// Upgrade 22 rebuilds the attachment table (to allow purchase bill pages) with foreign keys off:
+/// every file and its bytes stay, links between tables are still enforced afterwards, and the
+/// built-in roles of existing businesses get the purchases permissions.
+#[test]
+fn purchases_upgrade_keeps_files_and_foreign_keys() {
+    let mut c = rusqlite::Connection::open_in_memory().unwrap();
+    c.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+    migrate::run_to(&mut c, 21).unwrap();
+    c.execute_batch(
+        "INSERT INTO organisation (id, name, created_at, updated_at) VALUES ('o1', 'Org', 0, 0);
+         INSERT INTO workspace (id, organisation_id, name, created_at, updated_at) VALUES ('w1', 'o1', 'Biz', 0, 0);
+         INSERT INTO app_user (id, login_id, display_name, password_hash, created_at, updated_at) VALUES ('u1', 'owner', 'O', 'x', 0, 0);
+         INSERT INTO role (id, workspace_id, code, name, is_system, created_at, updated_at) VALUES
+            ('r-owner', 'w1', 'owner', 'Owner', 1, 0, 0), ('r-admin', 'w1', 'administrator', 'Admin', 1, 0, 0),
+            ('r-wh', 'w1', 'warehouse_staff', 'Warehouse', 1, 0, 0), ('r-sales', 'w1', 'salesperson', 'Sales', 1, 0, 0);
+         INSERT INTO attachment (id, organisation_id, workspace_id, target_kind, target_id, file_name, mime, size_bytes, sha256, created_at, created_by)
+            VALUES ('a1', 'o1', 'w1', 'party', 'p1', 'x.pdf', 'application/pdf', 3, printf('%064d', 1), 5, 'u1');
+         INSERT INTO attachment_blob (attachment_id, bytes) VALUES ('a1', x'010203');",
+    )
+    .unwrap();
+    assert_eq!(migrate::run(&mut c).unwrap(), vec![22]);
+    let fk: i64 = c.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
+    assert_eq!(fk, 1, "foreign keys are on again after the upgrade");
+    let (kind, bytes): (String, Vec<u8>) = c
+        .query_row("SELECT a.target_kind, b.bytes FROM attachment a JOIN attachment_blob b ON b.attachment_id = a.id WHERE a.id = 'a1'", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!((kind.as_str(), bytes.as_slice()), ("party", &[1u8, 2, 3][..]));
+    c.execute(
+        "INSERT INTO attachment (id, organisation_id, workspace_id, target_kind, target_id, file_name, mime, size_bytes, sha256, created_at, created_by)
+         VALUES ('a2', 'o1', 'w1', 'purchase_bill', 'b1', 'p.jpg', 'image/jpeg', 3, printf('%064d', 2), 6, 'u1')",
+        [],
+    )
+    .unwrap();
+    assert!(c.execute("INSERT INTO attachment_blob (attachment_id, bytes) VALUES ('nope', x'00')", []).is_err(), "blob needs its file");
+    assert!(c.execute("DELETE FROM attachment WHERE id = 'a1'", []).is_err(), "a file with bytes cannot vanish");
+    let n: i64 = c.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 0);
+    let grants = |role: &str| -> Vec<String> {
+        c.prepare("SELECT action FROM role_permission WHERE role_id = ?1 AND module = 'purchases' ORDER BY action")
+            .unwrap()
+            .query_map([role], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    assert_eq!(grants("r-owner"), ["approve", "create", "delete", "edit", "export", "view"]);
+    assert_eq!(grants("r-admin"), ["create", "delete", "edit", "export", "view"]);
+    assert_eq!(grants("r-wh"), ["create", "view"]);
+    let wh_view: String = c
+        .query_row("SELECT scope FROM role_permission WHERE role_id = 'r-wh' AND module = 'purchases' AND action = 'view'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(wh_view, "own", "warehouse staff see only the bills they scanned");
+    assert!(grants("r-sales").is_empty());
+}

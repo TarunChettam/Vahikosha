@@ -10,6 +10,7 @@
 
 import { Api, flushOutbox, FlushResult, OutboxItem, SentItem, Upload, withItem, withoutItemAndFollowers } from "./outbox";
 import { isPhoto, PHOTO_MIME, withPhoto, withReplacedDoc } from "./photos";
+import { withPurchaseScan } from "./purchaseScan";
 import type { SalesPack } from "./salesPack";
 import { CheckIn, LocalVisit, OutcomeChange, prunedVisits, VisitsPack, withCheckIn, withOutcomeChange, withoutVisitItems } from "./visitsPack";
 import { createSignal } from "./sync";
@@ -57,7 +58,10 @@ export type OfflineData = {
   my_visits?: LocalVisit[];
   /** The latest version the server gave for each visit made or changed on this phone. */
   visit_versions?: Record<string, number>;
+  /** Supplier bills: the company they are scanned into with no signal (purchases.create). */
+  purchase_scan?: PurchaseScanPlace | null;
 };
+export type PurchaseScanPlace = { workspace_id: string; workspace_name: string };
 
 type Meta = { salt: number[]; iv: number[]; check: number[] };
 type Blob_ = { iv: number[]; data: number[] };
@@ -412,6 +416,28 @@ export function savePhoto(item: OutboxItem, bytes: Blob): Promise<OfflineData> {
     },
   );
 }
+
+/** Save a supplier bill scanned with no signal: the bill, its pages (bytes sealed one by one) and
+ *  the "read it" step, all in one transaction. Throws, saving nothing, when a page does not fit. */
+export function savePurchaseScan(items: OutboxItem[], pages: Record<string, Blob>): Promise<OfflineData> {
+  return update(
+    (d) => withPurchaseScan(d, items) as OfflineData,
+    async (d, login, key) => {
+      const ops: Op[] = [];
+      for (const it of items) {
+        const bytes = pages[it.id];
+        if (it.type !== "photo" || !bytes || !d.outbox.some((x) => x.id === it.id)) continue;
+        const iv = crypto.getRandomValues(new Uint8Array(12));
+        const data = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, await bytes.arrayBuffer());
+        ops.push({ key: photoKey(login, it.id), value: { iv: [...iv], data } satisfies SealedBytes });
+      }
+      return ops;
+    },
+  );
+}
+
+/** Where a person with purchases.create scans bills offline (set while online). */
+export const setPurchaseScan = (purchase_scan: PurchaseScanPlace | null) => update((d) => ({ ...d, purchase_scan }));
 
 /** A photo's bytes, or null when they are not on this phone or cannot be opened. */
 export async function getPhoto(id: string): Promise<Blob | null> {

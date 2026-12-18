@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  DEFAULT_LIMITS, JPEG_QUALITY, MAX_SIDE, PrepareError, checkChosen, checkPrepared, fitWithin, formatBytes, isValidClientId, jpegName, kindOf,
+  BILL_PAGE_MAX_SIDE, DEFAULT_LIMITS, JPEG_QUALITY, MAX_SIDE, PrepareError, checkChosen, checkPrepared, fitWithin, formatBytes, isValidClientId, jpegName, kindOf,
   newClientId, prepareFile, type Painter,
 } from "./image";
 
@@ -84,6 +84,12 @@ describe("prepareFile", () => {
     expect(out.name).toBe("IMG_2041.jpg");
     expect([out.width, out.height]).toEqual([1600, 1200]);
     expect(f.closed()).toBe(1);
+  });
+  it("keeps more pixels for a supplier bill page when asked", async () => {
+    const f = fakePainter(4032, 3024);
+    const out = await prepareFile(file("bill.jpg", "image/jpeg", 3 * MB), DEFAULT_LIMITS, f.p, BILL_PAGE_MAX_SIDE);
+    expect(f.calls).toEqual([{ width: 2400, height: 1800, quality: JPEG_QUALITY }]);
+    expect([out.width, out.height]).toEqual([2400, 1800]);
   });
   it("re-encodes even a small JPEG, so its metadata never goes as it was", async () => {
     const f = fakePainter(640, 480);

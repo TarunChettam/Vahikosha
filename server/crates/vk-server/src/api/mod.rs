@@ -16,6 +16,7 @@ pub mod parties;
 pub mod products;
 pub mod prices;
 pub mod money;
+pub mod purchases;
 pub mod push;
 pub mod receivables;
 pub mod routes;
@@ -221,6 +222,11 @@ pub fn router(state: AppState) -> Router {
         .route("/visits/{id}/cancel", post(routes::cancel_visit))
         .route("/parties/{id}/visits", get(routes::party_visits))
         .route("/parties/{id}/location", post(routes::set_party_location))
+        // Purchase bills by scan (P1): scan, read and check. Nothing here writes to Tally.
+        .route("/purchases/settings", get(purchases::get_settings).put(purchases::put_settings))
+        .route("/purchases/bills", get(purchases::list_bills).post(purchases::create_bill))
+        .route("/purchases/bills/{id}", get(purchases::get_bill).patch(purchases::update_bill))
+        .route("/purchases/bills/{id}/{action}", post(purchases::bill_action))
         // Attachments (Phase 5d): photos and bill copies, kept in Vahikosha only, never in Tally.
         // Uploads are raw bytes up to 10 MB (PDF) plus a little room; this route only.
         .route(

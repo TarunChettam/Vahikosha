@@ -100,6 +100,11 @@
     "price-check": "badge-indian-rupee",
     "history": "history",
     "upload": "upload",
-    "all-companies": "layers"
+    "all-companies": "layers",
+    "purchase": "scan-text",
+    "zoom-in": "zoom-in",
+    "zoom-out": "zoom-out",
+    "move-up": "arrow-up",
+    "move-down": "arrow-down"
   }
 }

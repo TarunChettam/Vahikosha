@@ -123,7 +123,17 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "attachments",
         sql: include_str!("../migrations/0021_attachments.sql"),
     },
+    Migration {
+        version: 22,
+        name: "purchases",
+        sql: include_str!("../migrations/0022_purchases.sql"),
+    },
 ];
+
+/// Migrations that rebuild a table other tables point at (to change a CHECK). They run with
+/// foreign keys off, as SQLite documents for this, and `PRAGMA foreign_key_check` must find
+/// nothing before they commit.
+const FOREIGN_KEYS_OFF: &[i64] = &[22];
 
 pub fn latest_version() -> i64 {
     MIGRATIONS.last().map(|m| m.version).unwrap_or(0)
@@ -135,6 +145,11 @@ fn checksum(sql: &str) -> String {
 
 /// Bring the schema up to date. Returns the versions that were applied now.
 pub fn run(conn: &mut Connection) -> Result<Vec<i64>> {
+    run_to(conn, latest_version())
+}
+
+/// Apply migrations up to and including `max_version` (tests build older databases with it).
+pub fn run_to(conn: &mut Connection, max_version: i64) -> Result<Vec<i64>> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_version (
             version     INTEGER PRIMARY KEY,
@@ -155,7 +170,7 @@ pub fn run(conn: &mut Connection) -> Result<Vec<i64>> {
     }
 
     let mut applied = Vec::new();
-    for m in MIGRATIONS {
+    for m in MIGRATIONS.iter().filter(|m| m.version <= max_version) {
         let sum = checksum(m.sql);
         let existing: Option<String> = conn
             .query_row(
@@ -173,19 +188,42 @@ pub fn run(conn: &mut Connection) -> Result<Vec<i64>> {
                 });
             }
             None => {
-                let tx =
-                    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                tx.execute_batch(m.sql)?;
-                tx.execute(
-                    "INSERT INTO schema_version (version, name, checksum, applied_at) VALUES (?1, ?2, ?3, ?4)",
-                    params![m.version, m.name, sum, now_ms()],
-                )?;
-                tx.commit()?;
+                let fk_off = FOREIGN_KEYS_OFF.contains(&m.version);
+                if fk_off {
+                    // Only takes effect outside a transaction.
+                    conn.execute_batch("PRAGMA foreign_keys = OFF")?;
+                }
+                let done = apply(conn, m, &sum, fk_off);
+                if fk_off {
+                    conn.execute_batch("PRAGMA foreign_keys = ON")?;
+                }
+                done?;
                 applied.push(m.version);
             }
         }
     }
     Ok(applied)
+}
+
+fn apply(conn: &mut Connection, m: &Migration, sum: &str, check_keys: bool) -> Result<()> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute_batch(m.sql)?;
+    if check_keys {
+        let broken: i64 =
+            tx.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
+        if broken > 0 {
+            return Err(Error::Integrity(format!(
+                "upgrade {} ({}) would leave {broken} broken links between tables",
+                m.version, m.name
+            )));
+        }
+    }
+    tx.execute(
+        "INSERT INTO schema_version (version, name, checksum, applied_at) VALUES (?1, ?2, ?3, ?4)",
+        params![m.version, m.name, sum, now_ms()],
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// The upgrade step that merges links of the same PC into one (also run by tests on fixtures).
