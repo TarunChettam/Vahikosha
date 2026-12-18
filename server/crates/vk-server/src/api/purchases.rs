@@ -2140,37 +2140,26 @@ async fn run_read(state: AppState, id: String, seq: i64, actor: Actor) {
         .await
         .ok()
         .flatten();
-    let total: usize = pages.iter().map(|p| p.bytes.len()).sum();
     let (ai, model): (Result<Option<ReadBill>, ReadFailure>, Option<String>) = match st.api_key {
         Some(key) if st.reading_enabled => {
-            if total > bill_read::MAX_READ_BYTES {
-                (
-                    Err(ReadFailure(
-                        "The pages are too large to read together. Use fewer or smaller pages."
-                            .into(),
-                    )),
-                    Some(st.model),
-                )
-            } else {
-                let reader = state.bill_reader();
-                let req = ReadRequest {
-                    api_key: key,
-                    model: st.model.clone(),
-                    pages,
-                };
-                let res = match tokio::time::timeout(
-                    bill_read::READ_TIMEOUT + std::time::Duration::from_secs(60),
-                    reader.read(req),
-                )
-                .await
-                {
-                    Ok(r) => r.map(Some),
-                    Err(_) => Err(ReadFailure(
-                        "Reading took too long and was stopped. Try reading it again.".into(),
-                    )),
-                };
-                (res, Some(st.model))
-            }
+            let reader = state.bill_reader();
+            let req = ReadRequest {
+                api_key: key,
+                model: st.model.clone(),
+                pages,
+            };
+            let res = match tokio::time::timeout(
+                bill_read::READ_TIMEOUT + std::time::Duration::from_secs(60),
+                reader.read(req),
+            )
+            .await
+            {
+                Ok(r) => r.map(Some),
+                Err(_) => Err(ReadFailure(
+                    "Reading took too long and was stopped. Try reading it again.".into(),
+                )),
+            };
+            (res, Some(st.model))
         }
         _ => (Ok(None), None),
     };

@@ -18,8 +18,12 @@ use serde_json::{Value, json};
 /// How long one reading may take before it fails with a plain message.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(120);
 pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
-/// Largest pages sent for reading: images (base64 grows them by a third) and PDFs.
-pub const MAX_READ_BYTES: usize = 24 * 1024 * 1024;
+/// Largest pages sent for reading together (base64 grows them by a third; the API takes 32 MB).
+pub const MAX_READ_BYTES: usize = 20 * 1024 * 1024;
+/// Photos larger than this (long edge, pixels) or heavier than SHRINK_BYTES are made smaller
+/// before reading: the API refuses very large images, and bills stay legible at this size.
+pub const SHRINK_EDGE: u32 = 2400;
+pub const SHRINK_BYTES: usize = 3_500_000;
 
 /// The fields a printed column can mean.
 pub const FIELDS: &[&str] = &[
@@ -226,9 +230,22 @@ async fn read_with_claude(req: ReadRequest) -> Result<ReadBill, ReadFailure> {
         .build()
         .map_err(|_| ReadFailure("The saved API key could not be used. The Owner can save it again in purchase settings.".into()))?;
 
+    let pages = tokio::task::spawn_blocking(move || {
+        req.pages
+            .into_iter()
+            .map(shrink_for_reading)
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|_| ReadFailure("The pages could not be prepared for reading. Try again.".into()))?;
+    if pages.iter().map(|p| p.bytes.len()).sum::<usize>() > MAX_READ_BYTES {
+        return Err(ReadFailure(
+            "The pages are too large to read together. Use fewer or smaller pages.".into(),
+        ));
+    }
     let b64 = base64::engine::general_purpose::STANDARD;
     let mut content: Vec<ContentBlockParam> = Vec::new();
-    for p in &req.pages {
+    for p in &pages {
         let data = b64.encode(&p.bytes);
         let block: ContentBlockParam = match p.mime.as_str() {
             "application/pdf" => {
@@ -351,6 +368,39 @@ fn call_failure(e: &anthropic::CallError) -> ReadFailure {
         }
     };
     ReadFailure(msg.into())
+}
+
+/// A photo too large for reading, made smaller (JPEG, long edge SHRINK_EDGE). PDFs and photos
+/// that are small enough, or cannot be decoded, are sent as they are.
+pub fn shrink_for_reading(p: Page) -> Page {
+    if !p.mime.starts_with("image/") {
+        return p;
+    }
+    let Ok(img) = image::load_from_memory(&p.bytes) else {
+        return p;
+    };
+    let (w, h) = (img.width(), img.height());
+    if w.max(h) <= SHRINK_EDGE && p.bytes.len() <= SHRINK_BYTES {
+        return p;
+    }
+    let img = if w.max(h) > SHRINK_EDGE {
+        img.resize(
+            SHRINK_EDGE,
+            SHRINK_EDGE,
+            image::imageops::FilterType::Triangle,
+        )
+    } else {
+        img
+    };
+    let mut out = Vec::new();
+    let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85);
+    match img.to_rgb8().write_with_encoder(enc) {
+        Ok(()) => Page {
+            mime: "image/jpeg".into(),
+            bytes: out,
+        },
+        Err(_) => p,
+    }
 }
 
 // ---------- the e-invoice QR code ----------
@@ -617,6 +667,25 @@ mod tests {
         assert!(decode_einvoice_qr("upi://pay?pa=shop@bank").is_none());
         assert!(decode_einvoice_qr(&jwt(&json!({ "hello": 1 }))).is_none());
         assert!(decode_einvoice_qr("a.b.c").is_none());
+    }
+
+    #[test]
+    fn large_photos_are_made_smaller_for_reading() {
+        let big = image::RgbImage::from_pixel(3000, 1000, image::Rgb([200, 200, 200]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        big.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let p = shrink_for_reading(Page {
+            mime: "image/png".into(),
+            bytes: png.into_inner(),
+        });
+        assert_eq!(p.mime, "image/jpeg");
+        let back = image::load_from_memory(&p.bytes).unwrap();
+        assert_eq!((back.width(), back.height()), (2400, 800));
+        let pdf = shrink_for_reading(Page {
+            mime: "application/pdf".into(),
+            bytes: b"%PDF-1.7".to_vec(),
+        });
+        assert_eq!(pdf.bytes, b"%PDF-1.7");
     }
 
     #[test]
