@@ -569,6 +569,10 @@ async fn read_check_remember_and_ready() {
         code_of(&d, "block").contains(&"duplicate".to_string()),
         "{d}"
     );
+    // The copy already marked ready keeps its place: only the later copy is flagged.
+    let (_, first) = e.get(&format!("/purchases/bills/{id}"), &e.owner).await;
+    assert_eq!(first["status"], "ready");
+    assert!(!code_of(&first, "block").contains(&"duplicate".to_string()), "{first}");
     // Discarding needs a reason; afterwards the bill is kept, marked discarded.
     let (st, _) = e
         .post(

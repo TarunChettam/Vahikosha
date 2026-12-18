@@ -867,7 +867,13 @@ fn checks(c: &Connection, acc: &Access, b: &Bill, lines: &[Line]) -> rusqlite::R
             "Enter the bill date.".into(),
         ));
     }
-    if let Some((other, status)) = duplicate_of(c, b)? {
+    // A bill already marked ready keeps its place; the later copy carries the duplicate block.
+    let dup = if matches!(b.status.as_str(), "ready" | "discarded") {
+        None
+    } else {
+        duplicate_of(c, b)?
+    };
+    if let Some((other, status)) = dup {
         // Named only to someone who may see the other bill.
         let shown = load_bill(c, &other)?.is_some_and(|o| acc.sees(&o));
         let mut v = check(
