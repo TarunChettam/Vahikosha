@@ -22,6 +22,10 @@ export type BillSummary = {
   created_by: Who;
   created_at: number;
   version: number;
+  /** Not sent by the list today; shown when the server includes it (see listState). */
+  read_error?: string | null;
+  /** Not sent by the list today; shown when the server includes it (see listState). */
+  discard_reason?: string | null;
 };
 
 export type BillList = { bills: BillSummary[]; can_create: boolean; reading_available: boolean };

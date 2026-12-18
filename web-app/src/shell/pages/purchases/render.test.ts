@@ -35,6 +35,13 @@ describe("lines table", () => {
     expect(html).toContain("Other (kept as printed)");
     expect(html).toContain("Add line");
   });
+  it("keeps the PC table dense (one-word hints with the sentence for screen readers) and the description full width on a phone card", () => {
+    const html = renderToStaticMarkup(createElement(Lines, { kind: "goods", lines: [l], columns: cols, ws: "ws1", editable: true, flags: new Map(), onChange: () => undefined }));
+    expect(html).toContain("pb-item-compact");
+    expect(html).toContain('title="Remembered for this supplier"');
+    expect(html).toContain("pb-line-wide");
+    expect(html).toContain("pb-col-description");
+  });
   it("offers the usual columns and an expense ledger when the bill had none, read-only when not editable", () => {
     const html = renderToStaticMarkup(createElement(Lines, { kind: "expense", lines: [], columns: [], ws: null, editable: false, flags: new Map(), onChange: () => undefined }));
     expect(html).toContain("Tally expense ledger");

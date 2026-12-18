@@ -9,7 +9,7 @@ import { Badge, Banner, Button, EmptyState, Loading, PageHeader, Tabs } from "..
 import { dmy, rupees } from "../../../ui/money";
 import { useSession } from "../../session";
 import { useLoad } from "../../useLoad";
-import { STATUS, TABS } from "./logic";
+import { listState, TABS } from "./logic";
 import { Review } from "./Review";
 import { Scan } from "./Scan";
 import { PurchaseSettings } from "./Settings";
@@ -42,7 +42,7 @@ export function Purchases() {
   const canCreate = s.can("purchases", "create");
   const tabs: { id: Tab; label: string }[] = [...TABS.map(({ id, label }) => ({ id, label })), ...(owner ? [{ id: "settings" as const, label: "Settings" }] : [])];
   return (
-    <div className="page">
+    <div className="page pb-screen pb-list">
       <PageHeader
         title="Purchase bills"
         subtitle="Scan a supplier's bill, check what was read, and mark it ready. Nothing is written to Tally yet."
@@ -128,7 +128,11 @@ function BillsTab({ status, onOpen, onScan, onReading }: { status: Status; onOpe
   );
 }
 
-function ChecksBadges({ c }: { c: BillSummary["checks_summary"] }) {
+/** The bill's state badge (Reading, Could not read, Discarded), else the counts of its checks. */
+function ListBadges({ b }: { b: BillSummary }) {
+  const st = listState(b);
+  if (st.badge) return <Badge tone={st.badge[1]}>{st.badge[0]}</Badge>;
+  const c = b.checks_summary;
   if (!c.block && !c.warn) return <Badge tone="success">OK</Badge>;
   return (
     <span className="badge-stack">
@@ -138,7 +142,8 @@ function ChecksBadges({ c }: { c: BillSummary["checks_summary"] }) {
   );
 }
 
-const supplierOf = (b: BillSummary) => b.supplier_ledger ?? b.supplier_name ?? (b.status === "reading" ? "Being read…" : "Not read yet");
+const supplierOf = (b: BillSummary) => listState(b).supplier;
+const cardMeta = (b: BillSummary) => [b.bill_no ? `Bill ${b.bill_no}` : null, b.bill_date ? dmy(b.bill_date) : null, b.company?.name].filter(Boolean).join(" · ");
 const when = (ms: number) => new Intl.DateTimeFormat("en-IN", { dateStyle: "medium", timeStyle: "short" }).format(ms);
 
 /** A dense table on a PC, cards on a phone. */
@@ -157,12 +162,16 @@ function BillRows({ bills, onOpen }: { bills: BillSummary[]; onOpen: (id: string
               <tr key={b.id} className="row-link" tabIndex={0} role="link" aria-label={`Open bill ${b.bill_no ?? ""} from ${supplierOf(b)}`}
                 onClick={() => onOpen(b.id)} onKeyDown={(k) => (k.key === "Enter" || k.key === " ") && (k.preventDefault(), onOpen(b.id))}>
                 <td>{b.company?.name ?? <span className="muted">Not found yet</span>}</td>
-                <td><div className="cell-main">{supplierOf(b)}</div>{b.supplier_gstin ? <div className="cell-sub mono">{b.supplier_gstin}</div> : null}</td>
+                <td>
+                  <div className="cell-main">{supplierOf(b)}</div>
+                  {b.supplier_gstin ? <div className="cell-sub mono">{b.supplier_gstin}</div> : null}
+                  {listState(b).note ? <div className="cell-sub pb-list-note">{listState(b).note}</div> : null}
+                </td>
                 <td className="mono">{b.bill_no ?? "—"}</td>
                 <td className="num">{dmy(b.bill_date)}</td>
                 <td className="num num-col">{b.total != null ? rupees(b.total) : "—"}</td>
                 <td className="num num-col">{b.page_count}</td>
-                <td>{b.status === "reading" ? <Badge tone="info">{STATUS.reading[0]}</Badge> : <ChecksBadges c={b.checks_summary} />}</td>
+                <td><ListBadges b={b} /></td>
                 <td><div>{b.created_by.name ?? "—"}</div><div className="cell-sub">{when(b.created_at)}</div></td>
               </tr>
             ))}
@@ -177,9 +186,10 @@ function BillRows({ bills, onOpen }: { bills: BillSummary[]; onOpen: (id: string
                 <span className="cell-main">{supplierOf(b)}</span>
                 <span className="num cell-main">{b.total != null ? `₹${rupees(b.total)}` : ""}</span>
               </span>
-              <span className="cell-sub">{[b.bill_no ? `Bill ${b.bill_no}` : null, b.bill_date ? dmy(b.bill_date) : null, b.company?.name].filter(Boolean).join(" · ") || "Not read yet"}</span>
+              {cardMeta(b) ? <span className="cell-sub">{cardMeta(b)}</span> : null}
+              {listState(b).note ? <span className="cell-sub pb-list-note">{listState(b).note}</span> : null}
               <span className="cell-sub">{b.page_count} page{b.page_count === 1 ? "" : "s"} · {b.created_by.name ?? "—"}, {when(b.created_at)}</span>
-              <span className="badge-stack">{b.status === "reading" ? <Badge tone="info">{STATUS.reading[0]}</Badge> : <ChecksBadges c={b.checks_summary} />}</span>
+              <span className="badge-stack"><ListBadges b={b} /></span>
             </button>
           </li>
         ))}

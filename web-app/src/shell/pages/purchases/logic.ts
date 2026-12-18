@@ -8,7 +8,7 @@
 import type { BridgeError } from "../../../bridge/types";
 import { percent, rupees } from "../../../ui/money";
 import { sentence } from "../attachments/logic";
-import type { Bill, BillKind, Check, Column, Field, Line, Status } from "./types";
+import type { Bill, BillKind, BillSummary, Check, Column, Field, Line, Status } from "./types";
 
 // ---------- labels ----------
 
@@ -28,6 +28,26 @@ export const TABS: { id: Status; label: string; empty: string }[] = [
   { id: "read_failed", label: "Could not read", empty: "Every bill was read." },
   { id: "discarded", label: "Discarded", empty: "No bill was discarded." },
 ];
+
+/** How a bill shows in the list: the supplier text, a short note under it, and the badge (null:
+ *  the counts of checks). A bill that could not be read or was discarded never shows "OK": its
+ *  checks do not matter until it is read or reopened. */
+export function listState(b: Pick<BillSummary, "status" | "supplier_ledger" | "supplier_name" | "read_error" | "discard_reason">): {
+  supplier: string; note: string | null; badge: [string, "neutral" | "success" | "warning" | "danger" | "info"] | null;
+} {
+  const named = b.supplier_ledger ?? b.supplier_name;
+  const reason = (t: string | null | undefined) => (t?.trim() ? t.trim() : null);
+  switch (b.status) {
+    case "reading":
+      return { supplier: named ?? "Being read…", note: null, badge: STATUS.reading };
+    case "read_failed":
+      return { supplier: named ?? "Could not read", note: reason(b.read_error) ?? "The pages could not be read. Open it to read again or type it in.", badge: STATUS.read_failed };
+    case "discarded":
+      return { supplier: named ?? "Not read", note: reason(b.discard_reason) ? `Why: ${reason(b.discard_reason)}` : "Open it to see who discarded it and why.", badge: STATUS.discarded };
+    default:
+      return { supplier: named ?? "Not read yet", note: null, badge: null };
+  }
+}
 
 export const KIND_LABEL: Record<BillKind, string> = { goods: "Goods", expense: "Expense" };
 

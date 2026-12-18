@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   cellText, closeEnough, emptyLine, expectedTotal, explain, fromQr, headerOf, lineFlags, lineSum, listNos, parseMoney, parsePercent, parseQty,
-  parseScaled, patchBody, qtyText, readyState, remapColumn, renumber, setCell, splitChecks,
+  listState, parseScaled, patchBody, qtyText, readyState, remapColumn, renumber, setCell, splitChecks,
 } from "./logic";
 import type { Bill, Column, Line } from "./types";
 
@@ -227,5 +227,24 @@ describe("errors in plain words", () => {
     expect(explain({ code: "needs_check", status: 409, message: "tick it" }).text).toBe("Tick it.");
     expect(explain({ code: "network" }).reload).toBe(false);
     expect(explain({ code: "owner_only", status: 403 }).text).toMatch(/Owner/);
+  });
+});
+
+describe("how a bill shows in the list", () => {
+  const sum = { supplier_ledger: null, supplier_name: null } as const;
+  it("never shows OK for a bill that could not be read or was discarded", () => {
+    expect(listState({ ...sum, status: "read_failed" }).badge).toEqual(["Could not read", "danger"]);
+    expect(listState({ ...sum, status: "read_failed" }).supplier).toBe("Could not read");
+    expect(listState({ ...sum, status: "discarded" }).badge).toEqual(["Discarded", "neutral"]);
+    expect(listState({ ...sum, status: "to_check" }).badge).toBeNull();
+    expect(listState({ ...sum, status: "reading" }).supplier).toBe("Being read…");
+  });
+  it("says why when the server sends the reason, and a neutral note when it does not", () => {
+    expect(listState({ ...sum, status: "read_failed", read_error: "The pages were blank." }).note).toBe("The pages were blank.");
+    expect(listState({ ...sum, status: "read_failed" }).note).toMatch(/could not be read/);
+    expect(listState({ ...sum, status: "discarded", discard_reason: " Scanned twice " }).note).toBe("Why: Scanned twice");
+    expect(listState({ ...sum, status: "discarded", discard_reason: null }).note).toMatch(/see who discarded it and why/);
+    expect(listState({ ...sum, supplier_name: "Fan House", status: "discarded" }).supplier).toBe("Fan House");
+    expect(listState({ ...sum, status: "to_check" }).note).toBeNull();
   });
 });

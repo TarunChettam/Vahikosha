@@ -130,7 +130,7 @@ export function Review({ id, onBack, onOpen }: { id: string; onBack: () => void;
 
   if (loadError && !bill) {
     return (
-      <div className="page">
+      <div className="page pb-screen">
         <PageHeader title="Supplier bill" actions={<Button icon="back" onClick={onBack}>Back to bills</Button>} />
         <Banner tone="danger" title="Could not open the bill" action={<Button size="sm" icon="refresh" onClick={() => void load()}>Try again</Button>}>{loadError}</Banner>
       </div>
@@ -146,7 +146,7 @@ export function Review({ id, onBack, onOpen }: { id: string; onBack: () => void;
   const set = (p: Partial<Header>) => setH((x) => (x ? { ...x, ...p } : x));
 
   return (
-    <div className="page pb-review-page">
+    <div className="page pb-screen pb-review-page">
       <PageHeader
         title={billTitle(bill)}
         subtitle={[bill.company?.name ?? "Company not found yet", bill.bill_date ? dmy(bill.bill_date) : null, bill.total != null ? `₹${rupees(bill.total)}` : null].filter(Boolean).join(" · ")}
@@ -180,6 +180,18 @@ export function Review({ id, onBack, onOpen }: { id: string; onBack: () => void;
           By {bill.discarded?.by.name ?? "someone"}{bill.discarded ? `, ${formatDateTime(bill.discarded.at)}` : ""}{bill.discarded?.reason ? `: ${bill.discarded.reason}` : ""}. Kept in history.
         </Banner>
       ) : null}
+      {bill.status === "to_check" && blocks.length ? (
+        <Banner tone="danger" title="Must be fixed before it can be marked ready">
+          <ul className="reason-list pb-top-blocks">
+            {blocks.map((c, i) => (
+              <li key={`${c.code}-${i}`}>
+                {c.message}
+                {c.code === "duplicate" && c.other_bill_id ? <> <Button size="sm" variant="ghost" onClick={() => leave(() => onOpen(c.other_bill_id!))}>Open the other bill</Button></> : null}
+              </li>
+            ))}
+          </ul>
+        </Banner>
+      ) : null}
       {notes.length ? (
         <Banner tone="warning" title="Check these after changing a column" action={<Button size="sm" variant="ghost" onClick={() => setNotes([])}>Close</Button>}>
           <ul className="reason-list">{notes.map((n, i) => <li key={i}>{n}</li>)}</ul>
@@ -187,9 +199,9 @@ export function Review({ id, onBack, onOpen }: { id: string; onBack: () => void;
       ) : null}
 
       {reading ? (
-        <div className="pb-review">
+        <div className="pb-review"><div className="pb-top">
           <div className="pb-left"><PageViewer files={bill.files} /></div>
-          <Card title="Reading the bill…">
+          <div className="pb-a-bill"><Card title="Reading the bill…">
             <div className="stack-sm" role="status">
               <Loading label="Reading the bill" />
               <p className="muted">This usually takes under a minute. You can leave this screen: the bill moves to To check when it is done.</p>
@@ -201,24 +213,35 @@ export function Review({ id, onBack, onOpen }: { id: string; onBack: () => void;
                 <div><Button size="sm" icon="refresh" busy={busy === "Starting to read"} disabled={!online || !!busy} onClick={() => void act("read", {}, "Reading again.")}>Read again</Button></div>
               </div>
             ) : null}
-          </Card>
-        </div>
+          </Card></div>
+        </div></div>
       ) : (
         <div className="pb-review">
-          <div className="pb-left">
-            <PageViewer files={bill.files} />
-            {bill.can.add_pages && online ? <AddPage bill={bill} onAdded={() => void load()} /> : null}
+          {/* PC: pages beside the bill and its totals, then the lines across the full width.
+              Narrower screens: one column, the lines before the totals. */}
+          <div className="pb-top">
+            <div className="pb-left">
+              <PageViewer files={bill.files} />
+              {bill.can.add_pages && online ? <AddPage bill={bill} onAdded={() => void load()} /> : null}
+            </div>
+            <div className="pb-a-bill">
+              <Card title="Bill">
+                <BillHeader bill={bill} h={h} set={set} editable={editable}
+                  onCompany={(ws) => {
+                    set({ workspace_id: ws });
+                    if (!bill || !h) return;
+                    const b = patchBody(bill, { ...h, workspace_id: ws }, lines, columns);
+                    if (b) void run("Saving", () => bridge.api<Bill>("PATCH", path, b), "Company saved. The supplier ledger and stock items are looked for in it.");
+                  }} />
+              </Card>
+            </div>
+            <div className="pb-a-totals">
+              <Card title="Totals">
+                <Totals bill={bill} h={h} lines={lines} set={set} editable={editable} />
+              </Card>
+            </div>
           </div>
-          <div className="pb-right stack">
-            <Card title="Bill">
-              <BillHeader bill={bill} h={h} set={set} editable={editable}
-                onCompany={(ws) => {
-                  set({ workspace_id: ws });
-                  if (!bill || !h) return;
-                  const b = patchBody(bill, { ...h, workspace_id: ws }, lines, columns);
-                  if (b) void run("Saving", () => bridge.api<Bill>("PATCH", path, b), "Company saved. The supplier ledger and stock items are looked for in it.");
-                }} />
-            </Card>
+          <div className="pb-a-lines">
             <Card title={`Lines (${lines.length})`}>
               <Lines kind={h.kind} lines={lines} columns={columns} ws={h.workspace_id} editable={editable} flags={flags}
                 onChange={(l, c, n) => {
@@ -227,9 +250,8 @@ export function Review({ id, onBack, onOpen }: { id: string; onBack: () => void;
                   if (n?.length) setNotes(n);
                 }} />
             </Card>
-            <Card title="Totals">
-              <Totals bill={bill} h={h} lines={lines} set={set} editable={editable} />
-            </Card>
+          </div>
+          <div className="pb-a-checks stack">
             <Checks bill={bill} blocks={blocks} warns={warns} dirty={dirty} onOpen={(other) => leave(() => onOpen(other))} />
             {warns.length && bill.can.ready && bill.status === "to_check" ? (
               bill.checked ? (

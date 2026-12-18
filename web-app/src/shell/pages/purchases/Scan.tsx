@@ -96,14 +96,14 @@ export function Scan({ readingAvailable, onCancel, onOpen }: { readingAvailable:
 
   if (saved != null) {
     return (
-      <div className="page">
+      <div className="page pb-screen">
         <PageHeader title="Bill saved on this phone" />
         <Banner tone="success" title={`${saved} page${saved === 1 ? "" : "s"} kept on this phone`}>
           They are locked with your password and sent to Vahikosha when the phone is back online; the bill is read after its last page arrives. You can see it under Work offline, Waiting to be sent.
         </Banner>
         <div className="filters">
           <Button variant="primary" icon="camera" onClick={another}>Scan another bill</Button>
-          <Button onClick={onCancel}>Back to bills</Button>
+          <Button icon="back" onClick={onCancel}>Back to bills</Button>
         </div>
       </div>
     );
@@ -112,7 +112,7 @@ export function Scan({ readingAvailable, onCancel, onOpen }: { readingAvailable:
   const started = progress.created || progress.sent.length > 0;
   const canOffline = pages.length > 0 && !offlineProblem(pages);
   return (
-    <div className="page pb-scan">
+    <div className="page pb-screen pb-scan">
       <PageHeader title="Scan a supplier bill" subtitle="Photograph each page in order, or add the bill's PDF. Nothing is written to Tally."
         actions={<Button icon="back" onClick={onCancel} disabled={!!busy}>Back to bills</Button>} />
       {readingAvailable === false ? (
