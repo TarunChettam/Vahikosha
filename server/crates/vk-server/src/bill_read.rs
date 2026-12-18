@@ -24,6 +24,27 @@ pub const MAX_READ_BYTES: usize = 20 * 1024 * 1024;
 /// before reading: the API refuses very large images, and bills stay legible at this size.
 pub const SHRINK_EDGE: u32 = 2400;
 pub const SHRINK_BYTES: usize = 3_500_000;
+/// Largest picture decoded (each side, pixels) and the most memory one decode may take. Larger
+/// pictures are not decoded at all (no QR search, sent for reading as they are).
+pub const MAX_DECODE_EDGE: u32 = 10_000;
+pub const MAX_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
+/// Readings that run at the same time; more wait their turn.
+pub const READS_AT_ONCE: usize = 2;
+pub static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(READS_AT_ONCE);
+
+/// Decode a picture within MAX_DECODE_EDGE and MAX_DECODE_ALLOC (a small file can claim a huge
+/// picture). None when it cannot be decoded or is too large.
+pub fn decode_image(bytes: &[u8]) -> Option<image::DynamicImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_EDGE);
+    limits.max_image_height = Some(MAX_DECODE_EDGE);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    reader.limits(limits);
+    reader.decode().ok()
+}
 
 /// The fields a printed column can mean.
 pub const FIELDS: &[&str] = &[
@@ -376,7 +397,7 @@ pub fn shrink_for_reading(p: Page) -> Page {
     if !p.mime.starts_with("image/") {
         return p;
     }
-    let Ok(img) = image::load_from_memory(&p.bytes) else {
+    let Some(img) = decode_image(&p.bytes) else {
         return p;
     };
     let (w, h) = (img.width(), img.height());
@@ -494,7 +515,7 @@ fn valid_ymd(y: i32, m: u32, d: u32) -> Option<String> {
 
 /// Find QR codes in an image and return their texts. Images that cannot be decoded give none.
 pub fn qr_texts(bytes: &[u8]) -> Vec<String> {
-    let Ok(img) = image::load_from_memory(bytes) else {
+    let Some(img) = decode_image(bytes) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -686,6 +707,26 @@ mod tests {
             bytes: b"%PDF-1.7".to_vec(),
         });
         assert_eq!(pdf.bytes, b"%PDF-1.7");
+    }
+
+    #[test]
+    fn pictures_beyond_the_limits_are_not_decoded() {
+        let png = |w: u32, h: u32| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::GrayImage::from_pixel(w, h, image::Luma([255]))
+                .write_to(&mut out, image::ImageFormat::Png)
+                .unwrap();
+            out.into_inner()
+        };
+        assert!(decode_image(&png(MAX_DECODE_EDGE, 1)).is_some());
+        let wide = png(MAX_DECODE_EDGE + 1, 1);
+        assert!(decode_image(&wide).is_none(), "too wide: never decoded");
+        assert!(qr_texts(&wide).is_empty());
+        let p = shrink_for_reading(Page {
+            mime: "image/png".into(),
+            bytes: wide.clone(),
+        });
+        assert_eq!(p.bytes, wide, "sent as it is, not decoded");
     }
 
     #[test]

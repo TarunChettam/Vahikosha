@@ -306,5 +306,9 @@ fn purchases_upgrade_keeps_files_and_foreign_keys() {
     assert_eq!(grants("r-owner"), ["approve", "create", "delete", "edit", "export", "view"]);
     assert_eq!(grants("r-admin"), ["create", "delete", "edit", "export", "view"]);
     assert_eq!(grants("r-wh"), ["create", "view"]);
+    let wh_view: String = c
+        .query_row("SELECT scope FROM role_permission WHERE role_id = 'r-wh' AND module = 'purchases' AND action = 'view'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(wh_view, "own", "warehouse staff see only the bills they scanned");
     assert!(grants("r-sales").is_empty());
 }

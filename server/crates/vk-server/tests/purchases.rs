@@ -28,6 +28,8 @@ const SUPPLIER: &str = "29ABCDE1234F1ZW";
 struct FakeReader {
     answer: Mutex<Option<Result<ReadBill, ReadFailure>>>,
     seen: Mutex<Vec<(String, String, usize)>>,
+    /// When set, a reading waits for a permit here before answering.
+    hold: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
 }
 
 impl FakeReader {
@@ -48,7 +50,13 @@ impl BillReader for FakeReader {
             .unwrap()
             .clone()
             .unwrap_or_else(|| Err(ReadFailure("no answer set".into())));
-        Box::pin(async move { a })
+        let hold = self.hold.lock().unwrap().clone();
+        Box::pin(async move {
+            if let Some(h) = hold {
+                let _ = h.acquire().await;
+            }
+            a
+        })
     }
 }
 
@@ -232,8 +240,12 @@ fn plain_png(shade: u8) -> Vec<u8> {
 }
 
 fn einvoice_jwt(doc_no: &str, date: &str, total: f64) -> String {
+    einvoice_jwt_to(BUYER, doc_no, date, total)
+}
+
+fn einvoice_jwt_to(buyer: &str, doc_no: &str, date: &str, total: f64) -> String {
     let b = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    let data = json!({ "SellerGstin": SUPPLIER, "BuyerGstin": BUYER, "DocNo": doc_no, "DocTyp": "INV", "DocDt": date,
+    let data = json!({ "SellerGstin": SUPPLIER, "BuyerGstin": buyer, "DocNo": doc_no, "DocTyp": "INV", "DocDt": date,
         "TotInvVal": total, "ItemCnt": 2, "MainHsnCode": "8414", "Irn": "f00dfeed", "IrnDt": "2026-12-05 10:00:00" });
     let claims = json!({ "iss": "NIC", "data": data.to_string() });
     format!(
@@ -872,18 +884,31 @@ async fn who_may_do_what() {
     assert_eq!(s["can_change"], false);
     assert!(!s.to_string().contains("TESTKEY"));
 
-    // Another warehouse person sees the bill (Workspace scope) but may not change someone else's.
+    // Another warehouse person sees only the bills they scanned (Own scope): not this one.
     let (_, wh2) =
         e.h.phone_user(&e.owner, &e.ws, "kiran", "Kiran", "warehouse_staff")
             .await;
-    let (st, v2) = e.get(&format!("/purchases/bills/{id}"), &wh2).await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(v2["can"]["edit"], false);
+    let (st, _) = e.get(&format!("/purchases/bills/{id}"), &wh2).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
     let (st, _) = e
         .patch(
             &format!("/purchases/bills/{id}"),
             &wh2,
-            json!({ "version": v2["version"], "notes": "x" }),
+            json!({ "version": v["version"], "notes": "x" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, l2) = e.get("/purchases/bills", &wh2).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(l2["bills"].as_array().unwrap().is_empty(), "{l2}");
+    let (_, l1) = e.get("/purchases/bills", &wh).await;
+    assert_eq!(l1["bills"].as_array().unwrap().len(), 1, "{l1}");
+    // Only someone who may mark a bill ready may tick "I checked".
+    let (st, _) = e
+        .patch(
+            &format!("/purchases/bills/{id}"),
+            &wh,
+            json!({ "version": v["version"], "checked": true }),
         )
         .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
@@ -1007,4 +1032,410 @@ async fn reading_twice_while_reading_starts_once() {
     let v = e.read(&e.owner, &id).await;
     assert_eq!(v["status"], "to_check");
     assert_eq!(e.reader.seen.lock().unwrap().len(), 1);
+}
+
+const OTHER_BUYER: &str = "27AAACV1234K1ZE"; // the second company, Vamana Enterprises
+
+/// A second company of the same organisation, with its own Tally copy (a ledger for the same
+/// supplier, a godown and a stock item that must never be shown to people outside it).
+async fn second_company(e: &Env) -> String {
+    let (st, w) =
+        e.h.post(
+            "/workspaces",
+            Some(&e.owner),
+            json!({ "name": "Vamana Enterprises", "gstin": OTHER_BUYER, "state_code": "27" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{w}");
+    let b = w["id"].as_str().unwrap().to_string();
+    e.h.state
+        .0
+        .store
+        .write(|tx| -> Result<(), vk_store::Error> {
+            tx.execute(
+                "INSERT INTO tally_ledger (workspace_id, guid, name, parent, master_id, alter_id, gstin, synced_at)
+                 VALUES (?1, 'bl1', 'Vamana Secret Creditor', 'Sundry Creditors', 1, 1, ?2, 0)",
+                rusqlite::params![b, SUPPLIER],
+            )?;
+            tx.execute(
+                "INSERT INTO tally_stock_item (workspace_id, guid, name, master_id, alter_id, synced_at) VALUES (?1, 'bs1', 'Ceiling Fan 1200mm', 3, 3, 0)",
+                [&b],
+            )?;
+            tx.execute(
+                "INSERT INTO tally_master (workspace_id, kind, guid, name, master_id, alter_id, synced_at) VALUES (?1, 'godown', 'bg1', 'Vamana Secret Godown', 4, 4, 0)",
+                [&b],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    b
+}
+
+#[tokio::test]
+async fn a_bill_for_a_company_the_scanner_is_not_in_stays_without_it() {
+    let e = Env::new().await;
+    let other = second_company(&e).await;
+    let (_, wh) =
+        e.h.phone_user(&e.owner, &e.ws, "gopal", "Gopal", "warehouse_staff")
+            .await;
+    // A warehouse person of Demo Traders scans a bill whose QR code names the other company.
+    let id = e.new_bill(&wh, "bill-x-000001").await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let img = qr_png(&einvoice_jwt_to(
+        OTHER_BUYER,
+        "INV/0099",
+        "05/12/2026",
+        23600.0,
+    ));
+    let (st, v) = e.upload(&wh, &id, "image/png", img).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let v = e.read(&wh, &id).await;
+    assert_eq!(v["status"], "to_check", "{v}");
+    assert_eq!(v["company"], Value::Null, "not filed in the other company");
+    assert_eq!(v["buyer_gstin"], OTHER_BUYER, "the buyer GSTIN is kept");
+    let blocks = code_of(&v, "block");
+    assert!(blocks.contains(&"company_not_allowed".to_string()), "{v}");
+    assert!(blocks.contains(&"missing_company".to_string()), "{v}");
+    assert_eq!(v["supplier_ledger"], Value::Null);
+    assert_eq!(v["godowns"], json!([]));
+    let text = v.to_string();
+    for secret in ["Vamana", other.as_str()] {
+        assert!(!text.contains(secret), "{secret} in {v}");
+    }
+    assert_eq!(
+        e.count("SELECT COUNT(*) FROM purchase_bill WHERE workspace_id IS NOT NULL"),
+        0
+    );
+    let (_, list) = e.get("/purchases/bills", &wh).await;
+    assert!(!list.to_string().contains("Vamana"), "{list}");
+    // The warehouse person cannot file it there by hand either.
+    let (st, x) = e
+        .patch(
+            &format!("/purchases/bills/{id}"),
+            &wh,
+            json!({ "version": v["version"], "workspace_id": other }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{x}");
+
+    // The Owner is in both companies: no such block for them, and they may file it there.
+    let (st, o) = e.get(&format!("/purchases/bills/{id}"), &e.owner).await;
+    assert_eq!(st, StatusCode::OK, "{o}");
+    assert!(
+        !code_of(&o, "block").contains(&"company_not_allowed".to_string()),
+        "{o}"
+    );
+    let (st, o) = e
+        .patch(
+            &format!("/purchases/bills/{id}"),
+            &e.owner,
+            json!({ "version": o["version"], "workspace_id": other }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{o}");
+    assert_eq!(o["supplier_ledger"], "Vamana Secret Creditor");
+    assert_eq!(o["godowns"], json!(["Vamana Secret Godown"]));
+    // Now in a company the warehouse person is not in: they still see their bill, view-only,
+    // without that company's Tally masters.
+    let (st, w) = e.get(&format!("/purchases/bills/{id}"), &wh).await;
+    assert_eq!(st, StatusCode::OK, "{w}");
+    assert_eq!(w["view_only"], true);
+    for k in ["edit", "read", "add_pages", "ready", "discard"] {
+        assert_eq!(w["can"][k], false, "{k}: {w}");
+    }
+    assert_eq!(w["supplier_ledger"], Value::Null);
+    assert_eq!(w["godowns"], json!([]));
+    assert!(!w.to_string().contains("Secret"), "{w}");
+    let (st, _) = e
+        .patch(
+            &format!("/purchases/bills/{id}"),
+            &wh,
+            json!({ "version": w["version"], "godown": "Vamana Secret Godown" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    e.nothing_pushed();
+}
+
+#[tokio::test]
+async fn typing_another_companys_buyer_gstin_is_refused() {
+    let e = Env::new().await;
+    second_company(&e).await;
+    let (_, wh) =
+        e.h.phone_user(&e.owner, &e.ws, "gopal", "Gopal", "warehouse_staff")
+            .await;
+    let v = e.new_bill(&wh, "bill-y-000001").await;
+    let id = v["id"].as_str().unwrap();
+    let (st, x) = e
+        .patch(
+            &format!("/purchases/bills/{id}"),
+            &wh,
+            json!({ "version": v["version"], "buyer_gstin": OTHER_BUYER }),
+        )
+        .await;
+    assert_eq!(
+        (st, x["error"].as_str()),
+        (StatusCode::FORBIDDEN, Some("company_not_allowed")),
+        "{x}"
+    );
+    let (_, b) = e.get(&format!("/purchases/bills/{id}"), &wh).await;
+    assert_eq!(b["buyer_gstin"], Value::Null, "nothing was saved");
+}
+
+#[tokio::test]
+async fn a_bill_discarded_while_being_read_ignores_the_late_result() {
+    let e = Env::new().await;
+    e.enable_reading().await;
+    e.reader.set(Ok(reading("SF/6001", "23,600.00")));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *e.reader.hold.lock().unwrap() = Some(gate.clone());
+    let id = e.new_bill(&e.owner, "bill-d-000001").await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    e.upload(&e.owner, &id, "image/png", plain_png(40)).await;
+    let (st, v) = e
+        .post(&format!("/purchases/bills/{id}/read"), &e.owner, json!({}))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    for _ in 0..400 {
+        if !e.reader.seen.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        e.reader.seen.lock().unwrap().len(),
+        1,
+        "the reader was asked"
+    );
+    let (st, d) = e
+        .post(
+            &format!("/purchases/bills/{id}/discard"),
+            &e.owner,
+            json!({ "reason": "wrong bill" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{d}");
+    gate.add_permits(1);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (_, v) = e.get(&format!("/purchases/bills/{id}"), &e.owner).await;
+    assert_eq!(v["status"], "discarded", "{v}");
+    assert_eq!(v["bill_no"], Value::Null, "the late reading was not saved");
+    assert_eq!(v["lines"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        e.count("SELECT COUNT(*) FROM audit_log WHERE action = 'purchase.read'"),
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_reading_stuck_for_over_five_minutes_can_be_started_again() {
+    let e = Env::new().await;
+    e.enable_reading().await;
+    e.reader.set(Ok(reading("SF/7001", "23,600.00")));
+    let id = e.new_bill(&e.owner, "bill-s-000001").await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    e.upload(&e.owner, &id, "image/png", plain_png(45)).await;
+    let six_min_ago = vk_store::clock::now_ms() - 6 * 60 * 1000;
+    e.h.state
+        .0
+        .store
+        .write(|tx| -> Result<usize, vk_store::Error> {
+            Ok(tx.execute(
+                "UPDATE purchase_bill SET status = 'reading', read_seq = 3, read_started_at = ?2 WHERE id = ?1",
+                rusqlite::params![id, six_min_ago],
+            )?)
+        })
+        .unwrap();
+    let (_, v) = e.get(&format!("/purchases/bills/{id}"), &e.owner).await;
+    assert_eq!(v["can"]["read"], true);
+    let v = e.read(&e.owner, &id).await;
+    assert_eq!(v["status"], "to_check", "{v}");
+    assert_eq!(v["bill_no"], "SF/7001");
+    assert_eq!(e.reader.seen.lock().unwrap().len(), 1);
+    assert_eq!(
+        e.count("SELECT read_seq FROM purchase_bill WHERE id = 'bill-s-000001'"),
+        4
+    );
+}
+
+#[tokio::test]
+async fn ready_with_the_tick_needs_the_version() {
+    let e = Env::new().await;
+    let id = e.new_bill(&e.owner, "bill-v-000001").await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, x) = e
+        .post(
+            &format!("/purchases/bills/{id}/ready"),
+            &e.owner,
+            json!({ "checked": true }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{x}");
+}
+
+#[tokio::test]
+async fn a_cell_that_is_not_a_number_is_kept_as_printed_and_marked() {
+    let e = Env::new().await;
+    e.enable_reading().await;
+    let mut r = reading("SF/8001", "23,600.00");
+    r.lines[0].cells[2] = s("1,5OO.OO");
+    e.reader.set(Ok(r));
+    let id = e.new_bill(&e.owner, "bill-n-000001").await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    e.upload(&e.owner, &id, "image/png", plain_png(46)).await;
+    let v = e.read(&e.owner, &id).await;
+    let l = &v["lines"][0];
+    assert_eq!(l["rate"], Value::Null, "{l}");
+    assert_eq!(l["unsure"], json!(["rate"]), "{l}");
+    assert_eq!(l["extra"]["rate (as printed)"], "1,5OO.OO", "{l}");
+    assert!(code_of(&v, "warn").contains(&"unsure".to_string()));
+}
+
+#[tokio::test]
+async fn header_changes_are_audited_with_before_and_after() {
+    let e = Env::new().await;
+    e.enable_reading().await;
+    e.reader.set(Ok(reading("SF/9001", "23,600.00")));
+    let id = e.new_bill(&e.owner, "bill-h-000001").await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    e.upload(&e.owner, &id, "image/png", plain_png(47)).await;
+    let v = e.read(&e.owner, &id).await;
+    // The ledger and godown the person clears stay cleared (not filled in again).
+    let (st, v) = e
+        .patch(
+            &format!("/purchases/bills/{id}"),
+            &e.owner,
+            json!({ "version": v["version"], "bill_no": "SF/9002", "supplier_ledger": null }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["supplier_ledger"], Value::Null, "{v}");
+    let detail: String = e
+        .h
+        .state
+        .0
+        .store
+        .read(|c| {
+            c.query_row(
+                "SELECT detail FROM audit_log WHERE action = 'purchase.edited' ORDER BY rowid DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    let d: Value = serde_json::from_str(&detail).unwrap();
+    assert_eq!(d["fields"]["bill_no"], json!(["SF/9001", "SF/9002"]), "{d}");
+    assert_eq!(
+        d["fields"]["supplier_ledger"],
+        json!(["Shree Fans Pvt Ltd", null]),
+        "{d}"
+    );
+    // Reading again overwrites the bill number: the audit entry keeps what it was.
+    let v = e.read(&e.owner, &id).await;
+    assert_eq!(v["bill_no"], "SF/9001");
+    let detail: String = e
+        .h
+        .state
+        .0
+        .store
+        .read(|c| {
+            c.query_row(
+                "SELECT detail FROM audit_log WHERE action = 'purchase.read' ORDER BY rowid DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    let d: Value = serde_json::from_str(&detail).unwrap();
+    assert_eq!(d["fields"]["bill_no"], json!(["SF/9002", "SF/9001"]), "{d}");
+}
+
+#[tokio::test]
+async fn bills_are_listed_page_by_page() {
+    let e = Env::new().await;
+    for i in 0..3 {
+        e.new_bill(&e.owner, &format!("bill-p-00000{i}")).await;
+    }
+    let (st, a) = e.get("/purchases/bills?limit=2", &e.owner).await;
+    assert_eq!(st, StatusCode::OK, "{a}");
+    assert_eq!(a["bills"].as_array().unwrap().len(), 2);
+    let next = a["next_before"].as_str().unwrap();
+    let (_, b) = e
+        .get(&format!("/purchases/bills?limit=2&before={next}"), &e.owner)
+        .await;
+    assert_eq!(b["bills"].as_array().unwrap().len(), 1, "{b}");
+    assert_eq!(b["next_before"], Value::Null);
+    let mut ids: Vec<&str> = a["bills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(b["bills"].as_array().unwrap())
+        .map(|x| x["id"].as_str().unwrap())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 3);
+}
+
+#[tokio::test]
+async fn a_ready_bill_keeps_its_pages_and_no_qr_clears_the_qr() {
+    let e = Env::new().await;
+    let id = e.new_bill(&e.owner, "bill-q-000001").await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (_, p) = e
+        .upload(
+            &e.owner,
+            &id,
+            "image/png",
+            qr_png(&einvoice_jwt("INV/7", "05/12/2026", 100.0)),
+        )
+        .await;
+    let v = e.read(&e.owner, &id).await;
+    assert_eq!(v["from_qr"], true);
+    // The QR page is removed and the bill read again from a plain page: no QR any more.
+    e.upload(&e.owner, &id, "image/png", plain_png(48)).await;
+    let pid = p["id"].as_str().unwrap();
+    let (st, x) = e
+        .post(
+            &format!("/attachments/{pid}/remove"),
+            &e.owner,
+            json!({ "reason": "wrong page" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{x}");
+    let v = e.read(&e.owner, &id).await;
+    assert_eq!(v["from_qr"], false, "{v}");
+    assert_eq!(v["qr"], Value::Null);
+    // Discarded: its remaining page cannot be removed.
+    let (st, _) = e
+        .post(
+            &format!("/purchases/bills/{id}/discard"),
+            &e.owner,
+            json!({ "reason": "test" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let fid = v["files"][0]["id"].as_str().unwrap();
+    let (st, x) = e
+        .post(
+            &format!("/attachments/{fid}/remove"),
+            &e.owner,
+            json!({ "reason": "tidy" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{x}");
 }

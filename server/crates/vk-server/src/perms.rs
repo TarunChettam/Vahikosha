@@ -248,7 +248,9 @@ pub const ROLE_TEMPLATES: &[RoleTemplate] = &[
                 grant("parties", &["view"], Branch),
                 grant("attachments", &["view", "create"], Branch),
                 // Photograph supplier bills as goods arrive; checking them is the office's job.
-                grant("purchases", &["view", "create"], Workspace),
+                // They see the bills they scanned (purchase cost is costs.view, which they lack).
+                grant("purchases", &["view"], Own),
+                grant("purchases", &["create"], Workspace),
             ]
             .concat()
         },
@@ -424,6 +426,9 @@ mod tests {
         assert_eq!(acts("accountant"), ["approve", "create", "delete", "edit", "export", "view"]);
         assert_eq!(acts("administrator"), ["create", "delete", "edit", "export", "view"]);
         assert_eq!(acts("warehouse_staff"), ["create", "view"]);
+        let wh = ROLE_TEMPLATES.iter().find(|t| t.code == "warehouse_staff").unwrap();
+        let view = (wh.grants)().into_iter().find(|(m, a, _)| *m == "purchases" && *a == "view").unwrap();
+        assert_eq!(view.2, Scope::Own, "warehouse staff see only the bills they scanned");
         for code in ["salesperson", "collection_executive", "service_technician", "viewer", "outside_ca", "support"] {
             assert!(acts(code).is_empty(), "{code} gets no purchases permission");
         }

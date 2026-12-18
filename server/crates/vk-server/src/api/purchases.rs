@@ -13,6 +13,10 @@
 //!   in its company, or its maker with purchases.create while it is not ready. Marking it ready
 //!   and reopening it: purchases.edit. Discarding: purchases.delete, or its maker while it is not
 //!   ready. Own scope limits each to bills the person made. Settings: the Owner only.
+//! - A reading files the bill under its buyer GSTIN's company only when the person who started it
+//!   may enter purchases there (the QR code is not verified); otherwise it stays without a company
+//!   and is blocked (company_not_allowed). Someone not in a bill's company (with purchases rights)
+//!   sees it view-only, without that company's Tally masters.
 //! - The API key is kept in the encrypted database and never returned, logged or audited.
 //! - Reading runs in the background: 'reading' -> 'to_check' (or 'read_failed', with the reason
 //!   in plain words). The QR's values win over what Claude read for the GSTINs, bill number, date
@@ -552,14 +556,35 @@ impl Access {
     fn sees(&self, b: &Bill) -> bool {
         b.org == self.org && (self.allows(b, "view") || self.maker_here(b, "view"))
     }
+    /// Is the person a member of the bill's company with purchases rights there (or has the bill
+    /// no company yet)? Only then are that company's Tally masters (ledgers, stock items,
+    /// godowns) shown and checked against; otherwise the bill is view-only for them.
+    fn in_company(&self, b: &Bill) -> bool {
+        match &b.ws {
+            None => true,
+            Some(ws) => ["view", "create", "edit"]
+                .iter()
+                .any(|a| self.scope(ws, a).is_some()),
+        }
+    }
     fn may_edit(&self, b: &Bill) -> bool {
-        self.allows(b, "edit") || (b.status != "ready" && self.maker_here(b, "create"))
+        self.in_company(b)
+            && (self.allows(b, "edit") || (b.status != "ready" && self.maker_here(b, "create")))
     }
     fn may_ready(&self, b: &Bill) -> bool {
-        self.allows(b, "edit")
+        self.in_company(b) && self.allows(b, "edit")
     }
     fn may_discard(&self, b: &Bill) -> bool {
-        self.allows(b, "delete") || (b.status != "ready" && self.maker_here(b, "create"))
+        self.in_company(b)
+            && (self.allows(b, "delete") || (b.status != "ready" && self.maker_here(b, "create")))
+    }
+    /// The companies this person may file purchase bills in.
+    fn file_in(&self) -> Vec<String> {
+        self.cos
+            .iter()
+            .map(|c| c.ctx.workspace_id.clone())
+            .filter(|ws| self.may_file_in(ws))
+            .collect()
     }
     /// May file this bill under this company: purchases.create or edit there.
     fn may_file_in(&self, ws: &str) -> bool {
@@ -585,6 +610,27 @@ pub fn attachment_access(
     Ok(super::attachments::TargetAccess::new(
         acc.may_edit(&b) && b.editable(),
     ))
+}
+
+/// A purchase bill marked ready or discarded keeps its pages: none may be removed.
+pub fn pages_locked(c: &Connection, id: &str) -> rusqlite::Result<bool> {
+    Ok(c.query_row(
+        "SELECT status FROM purchase_bill WHERE id = ?1",
+        [id],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()?
+    .is_some_and(|s| s == "ready" || s == "discarded"))
+}
+
+/// A bill's active pages, in every business (its pages are filed where each was uploaded).
+pub fn page_count(c: &Connection, ws: &str, id: &str) -> rusqlite::Result<i64> {
+    c.query_row(
+        "SELECT COUNT(*) FROM attachment WHERE organisation_id = (SELECT organisation_id FROM workspace WHERE id = ?1)
+           AND target_kind = 'purchase_bill' AND target_id = ?2 AND status = 'active'",
+        params![ws, id],
+        |r| r.get(0),
+    )
 }
 
 // ---------- matching with Tally ----------
@@ -674,31 +720,33 @@ fn mapped_item(
     }
 }
 
-/// Fill in what can be found: the company from the buyer GSTIN (when `company` is true), the
-/// supplier's ledger when it has none, the default godown, and
-/// stock items for lines that have none (remembered for this supplier first, then the same name
-/// in Tally). Stock items not in the company's Tally are taken off first.
+/// What a person set by hand in the same change, so it is not filled in again.
+#[derive(Default, Clone, Copy)]
+struct Keep {
+    ledger: bool,
+    godown: bool,
+}
+
+/// Fill in what can be found in the bill's company (never chosen here): the supplier's ledger
+/// when it has none, the default godown, and stock items for lines that have none (remembered
+/// for this supplier first, then the same name in Tally). Stock items not in the company's Tally
+/// are taken off first. What `keep` names was set by a person just now and is left alone.
 fn match_bill(
     c: &Connection,
     b: &mut Bill,
     lines: &mut [Line],
-    company: bool,
+    keep: Keep,
 ) -> rusqlite::Result<()> {
-    if company
-        && let Some(g) = &b.buyer_gstin
-        && let Some(ws) = company_for_gstin(c, &b.org, g)?
-    {
-        b.ws = Some(ws);
-    }
     let Some(ws) = b.ws.clone() else {
         return Ok(());
     };
-    if b.supplier_ledger.is_none()
+    if !keep.ledger
+        && b.supplier_ledger.is_none()
         && let Some(g) = &b.supplier_gstin
     {
         b.supplier_ledger = supplier_ledger_for(c, &ws, g)?;
     }
-    if b.godown.is_none() {
+    if !keep.godown && b.godown.is_none() {
         b.godown = default_godown(c, &ws)?;
     }
     for l in lines.iter_mut() {
@@ -764,16 +812,33 @@ fn duplicate_of(c: &Connection, b: &Bill) -> rusqlite::Result<Option<(String, St
     .optional()
 }
 
-/// The checks on a bill: {code, level ("block" or "warn"), message, lines?}.
-pub fn checks(c: &Connection, b: &Bill, lines: &[Line]) -> rusqlite::Result<Vec<Value>> {
+/// The checks on a bill, as the person looking at it sees them: {code, level ("block" or
+/// "warn"), message, lines?}.
+fn checks(c: &Connection, acc: &Access, b: &Bill, lines: &[Line]) -> rusqlite::Result<Vec<Value>> {
     let mut out = Vec::new();
-    if b.ws.is_none() {
+    // The buyer GSTIN is a company of the organisation, but not the bill's, and this person
+    // cannot enter purchases there (the QR code is not verified, so this is never trusted).
+    let buyer_co = match &b.buyer_gstin {
+        Some(g) => company_for_gstin(c, &b.org, g)?,
+        None => None,
+    };
+    if let Some(co) = &buyer_co
+        && b.ws.as_deref() != Some(co.as_str())
+        && !acc.may_file_in(co)
+    {
         out.push(check(
-            "missing_company",
+            "company_not_allowed",
             "block",
-            "Choose the company this bill is for. Its buyer GSTIN matched none of your companies."
-                .into(),
+            "This bill's buyer GSTIN belongs to a company you cannot enter purchases for.".into(),
         ));
+    }
+    if b.ws.is_none() {
+        let msg = if buyer_co.is_some() {
+            "Choose the company this bill is for."
+        } else {
+            "Choose the company this bill is for. Its buyer GSTIN matched none of your companies."
+        };
+        out.push(check("missing_company", "block", msg.into()));
     }
     if b.supplier_gstin.is_none() && b.supplier_name.is_none() {
         out.push(check(
@@ -803,6 +868,8 @@ pub fn checks(c: &Connection, b: &Bill, lines: &[Line]) -> rusqlite::Result<Vec<
         ));
     }
     if let Some((other, status)) = duplicate_of(c, b)? {
+        // Named only to someone who may see the other bill.
+        let shown = load_bill(c, &other)?.is_some_and(|o| acc.sees(&o));
         let mut v = check(
             "duplicate",
             "block",
@@ -811,8 +878,10 @@ pub fn checks(c: &Connection, b: &Bill, lines: &[Line]) -> rusqlite::Result<Vec<
                 b.bill_no.clone().unwrap_or_default()
             ),
         );
-        v["other_bill_id"] = json!(other);
-        v["other_status"] = json!(status);
+        if shown {
+            v["other_bill_id"] = json!(other);
+            v["other_status"] = json!(status);
+        }
         out.push(v);
     }
     if lines.is_empty() {
@@ -1052,10 +1121,41 @@ fn can_json(acc: &Access, b: &Bill) -> Value {
     })
 }
 
+/// Checks that name what was matched in the company's Tally: left out of a view-only bill.
+const MASTER_CHECKS: &[&str] = &["supplier_unmatched", "unmatched_item", "unmatched_ledger"];
+
+/// The checks as this person may see them.
+fn checks_for(
+    c: &Connection,
+    acc: &Access,
+    b: &Bill,
+    lines: &[Line],
+) -> rusqlite::Result<Vec<Value>> {
+    let mut found = checks(c, acc, b, lines)?;
+    if !acc.in_company(b) {
+        found.retain(|v| {
+            !v["code"]
+                .as_str()
+                .is_some_and(|code| MASTER_CHECKS.contains(&code))
+        });
+    }
+    Ok(found)
+}
+
 fn full_bill(c: &Connection, acc: &Access, b: &Bill) -> ApiResult<Value> {
-    let lines = load_lines(c, &b.id)?;
+    // Someone who is not in the bill's company sees it view-only, without that company's Tally
+    // masters (the supplier's ledger, godowns, matched stock items and ledgers).
+    let inside = acc.in_company(b);
+    let mut lines = load_lines(c, &b.id)?;
     let cols = load_columns(c, &b.id)?;
-    let checks = checks(c, b, &lines)?;
+    let checks = checks_for(c, acc, b, &lines)?;
+    if !inside {
+        for l in lines.iter_mut() {
+            l.stock_item = None;
+            l.stock_item_source = None;
+            l.ledger = None;
+        }
+    }
     let pages = page_rows(c, b)?;
     let files: Vec<Value> = pages
         .iter()
@@ -1067,7 +1167,7 @@ fn full_bill(c: &Connection, acc: &Access, b: &Bill) -> ApiResult<Value> {
             })
         })
         .collect();
-    let mut v = summary_json(c, b, pages.len(), &checks)?;
+    let mut v = summary_json(c, b, pages.len(), &checks, inside)?;
     let at = |by: &Option<String>, t: Option<i64>| -> rusqlite::Result<Value> {
         Ok(match (by, t) {
             (Some(by), Some(t)) => json!({ "by": person(c, Some(by))?, "at": t }),
@@ -1075,8 +1175,8 @@ fn full_bill(c: &Connection, acc: &Access, b: &Bill) -> ApiResult<Value> {
         })
     };
     let ws_godowns = match &b.ws {
-        Some(ws) => godowns(c, ws)?,
-        None => Vec::new(),
+        Some(ws) if inside => godowns(c, ws)?,
+        _ => Vec::new(),
     };
     let more = json!({
         "source": b.source,
@@ -1087,8 +1187,9 @@ fn full_bill(c: &Connection, acc: &Access, b: &Bill) -> ApiResult<Value> {
         "qr": qr_of(b),
         "taxable": b.m("taxable"), "cgst": b.m("cgst"), "sgst": b.m("sgst"), "igst": b.m("igst"), "cess": b.m("cess"),
         "other_charges": b.m("other_charges"), "round_off": b.m("round_off"),
-        "godown": b.godown,
+        "godown": if inside { json!(b.godown) } else { Value::Null },
         "godowns": ws_godowns,
+        "view_only": !inside,
         "notes": b.notes,
         "checked": at(&b.checked_by, b.checked_at)?,
         "ready": at(&b.ready_by, b.ready_at)?,
@@ -1121,6 +1222,7 @@ fn summary_json(
     b: &Bill,
     pages: usize,
     checks: &[Value],
+    inside: bool,
 ) -> rusqlite::Result<Value> {
     Ok(json!({
         "id": b.id,
@@ -1129,7 +1231,7 @@ fn summary_json(
         "company": company_json(c, b.ws.as_deref())?,
         "supplier_name": b.supplier_name,
         "supplier_gstin": b.supplier_gstin,
-        "supplier_ledger": b.supplier_ledger,
+        "supplier_ledger": if inside { json!(b.supplier_ledger) } else { Value::Null },
         "bill_no": b.bill_no,
         "bill_date": b.bill_date,
         "total": b.m("total"),
@@ -1425,6 +1527,9 @@ pub async fn create_bill(
 #[derive(Deserialize)]
 pub struct ListQuery {
     status: Option<String>,
+    /// Paging: the bills made before this bill (the last ID of the previous page).
+    before: Option<String>,
+    limit: Option<i64>,
 }
 
 pub async fn list_bills(
@@ -1441,28 +1546,81 @@ pub async fn list_bills(
             "status must be reading, to_check, ready, read_failed or discarded".into(),
         ));
     }
+    let limit = match q.limit {
+        None => MAX_LIST,
+        Some(n) if (1..=MAX_LIST).contains(&n) => n,
+        Some(_) => {
+            return Err(ApiError::BadRequest(format!(
+                "limit must be from 1 to {MAX_LIST}"
+            )));
+        }
+    };
+    let before = q.before.filter(|s| !s.trim().is_empty());
     state
         .db(move |s| {
             s.store.read(|c| {
                 let acc = Access::load(c, &ctx)?;
+                // Who sees what, in the query itself (before the limit): bills governed by a company
+                // where the person views all purchases; their own bills where they view their own;
+                // and bills they made through a company where they view purchases.
+                let (mut all, mut own) = (Vec::new(), Vec::new());
+                for co in &acc.cos {
+                    match co.ctx.perms.scope("purchases", "view") {
+                        Some(Scope::Own) => own.push(co.ctx.workspace_id.clone()),
+                        Some(_) => all.push(co.ctx.workspace_id.clone()),
+                        None => {}
+                    }
+                }
+                let any: Vec<&String> = all.iter().chain(own.iter()).collect();
+                let cursor: Option<(i64, String)> = match &before {
+                    Some(id) => Some(
+                        c.query_row(
+                            "SELECT created_at, id FROM purchase_bill WHERE id = ?1 AND organisation_id = ?2",
+                            params![id, acc.org],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?
+                        .ok_or_else(|| ApiError::BadRequest("before: no such bill".into()))?,
+                    ),
+                    None => None,
+                };
                 let bills: Vec<Bill> = c
                     .prepare(&format!(
-                        "SELECT {BILL_COLS} FROM purchase_bill WHERE organisation_id = ?1 AND (?2 IS NULL OR status = ?2)
-                         ORDER BY created_at DESC, id DESC LIMIT {MAX_LIST}"
+                        "SELECT {BILL_COLS} FROM purchase_bill
+                         WHERE organisation_id = ?1 AND (?2 IS NULL OR status = ?2)
+                           AND (COALESCE(workspace_id, entry_workspace_id) IN (SELECT value FROM json_each(?3))
+                                OR (created_by = ?6 AND COALESCE(workspace_id, entry_workspace_id) IN (SELECT value FROM json_each(?4)))
+                                OR (created_by = ?6 AND entry_workspace_id IN (SELECT value FROM json_each(?5))))
+                           AND (?7 IS NULL OR created_at < ?7 OR (created_at = ?7 AND id < ?8))
+                         ORDER BY created_at DESC, id DESC LIMIT ?9"
                     ))?
-                    .query_map(params![acc.org, status], bill_row)?
+                    .query_map(
+                        params![
+                            acc.org,
+                            status,
+                            json!(all).to_string(),
+                            json!(own).to_string(),
+                            json!(any).to_string(),
+                            acc.me,
+                            cursor.as_ref().map(|c| c.0),
+                            cursor.as_ref().map(|c| c.1.clone()),
+                            limit
+                        ],
+                        bill_row,
+                    )?
                     .collect::<rusqlite::Result<_>>()?;
+                let next = (bills.len() as i64 == limit).then(|| bills.last().map(|b| b.id.clone())).flatten();
                 let mut out = Vec::new();
                 for b in bills.iter().filter(|b| acc.sees(b)) {
                     let lines = load_lines(c, &b.id)?;
-                    let checks = checks(c, b, &lines)?;
+                    let checks = checks_for(c, &acc, b, &lines)?;
                     let pages = page_rows(c, b)?.len();
-                    out.push(summary_json(c, b, pages, &checks)?);
+                    out.push(summary_json(c, b, pages, &checks, acc.in_company(b))?);
                 }
                 let can_create = acc.scope(&ctx.workspace_id, "create").is_some();
                 let st = settings(c, &acc.org)?;
                 let available = st.reading_enabled && st.api_key.is_some();
-                Ok(Json(json!({ "bills": out, "can_create": can_create, "reading_available": available })))
+                Ok(Json(json!({ "bills": out, "next_before": next, "can_create": can_create, "reading_available": available })))
             })
         })
         .await
@@ -1910,7 +2068,8 @@ pub async fn update_bill(
                     lines = new;
                     changed.push("lines");
                 }
-                match_bill(tx, &mut b, &mut lines, false)?;
+                let keep = Keep { ledger: body.has("supplier_ledger"), godown: body.has("godown") };
+                match_bill(tx, &mut b, &mut lines, keep)?;
                 if lines_given || company_changed || supplier_changed || company_changed_by_gstin {
                     save_lines(tx, &b.id, &lines)?;
                 }
@@ -1920,6 +2079,9 @@ pub async fn update_bill(
 
                 // "I checked": set or cleared on request; any other change clears it.
                 match body.bool("checked")? {
+                    // "I checked" is the tick needed to mark a bill ready: only someone who may mark
+                    // it ready may give it.
+                    Some(true) if !acc.may_ready(&b) => return Err(ApiError::Forbidden),
                     Some(true) => {
                         b.checked_by = Some(me.clone());
                         b.checked_at = Some(now_ms());
@@ -1945,6 +2107,10 @@ pub async fn update_bill(
                 if company_changed {
                     detail["company"] = json!([old.ws, b.ws]);
                 }
+                let fields = header_diff(&old, &b);
+                if !fields.is_empty() {
+                    detail["fields"] = Value::Object(fields);
+                }
                 if lines_given {
                     detail["lines_replaced"] = json!(old_lines.iter().map(Line::json).collect::<Vec<_>>());
                 }
@@ -1956,6 +2122,37 @@ pub async fn update_bill(
         .await?)
 }
 
+/// The bill's header values by field, for the audit log.
+fn header_values(b: &Bill) -> Vec<(&'static str, Value)> {
+    let mut v = vec![
+        ("workspace_id", json!(b.ws)),
+        ("kind", json!(b.kind)),
+        ("supplier_name", json!(b.supplier_name)),
+        ("supplier_gstin", json!(b.supplier_gstin)),
+        ("supplier_ledger", json!(b.supplier_ledger)),
+        ("buyer_gstin", json!(b.buyer_gstin)),
+        ("bill_no", json!(b.bill_no)),
+        ("bill_date", json!(b.bill_date)),
+        ("irn", json!(b.irn)),
+    ];
+    for f in MONEY_FIELDS {
+        v.push((f, json!(b.m(f))));
+    }
+    v.push(("godown", json!(b.godown)));
+    v.push(("notes", json!(b.notes)));
+    v
+}
+
+/// The header fields that differ: {field: [before, after]}.
+fn header_diff(old: &Bill, new: &Bill) -> Map<String, Value> {
+    header_values(old)
+        .into_iter()
+        .zip(header_values(new))
+        .filter(|((_, a), (_, b))| a != b)
+        .map(|((k, a), (_, b))| (k.to_string(), json!([a, b])))
+        .collect()
+}
+
 // ---------- actions: read, ready, reopen, discard ----------
 
 #[derive(Deserialize, Default)]
@@ -1965,12 +2162,15 @@ pub struct ActionInput {
     reason: Option<String>,
 }
 
-/// Who started a reading, for its audit entry when it finishes.
+/// Who started a reading, for its audit entry when it finishes, and the companies they could
+/// enter purchases in at that moment: a reading files the bill under the company of its buyer
+/// GSTIN only when that is one of them.
 #[derive(Clone)]
 struct Actor {
     user: String,
     device: String,
     ws: String,
+    file_in: Vec<String>,
 }
 
 pub async fn bill_action(
@@ -1983,15 +2183,19 @@ pub async fn bill_action(
     if !matches!(action.as_str(), "read" | "ready" | "reopen" | "discard") {
         return Err(ApiError::NotFound.into());
     }
-    let actor = Actor {
-        user: ctx.auth.user_id.clone(),
-        device: ctx.auth.device_id.clone(),
-        ws: ctx.workspace_id.clone(),
-    };
+    if action == "ready" && b.checked == Some(true) && b.version.is_none() {
+        return Err(ApiError::BadRequest("send the bill's version".into()).into());
+    }
     let (out, start) = state
         .db(move |s| {
             s.store.write(|tx| {
                 let acc = Access::load(tx, &ctx)?;
+                let actor = Actor {
+                    user: ctx.auth.user_id.clone(),
+                    device: ctx.auth.device_id.clone(),
+                    ws: ctx.workspace_id.clone(),
+                    file_in: acc.file_in(),
+                };
                 let mut bill = visible(tx, &acc, &id)?;
                 if let Some(v) = b.version
                     && v != bill.version
@@ -2024,7 +2228,7 @@ pub async fn bill_action(
                             params![bill.id, now, me],
                         )?;
                         ctx.audit(tx, "purchase.read_started", "purchase_bill", Some(&bill.id), json!({ "pages": pages, "seq": bill.read_seq + 1 }))?;
-                        start = Some(bill.read_seq + 1);
+                        start = Some((bill.read_seq + 1, actor));
                     }
                     "ready" => {
                         if !acc.may_ready(&bill) {
@@ -2037,7 +2241,7 @@ pub async fn bill_action(
                             });
                         }
                         let lines = load_lines(tx, &bill.id)?;
-                        let found = checks(tx, &bill, &lines)?;
+                        let found = checks(tx, &acc, &bill, &lines)?;
                         let blocks: Vec<&Value> = found.iter().filter(|c| c["level"] == "block").collect();
                         if !blocks.is_empty() {
                             let msgs: Vec<&str> = blocks.iter().filter_map(|c| c["message"].as_str()).collect();
@@ -2092,12 +2296,26 @@ pub async fn bill_action(
                     }
                 }
                 let bill = load_bill(tx, &bill.id)?.ok_or(ApiError::NotFound)?;
-                Ok((full_bill(tx, &acc, &bill)?, start.map(|seq| (bill.id.clone(), seq))))
+                Ok((full_bill(tx, &acc, &bill)?, start.map(|(seq, actor)| (bill.id.clone(), seq, actor))))
             })
         })
         .await?;
-    if let Some((id, seq)) = start {
-        tokio::spawn(run_read(state, id, seq, actor));
+    if let Some((id, seq, actor)) = start {
+        let task = tokio::spawn(run_read(state.clone(), id.clone(), seq, actor.clone()));
+        // A reading that panics still ends: the bill is marked failed so it can be read again.
+        tokio::spawn(async move {
+            if task.await.is_err() {
+                tracing::warn!("bill reading: the reading stopped unexpectedly");
+                mark_read_failed(
+                    &state,
+                    id,
+                    seq,
+                    actor,
+                    "Reading stopped unexpectedly. Try reading it again.",
+                )
+                .await;
+            }
+        });
     }
     Ok(Json(out))
 }
@@ -2106,6 +2324,10 @@ pub async fn bill_action(
 
 /// Read the bill's pages and save what was found (only if this is still the newest reading).
 async fn run_read(state: AppState, id: String, seq: i64, actor: Actor) {
+    // At most READS_AT_ONCE readings at a time (decoding photos takes memory); the rest wait.
+    let Ok(_permit) = bill_read::READS.acquire().await else {
+        return;
+    };
     let loaded = {
         let id = id.clone();
         state
@@ -2178,23 +2400,68 @@ async fn save_reading(
     ai: Result<Option<ReadBill>, ReadFailure>,
     model: Option<String>,
 ) {
+    let res = {
+        let (id, actor) = (id.clone(), actor.clone());
+        state
+            .db(move |s| {
+                s.store.write(|tx| {
+                    apply_reading(
+                        tx,
+                        &id,
+                        seq,
+                        &actor,
+                        qr.as_ref(),
+                        ai.as_ref().map(Option::as_ref),
+                        model.as_deref(),
+                    )
+                })
+            })
+            .await
+    };
+    if let Err(e) = res {
+        tracing::warn!(error = %e, "bill reading: could not save the result");
+        mark_read_failed(
+            state,
+            id,
+            seq,
+            actor,
+            "What was read could not be saved. Try reading it again.",
+        )
+        .await;
+    }
+}
+
+/// Best effort: mark this reading failed (only if it is still the bill's newest reading and the
+/// bill is still being read), so the bill does not stay "reading".
+async fn mark_read_failed(state: &AppState, id: String, seq: i64, actor: Actor, why: &'static str) {
     let res = state
         .db(move |s| {
-            s.store.write(|tx| {
-                apply_reading(
-                    tx,
-                    &id,
-                    seq,
-                    &actor,
-                    qr.as_ref(),
-                    ai.as_ref().map(Option::as_ref),
-                    model.as_deref(),
-                )
+            s.store.write(|tx| -> ApiResult<()> {
+                let n = tx.execute(
+                    "UPDATE purchase_bill SET status = 'read_failed', read_error = ?3, read_at = ?4, updated_at = ?4, version = version + 1
+                     WHERE id = ?1 AND read_seq = ?2 AND status = 'reading'",
+                    params![id, seq, why, now_ms()],
+                )?;
+                if n > 0 {
+                    audit::append(
+                        tx,
+                        &AuditEntry {
+                            workspace_id: Some(&actor.ws),
+                            actor_user_id: Some(&actor.user),
+                            actor_device_id: Some(&actor.device),
+                            action: "purchase.read",
+                            entity_type: "purchase_bill",
+                            entity_id: Some(&id),
+                            detail: json!({ "status": "read_failed", "error": why, "seq": seq }),
+                        },
+                    )?;
+                }
+                Ok(())
             })
         })
         .await;
     if let Err(e) = res {
-        tracing::warn!(error = %e, "bill reading: could not save the result");
+        tracing::warn!(error = %e, "bill reading: could not mark the reading failed");
     }
 }
 
@@ -2231,33 +2498,55 @@ fn lines_from(read: &ReadBill, cols: &[Column]) -> Vec<Line> {
                     *slot = Some(v.chars().take(max).collect());
                 }
             };
+            // A number that could not be understood: kept as printed, and marked unsure.
+            let mut parsed = true;
             match col.field.as_str() {
                 "description" => set_text(&mut l.description, 500),
                 "hsn" => set_text(&mut l.hsn, 20),
                 "qty" => {
                     let (q, unit) = bill_read::parse_qty(&v);
+                    parsed = q.is_some();
                     l.qty = l.qty.or(q);
                     if l.unit.is_none() {
                         l.unit = unit;
                     }
                 }
                 "unit" => l.unit = Some(v.chars().take(30).collect()),
-                "rate" => l.rate = l.rate.or(money()),
+                "rate" => {
+                    let m = money();
+                    parsed = m.is_some();
+                    l.rate = l.rate.or(m);
+                }
                 "discount" => {
                     if v.contains('%') {
-                        l.discount_bp = l.discount_bp.or(bill_read::parse_percent(&v));
+                        let p = bill_read::parse_percent(&v);
+                        parsed = p.is_some();
+                        l.discount_bp = l.discount_bp.or(p);
                     } else {
-                        l.discount = l.discount.or(money());
+                        let m = money();
+                        parsed = m.is_some();
+                        l.discount = l.discount.or(m);
                     }
                 }
-                "gst_rate" => l.gst_rate_bp = l.gst_rate_bp.or(bill_read::parse_percent(&v)),
-                "taxable" => l.taxable = l.taxable.or(money()),
-                "tax" => {
-                    if let Some(m) = money() {
-                        tax = Some(tax.unwrap_or(0) + m);
-                    }
+                "gst_rate" => {
+                    let p = bill_read::parse_percent(&v);
+                    parsed = p.is_some();
+                    l.gst_rate_bp = l.gst_rate_bp.or(p);
                 }
-                "amount" => l.amount = l.amount.or(money()),
+                "taxable" => {
+                    let m = money();
+                    parsed = m.is_some();
+                    l.taxable = l.taxable.or(m);
+                }
+                "tax" => match money() {
+                    Some(m) => tax = Some(tax.unwrap_or(0) + m),
+                    None => parsed = false,
+                },
+                "amount" => {
+                    let m = money();
+                    parsed = m.is_some();
+                    l.amount = l.amount.or(m);
+                }
                 "batch" => set_text(&mut l.batch, 60),
                 "expiry" => {
                     if l.expiry.is_none() {
@@ -2267,11 +2556,15 @@ fn lines_from(read: &ReadBill, cols: &[Column]) -> Vec<Line> {
                         );
                     }
                 }
-                "mrp" => l.mrp = l.mrp.or(money().filter(|m| *m >= 0)),
+                "mrp" => {
+                    let m = money().filter(|m| *m >= 0);
+                    parsed = m.is_some();
+                    l.mrp = l.mrp.or(m);
+                }
                 "free_qty" => {
-                    l.free_qty = l
-                        .free_qty
-                        .or(bill_read::parse_qty(&v).0.filter(|q| *q >= 0))
+                    let q = bill_read::parse_qty(&v).0.filter(|q| *q >= 0);
+                    parsed = q.is_some();
+                    l.free_qty = l.free_qty.or(q);
                 }
                 "serial" => set_text(&mut l.serial, 200),
                 f @ ("model" | "colour" | "size") => {
@@ -2283,6 +2576,14 @@ fn lines_from(read: &ReadBill, cols: &[Column]) -> Vec<Line> {
                     l.extra
                         .entry(col.heading.clone())
                         .or_insert(json!(v.chars().take(500).collect::<String>()));
+                }
+            }
+            if !parsed {
+                l.extra
+                    .entry(format!("{} (as printed)", col.field))
+                    .or_insert(json!(v.chars().take(500).collect::<String>()));
+                if !l.unsure.contains(&col.field) {
+                    l.unsure.push(col.field.clone());
                 }
             }
         }
@@ -2323,6 +2624,7 @@ fn apply_reading(
         return Ok(());
     }
     let before = (b.ws.clone(), b.supplier_gstin.clone());
+    let old_bill = b.clone();
     let old_lines = load_lines(tx, &b.id)?;
     let mut lines = old_lines.clone();
     let mut cols_saved = None;
@@ -2460,6 +2762,10 @@ fn apply_reading(
                 "supplier_gstin" | "buyer_gstin" | "bill_no" | "bill_date" | "irn"
             )
         });
+    } else {
+        // No QR code on the pages this time: nothing is "read from QR" any more.
+        b.from_qr = false;
+        b.qr_json = None;
     }
     b.qr_conflicts = (!conflicts.is_empty()).then(|| Value::Array(conflicts.clone()).to_string());
     // Saved column meanings for this supplier win over the reader's choice.
@@ -2483,10 +2789,13 @@ fn apply_reading(
         }
         save_columns(tx, &b.id, cols)?;
     }
+    // The company of the buyer GSTIN, only when the person who started the reading may enter
+    // purchases there. Otherwise the bill is left without a company (a check blocks it): the QR
+    // code is not verified, and a bill must never bring someone into another company's Tally data.
     if let Some(g) = &b.buyer_gstin
         && let Some(ws) = company_for_gstin(tx, &b.org, g)?
     {
-        b.ws = Some(ws);
+        b.ws = actor.file_in.contains(&ws).then_some(ws);
     }
     if b.ws != before.0 || b.supplier_gstin != before.1 {
         b.supplier_ledger = None;
@@ -2494,7 +2803,7 @@ fn apply_reading(
     if b.ws != before.0 {
         b.godown = None;
     }
-    match_bill(tx, &mut b, &mut lines, false)?;
+    match_bill(tx, &mut b, &mut lines, Keep::default())?;
     save_lines(tx, &b.id, &lines)?;
     let (status, error) = match ai {
         Err(f) => ("read_failed", Some(f.0.clone())),
@@ -2513,6 +2822,11 @@ fn apply_reading(
         "status": status, "from_qr": qr.is_some(), "ai": matches!(ai, Ok(Some(_))), "model": b.read_model, "error": error,
         "lines": lines.len(), "columns": cols_saved.as_ref().map(Vec::len), "qr_conflicts": conflicts.len(), "seq": seq,
     });
+    // Header values the reading changed, with what they were before: {field: [before, after]}.
+    let fields = header_diff(&old_bill, &b);
+    if !fields.is_empty() {
+        detail["fields"] = Value::Object(fields);
+    }
     if cols_saved.is_some() && !old_lines.is_empty() {
         detail["lines_replaced"] = json!(old_lines.iter().map(Line::json).collect::<Vec<_>>());
     }
@@ -2646,6 +2960,41 @@ mod tests {
         assert_eq!(l.extra["colour"], "Brown");
         assert_eq!(l.extra["Warranty Code"], "W-17");
         assert_eq!(l.unsure, vec!["colour".to_string()]);
+    }
+
+    #[test]
+    fn cells_that_are_not_numbers_are_kept_and_marked_unsure() {
+        let read = ReadBill {
+            lines: vec![bill_read::ReadLine {
+                cells: vec![
+                    Some("Fan".into()),
+                    Some("ten".into()),
+                    Some("1,2O0.00".into()),
+                    Some("12.5".into()),
+                ],
+                unsure: vec![],
+            }],
+            ..Default::default()
+        };
+        let cols: Vec<Column> = [
+            ("Item", "description"),
+            ("Qty", "qty"),
+            ("Rate", "rate"),
+            ("Amount", "amount"),
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, (h, f))| Column {
+            position: i as i64,
+            heading: h.to_string(),
+            field: f.to_string(),
+        })
+        .collect();
+        let l = &lines_from(&read, &cols)[0];
+        assert_eq!((l.qty, l.rate, l.amount), (None, None, Some(1250)));
+        assert_eq!(l.unsure, vec!["qty".to_string(), "rate".to_string()]);
+        assert_eq!(l.extra["qty (as printed)"], "ten");
+        assert_eq!(l.extra["rate (as printed)"], "1,2O0.00");
     }
 
     #[test]

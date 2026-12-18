@@ -183,6 +183,10 @@ pub fn member_may_view(c: &Connection, ws: &str, user: &str) -> rusqlite::Result
 
 /// Active files on one thing.
 pub fn count(c: &Connection, ws: &str, kind: &str, id: &str) -> rusqlite::Result<i64> {
+    // A purchase bill lives at organisation level: its pages count wherever they were filed.
+    if kind == "purchase_bill" {
+        return super::purchases::page_count(c, ws, id);
+    }
     c.query_row(
         "SELECT COUNT(*) FROM attachment WHERE workspace_id = ?1 AND target_kind = ?2 AND target_id = ?3 AND status = 'active'",
         params![ws, kind, id],
@@ -316,9 +320,10 @@ pub async fn list(State(state): State<AppState>, ctx: WsCtx, Query(q): Query<Lis
                 let acc = target_access(c, &ctx, kind, &tid)?;
                 let removed = with_removed.then(|| (delete == Some(Scope::Own)).then_some(ctx.auth.user_id.as_str()));
                 let mut rows = rows_for(c, ws, kind, &tid, removed, acc.show_times)?;
+                let locked = kind == "purchase_bill" && super::purchases::pages_locked(c, &tid)?;
                 for r in rows.iter_mut() {
                     let mine = may_remove(&ctx, r["created_by"]["id"].as_str().unwrap_or_default());
-                    r["can_remove"] = json!(r["status"] == "active" && mine);
+                    r["can_remove"] = json!(r["status"] == "active" && mine && !locked);
                 }
                 let active = count(c, ws, kind, &tid)?;
                 Ok(Json(json!({
@@ -713,6 +718,9 @@ pub async fn remove(
                 }
                 if status != "active" {
                     return Err(ApiError::Conflict("this file is already removed".into()));
+                }
+                if kind == "purchase_bill" && super::purchases::pages_locked(tx, &target)? {
+                    return Err(ApiError::Conflict("This bill is marked ready or discarded; its pages are kept.".into()));
                 }
                 tx.execute(
                     "UPDATE attachment SET status = 'removed', removed_at = ?1, removed_by = ?2, remove_reason = ?3 WHERE id = ?4 AND status = 'active'",

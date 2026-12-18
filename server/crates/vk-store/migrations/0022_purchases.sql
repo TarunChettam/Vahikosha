@@ -20,7 +20,7 @@
 -- Permissions: a new "purchases" module (view, create, edit, delete, approve, export), added below
 -- to the built-in roles of existing businesses as in the role templates: Owner all; Administrator
 -- all but approve (approve will mean "push to Tally" in P2); Accountant all; Warehouse Staff view
--- and create. Other roles get nothing.
+-- (own bills only: the ones they scanned) and create. Other roles get nothing.
 --
 -- The attachment table is rebuilt (same columns, rows, IDs and indexes) only to allow the new
 -- target kind in its CHECK; SQLite cannot change a CHECK in place. This step runs with foreign
@@ -248,7 +248,13 @@ FROM role r JOIN (SELECT 'view' AS action UNION ALL SELECT 'create' UNION ALL SE
                   UNION ALL SELECT 'export') a
 WHERE r.is_system = 1 AND r.code = 'administrator';
 
+-- Warehouse Staff: view their own bills only (the ones they scanned), create in the business.
 INSERT OR IGNORE INTO role_permission (role_id, module, action, scope)
-SELECT r.id, 'purchases', a.action, 'workspace'
-FROM role r JOIN (SELECT 'view' AS action UNION ALL SELECT 'create') a
+SELECT r.id, 'purchases', 'view', 'own'
+FROM role r
+WHERE r.is_system = 1 AND r.code = 'warehouse_staff';
+
+INSERT OR IGNORE INTO role_permission (role_id, module, action, scope)
+SELECT r.id, 'purchases', 'create', 'workspace'
+FROM role r
 WHERE r.is_system = 1 AND r.code = 'warehouse_staff';
