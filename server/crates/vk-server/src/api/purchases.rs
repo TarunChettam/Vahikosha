@@ -1915,6 +1915,9 @@ pub async fn update_bill(
                     save_lines(tx, &b.id, &lines)?;
                 }
 
+                // A header field the person has typed or confirmed is no longer "unsure".
+                b.unsure_fields.retain(|f| !changed.contains(&f.as_str()));
+
                 // "I checked": set or cleared on request; any other change clears it.
                 match body.bool("checked")? {
                     Some(true) => {

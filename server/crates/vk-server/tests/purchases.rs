@@ -666,6 +666,31 @@ async fn totals_that_do_not_add_up_warn() {
 }
 
 #[tokio::test]
+async fn a_corrected_header_field_is_no_longer_unsure() {
+    let e = Env::new().await;
+    e.enable_reading().await;
+    let mut r = reading("SF/3001", "21,240.00");
+    r.unsure_fields = vec!["bill_date".into(), "irn".into()];
+    e.reader.set(Ok(r));
+    let id = e.new_bill(&e.owner, "bill-u-000001").await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    e.upload(&e.owner, &id, "image/png", plain_png(20)).await;
+    let v = e.read(&e.owner, &id).await;
+    assert_eq!(v["unsure_fields"], json!(["bill_date", "irn"]), "{v}");
+    let (st, v) = e
+        .patch(
+            &format!("/purchases/bills/{id}"),
+            &e.owner,
+            json!({ "version": v["version"], "bill_date": "2026-12-15" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["unsure_fields"], json!(["irn"]), "{v}");
+}
+
+#[tokio::test]
 async fn failed_reading_is_explained_and_can_be_fixed_by_hand() {
     let e = Env::new().await;
     e.enable_reading().await;
